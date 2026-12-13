@@ -1,0 +1,3 @@
+# Read by quality.yml's hadolint step, from the repo root. The apt installs
+# are in service/install.sh, which says why their versions are not pinned.
+failure-threshold: warning

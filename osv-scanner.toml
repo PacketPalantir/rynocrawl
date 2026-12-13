@@ -1,0 +1,28 @@
+# Advisories accepted for service/requirements.txt, read by audit.yml.
+# Each expires: on its effectiveUntil date the audit fails again and it is
+# looked at afresh. A new advisory is never covered by an old entry.
+
+# orjson 3.13.0, no fixed release when accepted (2026-12-11). It is
+# pulled in by camoufox and fpgen, and every call parses Camoufox's own
+# package data (config, launcher constants, fonts, the fingerprint model, the
+# pin file) or serialises the launch config. No page, network or caller input
+# reaches it; the service's own code uses the standard library's json.
+[[IgnoredVulns]]
+id = "PYSEC-2026-4403"
+effectiveUntil = 2027-03-11
+reason = "orjson parses only Camoufox's package data here; no fix released"
+
+[[IgnoredVulns]]
+id = "PYSEC-2026-4404"
+effectiveUntil = 2027-03-11
+reason = "orjson parses only Camoufox's package data here; no fix released"
+
+[[IgnoredVulns]]
+id = "PYSEC-2026-4405"
+effectiveUntil = 2027-03-11
+reason = "orjson parses only Camoufox's package data here; no fix released"
+
+[[IgnoredVulns]]
+id = "PYSEC-2026-4406"
+effectiveUntil = 2027-03-11
+reason = "orjson parses only Camoufox's package data here; no fix released"

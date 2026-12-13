@@ -1,0 +1,41 @@
+{
+  "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "extends": [
+    "config:recommended"
+  ],
+  "pip_requirements": {
+    "enabled": false
+  },
+  "packageRules": [
+    {
+      "description": "The base image takes digest refreshes only, in service/Dockerfile and in quality.yml's service job, which runs on it. service/requirements.txt is locked to cp313 x86_64 wheels by hand, so a new CPython minor is a re-lock, not a PR.",
+      "matchManagers": [
+        "dockerfile",
+        "github-actions"
+      ],
+      "matchPackageNames": [
+        "python"
+      ],
+      "matchUpdateTypes": [
+        "major",
+        "minor"
+      ],
+      "enabled": false
+    },
+    {
+      "description": "The CI jobs' uv image takes digest refreshes only, in quality.yml's gate and audit.yml, which Renovate moves together. A new uv is a hand bump: the image's uv must be no older than whichever uv last wrote uv.lock.",
+      "matchManagers": [
+        "github-actions"
+      ],
+      "matchPackageNames": [
+        "ghcr.io/astral-sh/uv"
+      ],
+      "matchUpdateTypes": [
+        "major",
+        "minor",
+        "patch"
+      ],
+      "enabled": false
+    }
+  ]
+}
