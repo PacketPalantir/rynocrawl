@@ -15,7 +15,8 @@
 #   mypy      no type error, against the service's own libraries
 #   hadolint  the Dockerfile passes at warning level
 #   osv       no known vulnerability the change adds to service/requirements.txt
-#   image     the service job runs on service/Dockerfile's base, digest and all
+#   image     the service job runs on service/Dockerfile's base, digest and all,
+#             here and in .github/workflows/quality.yml
 #   tests     the MCP client's tests pass
 # The weekly audit.yml reports every known vulnerability on main, new or not.
 #
@@ -278,11 +279,19 @@ jobs:
           echo "$rc" > "$GATE/hadolint.rc"
 
           # The service job tests the image's runtime only if it runs on the
-          # image's base: the same name and digest in both files.
+          # image's base: the same name and digest in the Dockerfile and in the
+          # service job of each copy of this workflow, Forgejo's and GitHub's.
           from="$(awk '$1 == "FROM" { print $2; exit }' service/Dockerfile)"
-          job="$(awk '/^  service:$/ { s = 1 } s && $1 == "image:" { print $2; exit }' .forgejo/workflows/quality.yml)"
-          printf 'service/Dockerfile FROM     %s\nthe service job image:     %s\n' "$from" "$job" > "$GATE/image.txt"
-          if [[ -n "$from" && "$from" == "$job" ]]; then echo 0; else echo 1; fi > "$GATE/image.rc"
+          printf 'service/Dockerfile FROM                          %s\n' "$from" > "$GATE/image.txt"
+          ok=1; seen=0
+          for wf in .forgejo/workflows/quality.yml .github/workflows/quality.yml; do
+            [[ -f "$wf" ]] || continue
+            seen=$(( seen + 1 ))
+            job="$(awk '/^  service:$/ { s = 1 } s && $1 == "image:" { print $2; exit }' "$wf")"
+            printf '%-48s %s\n' "$wf, service job" "$job" >> "$GATE/image.txt"
+            [[ -n "$from" && "$from" == "$job" ]] || ok=0
+          done
+          if (( ok && seen )); then echo 0; else echo 1; fi > "$GATE/image.rc"
 
           cat "$GATE/ruff.txt" "$GATE/format.txt" "$GATE/semgrep.txt" "$GATE/hadolint.txt" "$GATE/image.txt"
           exit 0

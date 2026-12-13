@@ -1,0 +1,65 @@
+# Every known vulnerability in service/requirements.txt on main, weekly.
+#
+# quality.yml judges only what a change adds. An advisory published against a
+# wheel already pinned arrives without a commit, so this run reads the whole
+# file against osv.dev every Monday. It fails while any advisory applies.
+# An advisory accepted for now goes in osv-scanner.toml with its reason and an
+# ignoreUntil date, so it comes back.
+#
+# The GitHub Actions copy of .forgejo/workflows/audit.yml; keep the two in
+# step. Same image and rules as quality.yml's gate: no `uses:`, the clone from
+# github.server_url, the scanner pinned by sha256, and a token that can only
+# read the repository.
+
+name: audit
+
+on:
+  schedule:
+    - cron: "17 11 * * 1"   # Monday 11:17 UTC
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  osv:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    container:
+      # quality.yml's gate image; keep the two the same.
+      image: ghcr.io/astral-sh/uv:0.13.10-python3.13-trixie@sha256:fcd93698a75c0fb5cd180788cab96e5b96c30461a03caf53c1d3fa5495fdd421
+    defaults:
+      run:
+        shell: bash
+    env:
+      OSV_VERSION: v2.7.1
+      OSV_SHA256: fb7dab19a8bd9bbe5c3189f09d4b7ee1820c9553a23bac202648a56efd2f6ee8
+    steps:
+      - name: Check out main
+        env:
+          TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          SERVER: ${{ github.server_url }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          auth="Authorization: Basic $(printf 'x-access-token:%s' "$TOKEN" | base64 -w0)"
+          git config --global --add safe.directory "$PWD"
+          git init -q .
+          # The server's address as the runner gives it, so the clone goes where the
+          # runner itself connects rather than to a name the job may not reach.
+          echo "server: ${SERVER%/}"
+          git remote add origin "${SERVER%/}/${REPO}.git"
+          git -c http.extraHeader="$auth" fetch -q --depth 1 origin "+refs/heads/main:refs/remotes/origin/main"
+          git checkout -q --detach origin/main
+          echo "main at $(git rev-parse --short HEAD)"
+
+      - name: osv-scanner
+        run: |
+          set -euo pipefail
+          python3 -c 'import sys, urllib.request; urllib.request.urlretrieve(sys.argv[1], sys.argv[2])' \
+            "https://github.com/google/osv-scanner/releases/download/${OSV_VERSION}/osv-scanner_linux_amd64" /tmp/osv
+          echo "${OSV_SHA256}  /tmp/osv" | sha256sum -c --quiet -
+          chmod +x /tmp/osv
+          args=(scan source --lockfile requirements.txt:service/requirements.txt)
+          [[ -f osv-scanner.toml ]] && args+=(--config osv-scanner.toml)
+          /tmp/osv "${args[@]}"
