@@ -30,9 +30,14 @@ loads a real site or searches for real.
 
 ## CI
 
-CI runs on Forgejo Actions, on any runner that offers the `docker` label,
-which is the Forgejo runner's default: Docker per job and the internet. No job
-needs the Docker socket. Each job names its own image by digest, so the
+CI runs on Forgejo Actions from `.forgejo/workflows`, on any runner that
+offers the `docker` label, which is the Forgejo runner's default: Docker per
+job and the internet. No job needs the Docker socket. The same workflows run on
+GitHub Actions from `.github/workflows`, on GitHub-hosted Ubuntu runners, with
+a token that can only read the repository. Forgejo reads only
+`.forgejo/workflows` when it exists, so each forge runs its own copy. A change
+to one copy goes in the other in the same commit; the gate's image check
+compares both copies' service job with the Dockerfile. Each job names its own image by digest, so the
 runner's image is never used. The gate and the audit run on uv's
 `ghcr.io/astral-sh/uv:<version>-python3.13-trixie`, and the `service` job on
 the Dockerfile's base.
