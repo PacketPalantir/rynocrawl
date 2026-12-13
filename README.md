@@ -1,4 +1,6 @@
-# rynocrawl
+<h1 align="center">
+  <img src="docs/logo/lockup-dark.svg" alt="rynocrawl" width="640">
+</h1>
 
 rynocrawl lets AI agents and scripts read the web. Give it a web address and
 it opens the page in a real browser on your own server, waits for the page to
@@ -354,7 +356,9 @@ rynocrawl is released under the [MIT licence](LICENSE).
 The browser is [Camoufox](https://github.com/daijro/camoufox). The build
 downloads the browser, under the Mozilla Public License 2.0, and its Python
 library, under MIT. Searches go through
-[SearXNG](https://github.com/searxng/searxng).
+[SearXNG](https://github.com/searxng/searxng). The logo's lettering is
+[JetBrains Mono](https://github.com/JetBrains/JetBrainsMono), under the SIL
+Open Font License.
 
 rynocrawl implements Firecrawl's public API so that existing tools work with
 it. It is an independent project, not affiliated with Firecrawl or Camoufox.
