@@ -34,7 +34,9 @@ CI runs on Forgejo Actions from `.forgejo/workflows`, on any runner that
 offers the `docker` label, which is the Forgejo runner's default: Docker per
 job and the internet. No job needs the Docker socket. The same workflows run on
 GitHub Actions from `.github/workflows`, on GitHub-hosted Ubuntu runners, with
-a token that can only read the repository. Forgejo reads only
+a token that can only read the repository. The GitHub service job hands that
+token to `install.sh`, because `camoufox fetch` reads GitHub's API and shared
+runners often meet its anonymous rate limit. Forgejo reads only
 `.forgejo/workflows` when it exists, so each forge runs its own copy. A change
 to one copy goes in the other in the same commit; the gate's image check
 compares both copies' service job with the Dockerfile. Each job names its own image by digest, so the

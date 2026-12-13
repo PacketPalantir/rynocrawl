@@ -2,8 +2,8 @@
 #
 # The GitHub Actions copy of .forgejo/workflows/quality.yml, which Forgejo runs.
 # Keep the two in step: they differ only in the runner, the token's
-# permissions and username, git's safe.directory, and the service job's source
-# download.
+# permissions and username, git's safe.directory, the service job's source
+# download, and the job token handed to install.sh for `camoufox fetch`.
 # The image check below fails if their service jobs' images part.
 #
 # Runs on a GitHub-hosted Ubuntu runner, each job in a container named by
@@ -502,12 +502,20 @@ jobs:
           rm /tmp/src.tgz
           echo "${SHA:0:12}, from its archive"
 
-      # install.sh is the change's code, run as root: the job's tokens are scrubbed.
+      # install.sh is the change's code, run as root: the job's tokens are
+      # scrubbed, all but one. Its `camoufox fetch` asks GitHub's API where the
+      # browser is, and GitHub-hosted runners share addresses, so an anonymous
+      # request often meets the API's rate limit. Camoufox reads GITHUB_TOKEN,
+      # so install.sh gets the job token, which can only read this public
+      # repository and expires with the job. The Forgejo copy needs none.
       - name: Install
+        env:
+          FETCH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           echo 1 > "$GATE/install.rc"
           rc=0
           env -u ACTIONS_RUNTIME_TOKEN -u ACTIONS_ID_TOKEN_REQUEST_TOKEN -u GITHUB_TOKEN -u GITEA_TOKEN -u FORGEJO_TOKEN \
+              -u FETCH_TOKEN GITHUB_TOKEN="$FETCH_TOKEN" \
             sh service/install.sh service/requirements.txt > "$GATE/install.txt" 2>&1 || rc=$?
           tail -n 30 "$GATE/install.txt"
           (( rc == 0 )) && echo 0 > "$GATE/install.rc"
