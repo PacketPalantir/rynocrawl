@@ -26,6 +26,11 @@
 #   tests     the MCP client's tests pass
 # The weekly audit.yml reports every known vulnerability on main, new or not.
 #
+# A first job, changes, reads which files the change touches. The gate skips a
+# check that has nothing to check (secrets and image always run), and the
+# service job runs only for a change to service/ or tests/. A change to either
+# copy of this workflow runs everything.
+#
 # The service job, beside the gate, runs the service's own tests in the
 # service's runtime. It says why it is shaped as it is.
 #
@@ -50,7 +55,113 @@ permissions:
   contents: read
 
 jobs:
+  # What the change touches. The gate skips each check whose files it leaves
+  # alone, and the service job, which installs the browser, runs only for a
+  # change to the service or its tests. A change to either workflow runs
+  # everything. An output that is missing reads as "run", so a failure here
+  # never skips a check.
+  changes:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    container:
+      image: ghcr.io/astral-sh/uv:0.13.10-python3.13-trixie@sha256:fcd93698a75c0fb5cd180788cab96e5b96c30461a03caf53c1d3fa5495fdd421
+    defaults:
+      run:
+        shell: bash
+    env:
+      GATE: /tmp/gate
+    outputs:
+      lint: ${{ steps.classify.outputs.lint }}
+      fmt: ${{ steps.classify.outputs.fmt }}
+      semgrep: ${{ steps.classify.outputs.semgrep }}
+      mypy: ${{ steps.classify.outputs.mypy }}
+      hadolint: ${{ steps.classify.outputs.hadolint }}
+      mcp: ${{ steps.classify.outputs.mcp }}
+      service: ${{ steps.classify.outputs.service }}
+    steps:
+      - name: Check out
+        env:
+          TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          SERVER: ${{ github.server_url }}
+          REPO: ${{ github.repository }}
+          EVENT: ${{ github.event_name }}
+          PR: ${{ github.event.pull_request.number }}
+          PR_SHA: ${{ github.event.pull_request.head.sha }}
+          PUSH_SHA: ${{ github.sha }}
+          BEFORE: ${{ github.event.before }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$GATE"
+          # The token goes in a header for the fetch only, so it is never
+          # written into .git/config where the tests could read it.
+          auth="Authorization: Basic $(printf 'x-access-token:%s' "$TOKEN" | base64 -w0)"
+          # The runner owns the workspace and the job runs as the image's root,
+          # so git would refuse the checkout as another user's.
+          git config --global --add safe.directory "$PWD"
+          git init -q .
+          # The server's address as the runner gives it, so the clone goes where the
+          # runner itself connects rather than to a name the job may not reach.
+          echo "server: ${SERVER%/}"
+          git remote add origin "${SERVER%/}/${REPO}.git"
+          if [[ "$EVENT" == pull_request ]]; then
+            git -c http.extraHeader="$auth" fetch -q origin \
+              "+refs/heads/main:refs/remotes/origin/main" \
+              "+refs/pull/${PR}/head:refs/remotes/origin/pr"
+            head="$PR_SHA"
+            [[ "$(git rev-parse origin/pr)" == "$head" ]] \
+              || { echo "refs/pull/${PR}/head is not ${head}; the PR moved"; exit 1; }
+            base="$(git merge-base "$head" origin/main)"
+          else
+            git -c http.extraHeader="$auth" fetch -q origin "+refs/heads/main:refs/remotes/origin/main"
+            head="$PUSH_SHA"
+            git cat-file -e "${head}^{commit}" 2>/dev/null \
+              || { echo "${head} is no longer on main; it was force-pushed away"; exit 1; }
+            base="$BEFORE"
+            # A first push or a force push has no before on main: judge the
+            # pushed commit alone.
+            if [[ ! "$base" =~ ^[0-9a-f]{40}$ || "$base" =~ ^0+$ ]] \
+                || ! git merge-base --is-ancestor "$base" "$head" 2>/dev/null; then
+              base="$(git rev-parse "${head}^")"
+              echo "no usable before for this push; judging ${head:0:12} alone"
+            fi
+          fi
+          git checkout -q --detach "$head"
+          echo "$base" > "$GATE/base"
+          echo "${EVENT} at $(git rev-parse --short HEAD), judged against $(git rev-parse --short "$base")"
+
+
+      - name: Classify
+        id: classify
+        run: |
+          set -euo pipefail
+          base="$(cat "$GATE/base")"
+          changed="$(git diff --name-only "$base" HEAD)"
+          all=false lint=false fmt=false semgrep=false mypy=false hadolint=false mcp=false service=false
+          while IFS= read -r f; do
+            case "$f" in
+              .forgejo/workflows/*|.github/workflows/*) all=true ;;
+            esac
+            case "$f" in
+              *.py|*.pyi|pyproject.toml|uv.lock) lint=true fmt=true semgrep=true mypy=true ;;
+            esac
+            case "$f" in *.md) fmt=true ;; esac
+            case "$f" in service/requirements.txt) mypy=true ;; esac
+            case "$f" in service/Dockerfile|.hadolint.yaml) hadolint=true semgrep=true ;; esac
+            case "$f" in mcp/*) mcp=true ;; esac
+            case "$f" in service/*|tests/*) service=true ;; esac
+          done <<< "$changed"
+          if [[ $all == true ]]; then
+            lint=true fmt=true semgrep=true mypy=true hadolint=true mcp=true service=true
+          fi
+          echo "changed since $(git rev-parse --short "$base"):"
+          printf '%s\n' "$changed" | sed 's/^/  /'
+          printf '%s\n' "lint=$lint" "fmt=$fmt" "semgrep=$semgrep" "mypy=$mypy" \
+            "hadolint=$hadolint" "mcp=$mcp" "service=$service" | tee -a "$GITHUB_OUTPUT"
+
   gate:
+    needs: changes
+    # Runs even when `changes` failed, and then checks everything.
+    if: ${{ !cancelled() }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     container:
@@ -66,6 +177,12 @@ jobs:
       # Outside the checkout, so no scanner reads the tools' own files.
       UV_PROJECT_ENVIRONMENT: /tmp/venv
       GATE: /tmp/gate
+      RUN_LINT: ${{ needs.changes.outputs.lint }}
+      RUN_FMT: ${{ needs.changes.outputs.fmt }}
+      RUN_SEMGREP: ${{ needs.changes.outputs.semgrep }}
+      RUN_MYPY: ${{ needs.changes.outputs.mypy }}
+      RUN_HADOLINT: ${{ needs.changes.outputs.hadolint }}
+      RUN_MCP: ${{ needs.changes.outputs.mcp }}
     steps:
       - name: Check out
         env:
@@ -175,6 +292,10 @@ jobs:
       - name: Install
         run: |
           echo 2 > "$GATE/install.rc"
+          if [[ "${RUN_LINT:-true}${RUN_FMT:-true}${RUN_SEMGREP:-true}${RUN_MYPY:-true}" == falsefalsefalsefalse ]]; then
+            echo "skipped: no check that needs the tools has anything to check" | tee "$GATE/install.txt"
+            echo 0 > "$GATE/install.rc"; exit 0
+          fi
           rc=0; uv sync --locked --group dev > "$GATE/install.txt" 2>&1 || rc=$?
           cat "$GATE/install.txt"
           (( rc == 0 )) && echo 0 > "$GATE/install.rc"
@@ -196,6 +317,10 @@ jobs:
                     && echo "$3  $2" | sha256sum -c --quiet -; }
           scrub() { env -u ACTIONS_RUNTIME_TOKEN -u ACTIONS_ID_TOKEN_REQUEST_TOKEN \
                       -u GITHUB_TOKEN -u GITEA_TOKEN -u FORGEJO_TOKEN "$@"; }
+          # A check the change gives nothing to check is skipped, and says so.
+          want() { [[ "${1:-true}" != false ]]; }
+          skip() { echo "skipped: the change touches nothing it checks" > "$GATE/$1.txt"
+                   touch "$GATE/$1.skipped"; echo "$1" >> "$GATE/skipped"; }
 
           echo 2 | tee "$GATE/ruff.rc" "$GATE/format.rc" "$GATE/semgrep.rc" "$GATE/hadolint.rc" > "$GATE/image.rc"
 
@@ -213,7 +338,8 @@ jobs:
           # on the line. ruff exits 1 for findings, a file it cannot parse among
           # them, and 2 for its own failure (a rule or config it cannot read).
           rc=0
-          if (( ${#py[@]} )); then
+          if ! want "$RUN_LINT"; then skip ruff
+          elif (( ${#py[@]} )); then
             uv run --no-sync ruff check --ignore-noqa --output-format concise "${py[@]}" \
               > "$GATE/ruff.txt" 2>&1 || rc=$?
           else echo "git ls-files named no Python file" > "$GATE/ruff.txt"; rc=2; fi
@@ -227,11 +353,13 @@ jobs:
           # failure (a syntax error, a config it cannot read); a clean run says
           # how many files it checked.
           rc=0
-          if (( ${#fmt[@]} )); then
+          if ! want "$RUN_FMT"; then skip format
+          elif (( ${#fmt[@]} )); then
             uv run --no-sync ruff format --check --output-format concise "${fmt[@]}" \
               > "$GATE/format.txt" 2>&1 || rc=$?
           else echo "git ls-files named no file to format" > "$GATE/format.txt"; rc=2; fi
-          if (( rc == 0 )) && ! grep -qE '^[0-9]+ files? already formatted$' "$GATE/format.txt"; then rc=2
+          if [[ -e "$GATE/format.skipped" ]]; then rc=0
+          elif (( rc == 0 )) && ! grep -qE '^[0-9]+ files? already formatted$' "$GATE/format.txt"; then rc=2
           elif (( rc > 1 )); then rc=2; fi
           echo "$rc" > "$GATE/format.rc"
 
@@ -248,7 +376,8 @@ jobs:
           #     only Django's escape clears it. The service answers only JSON,
           #     and what it found were the tests' fixture sites
           rc=0
-          if (( ${#all[@]} == 0 )); then
+          if ! want "$RUN_SEMGREP"; then skip semgrep
+          elif (( ${#all[@]} == 0 )); then
             echo "git ls-files named no file" > "$GATE/semgrep.txt"; rc=2
           elif get "https://github.com/semgrep/semgrep-rules/archive/${RULES_COMMIT}.tar.gz" \
                  /tmp/rules.tgz "$RULES_SHA256"; then
@@ -269,13 +398,15 @@ jobs:
           # counts only with the JSON report Semgrep writes when it finishes.
           n="$(python3 -I -c 'import json, sys; print(len(json.load(open(sys.argv[1]))["results"]))' \
                  "$GATE/semgrep.json" 2>/dev/null)" || n=""
-          if [[ $rc == 0 && -n $n ]]; then rc=0
+          if [[ -e "$GATE/semgrep.skipped" ]]; then rc=0
+          elif [[ $rc == 0 && -n $n ]]; then rc=0
           elif [[ $rc == 1 && $n =~ ^[1-9] ]]; then rc=1
           else rc=2; fi
           echo "$rc" > "$GATE/semgrep.rc"
 
           rc=0
-          if get "https://github.com/hadolint/hadolint/releases/download/${HADOLINT_VERSION}/hadolint-linux-x86_64" \
+          if ! want "$RUN_HADOLINT"; then skip hadolint
+          elif get "https://github.com/hadolint/hadolint/releases/download/${HADOLINT_VERSION}/hadolint-linux-x86_64" \
                  /tmp/hadolint "$HADOLINT_SHA256"; then
             chmod +x /tmp/hadolint
             /tmp/hadolint --no-color service/Dockerfile > "$GATE/hadolint.txt" 2>&1 || rc=$?
@@ -363,7 +494,10 @@ jobs:
           scrub() { env -u ACTIONS_RUNTIME_TOKEN -u ACTIONS_ID_TOKEN_REQUEST_TOKEN \
                       -u GITHUB_TOKEN -u GITEA_TOKEN -u FORGEJO_TOKEN "$@"; }
           mapfile -d '' py < <(git ls-files -z -- '*.py' '*.pyi')
-          if [[ "$(cat "$GATE/install.rc")" != 0 ]]; then
+          if [[ "${RUN_MYPY:-true}" == false ]]; then
+            echo "skipped: the change touches nothing it checks" | tee "$GATE/mypy.txt"
+            echo 0 > "$GATE/mypy.rc"; echo mypy >> "$GATE/skipped"; exit 0
+          elif [[ "$(cat "$GATE/install.rc")" != 0 ]]; then
             echo "not run: the install failed" | tee "$GATE/mypy.txt"; exit 0
           elif (( ${#py[@]} == 0 )); then
             echo "git ls-files named no Python file" | tee "$GATE/mypy.txt"; exit 0
@@ -394,6 +528,10 @@ jobs:
       - name: Tests
         run: |
           echo 2 > "$GATE/tests.rc"
+          if [[ "${RUN_MCP:-true}" == false ]]; then
+            echo "skipped: the change touches nothing it checks" | tee "$GATE/tests.txt"
+            echo 0 > "$GATE/tests.rc"; echo tests >> "$GATE/skipped"; exit 0
+          fi
           # The job's tokens are scrubbed: this is where the change's code runs.
           rc=0
           env -u ACTIONS_RUNTIME_TOKEN -u ACTIONS_ID_TOKEN_REQUEST_TOKEN \
@@ -441,6 +579,10 @@ jobs:
           check osv      "osv: known vulnerabilities this change adds to service/requirements.txt"
           check image    "image: the service job's container is not service/Dockerfile's base"
           check tests    "tests: mcp/test_server.py failed"
+          if [[ -s "$GATE/skipped" ]]; then
+            printf '### skipped\n\nThe change touches nothing these check: %s\n\n' \
+              "$(sort -u "$GATE/skipped" | paste -sd ' ' -)" >> "$report"
+          fi
           echo "===== QUALITY REPORT BEGIN ====="
           if (( fail )); then echo "Result: FAIL"; else echo "Result: PASS"; fi
           echo
@@ -463,6 +605,9 @@ jobs:
   # What neither covers is a connection to a literal public address made
   # outside the Guard; the tests make none.
   service:
+    needs: changes
+    # Skipped unless the change touches the service, its tests or a workflow.
+    if: ${{ !cancelled() && needs.changes.outputs.service != 'false' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     container:
