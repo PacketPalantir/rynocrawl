@@ -270,6 +270,8 @@ Both deny lists apply to the API and to sessions.
   the volume as a secret.
 - `SESSION_CALLERS` holds each token's sha256, never the token itself.
 
+To report a vulnerability, see [SECURITY.md](SECURITY.md).
+
 ## Responsible use
 
 rynocrawl reads the web at about the pace of one person, and its defaults keep

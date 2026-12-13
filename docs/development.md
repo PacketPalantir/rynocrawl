@@ -98,6 +98,32 @@ the job proves no other name resolves before a test starts. Every page load
 goes through the service's guard, and the tests fail on any address the
 service's own check would let through.
 
+## Repository settings on GitHub
+
+The GitHub repository adds GitHub's own checks to the CI, and settings that
+keep a public repository's CI from being turned against it.
+
+| Setting | Value |
+|---|---|
+| Secret scanning | on, with push protection |
+| Dependabot alerts | on |
+| Dependabot security update pull requests | off |
+| Private vulnerability reporting | on (see [SECURITY.md](../SECURITY.md)) |
+| Actions allowed | the repository's own workflows only |
+| Default workflow token | read-only, cannot approve pull requests |
+| Workflows from outside contributors | run after a maintainer approves them |
+| `main` | no deletion or force push; a pull request with `gate` and `service` passing; admins may bypass |
+
+Secret scanning and push protection catch known token formats, and gitleaks
+in the gate catches the rest, in every commit a change adds. Dependabot's
+security update pull requests are off because dependencies move through
+Renovate and the hand re-lock described below; its alerts stay on.
+
+Two things are not set up. GitHub's code scanning (CodeQL) is not configured,
+because Semgrep in the gate runs over the whole tree. Secret scanning's
+non-provider patterns and validity checks are off, because gitleaks covers
+generic secrets.
+
 ## Dependency updates
 
 Renovate opens PRs, and CI judges them like any other. `renovate.json` limits
