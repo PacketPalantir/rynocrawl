@@ -1,118 +1,292 @@
 # rynocrawl
 
-A self-hosted browser tier that answers Firecrawl's API. It loads pages in
-Camoufox, a Firefox build that presents one consistent, real-looking
-fingerprint, so it gets past most bot walls. It also lets an agent drive a
-browser session: click, type, scroll. Every load leaves from one address with
-one identity, so the service paces itself like one returning visitor rather
-than a fleet of robots.
+rynocrawl is a self-hosted web reader for AI agents and scripts. It loads
+pages in a real browser, turns them into clean markdown, and answers the same
+`/v2` API as [Firecrawl](https://github.com/firecrawl/firecrawl). Code written
+for Firecrawl's API can use it by changing the base URL.
 
-| Path | What it is |
-|---|---|
-| `service/` | The service: `service.py`, which starts it, its `Dockerfile` and `install.sh`, and `requirements.txt`, every wheel pinned by sha256 |
-| `service/rynocrawl/` | The service's code, a module per job: `browser`, `pacing`, `loading`, `guard`, the session modules, the API's, and `main`. The package docstring describes the whole |
-| `tests/session_test.py` | The session API's tests, run inside the image with no network |
-| `tests/api_test.py` | The `/v2` API's tests, the same way, with a stub SearXNG |
-| `mcp/` | An MCP client for it: search, scrape, map and crawl plus the `browser_*` tools, stdlib only. See `mcp/README.md` |
+It is built to behave like one person reading. Every page load leaves from
+your address with one browser identity, so rynocrawl paces itself per site and
+overall, and keeps the same identity from one visit to the next.
 
-## What it serves
+## What it does
 
-Each face is on its own port. The API and sessions are off until their port is
-set; `PORT` is always on, 3000 by default.
+- **Scrape, search, map and crawl** through Firecrawl's `/v2` endpoints, with
+  Firecrawl's field names and replies.
+- **Renders JavaScript** in [Camoufox](https://github.com/daijro/camoufox), a
+  Firefox build that presents one consistent fingerprint captured from a real
+  device.
+- **Paces itself.** A random 3 to 9 second gap between loads of one site, and
+  at most 20 loads a minute and 120 an hour overall. All of it is configurable.
+- **Refuses private addresses.** A built-in guard resolves every name itself
+  and connects only to public addresses, so a URL cannot reach into your own
+  network.
+- **Defends the model reading the page.** Text a person cannot see is dropped,
+  and phrases aimed at an AI reader are flagged in the reply, or cut for
+  callers you mark as unattended.
+- **Reads PDFs** from the same page load.
+- **Browser sessions for agents**, optional: open a page, then click, type and
+  scroll, over TLS with a pinned key and a token per caller.
+- **An MCP client** in [`mcp/`](mcp/README.md): one stdlib-only Python file
+  that gives Claude Code and other MCP hosts search, scrape, map, crawl and the
+  browser tools.
 
-| Port (setting) | What | Who calls it |
-|---|---|---|
-| `API_PORT` | Firecrawl's `/v2` scrape, search, map and a small synchronous crawl, in Firecrawl's field names and replies. Public pages only. Search goes to SearXNG | anything that speaks Firecrawl's API: its SDKs, agents, the MCP client here |
-| `SESSION_PORT` | Browser sessions over TLS 1.3 with a self-signed key that clients pin, and a bearer token per caller | agents that have to interact with a page |
-| `PORT` | The `POST /scrape` and `GET /health` of Firecrawl's playwright-service, for a self-hosted Firecrawl that wants this as its browser | a Firecrawl API, if you run one |
+## Requirements
 
-The `/v2` fields were checked against self-hosted Firecrawl 2.11.900 and
-against what the `firecrawl-py` 4.17.0 SDK sends. Firecrawl's hosted-only
-endpoints (extract, agent, research, monitor) and scrape's page `actions` are
-not offered. Crawl answers synchronously with every page it loaded, at most
-`CRAWL_MAX_PAGES`, rather than returning a job id to poll; `GET
-/v2/crawl/<id>` says so with a 404.
+- Docker on an x86_64 (amd64) host. The Python dependencies are pinned to
+  x86_64 Linux wheels by hash.
+- A [SearXNG](https://docs.searxng.org/) instance with the JSON output format
+  enabled. `/v2/search` sends every query there, and the API does not start
+  without `SEARXNG_URL`.
 
-The markdown is made here: BeautifulSoup cleans the rendered page and
-markdownify converts it. With `onlyMainContent` (the default) the page's
-`main`, else its only `article`, is kept and navigation, asides, small forms
-and consent banners go. Hidden elements always go, because text a reader
-cannot see is where instructions for a model hide. Phrases aimed at an AI
-reader are flagged in the reply, and cut for callers in `UNATTENDED_CALLERS`.
-PDFs are read with pypdf from the bytes of the same load.
+## Quick start
 
-## Run it
+Build the image and start it with the API on port 3002:
 
 ```bash
+git clone https://github.com/PacketPalantir/rynocrawl.git
+cd rynocrawl
 docker build -t rynocrawl service/
+
 docker run -d --name rynocrawl --init --shm-size 1g \
   --security-opt no-new-privileges:true \
   -v rynocrawl-data:/data --tmpfs /tmp:nosuid,size=512m \
-  -e API_PORT=3002 -e SEARXNG_URL=http://searxng.example:8080 \
+  -e API_PORT=3002 \
+  -e SEARXNG_URL=http://searxng.example:8080 \
   -e CAMOUFOX_TIMEZONE=Europe/London \
-  -p 3002:3002 rynocrawl
+  -p 127.0.0.1:3002:3002 \
+  rynocrawl
 ```
 
 The build downloads the browser and runs a smoke test, so a missing library
-fails the build rather than the first request. `/data` holds the identity, the
-cookie jars and the session port's key; keep it on a volume, or every restart
-is a new machine to every site and a new key to every client.
+fails the build before it can fail a request. Keep `/data` on a volume: it
+holds the browser identity, the cookie jars and the session key. Without it,
+every restart looks like a new machine to every site.
 
-To add sessions, set `SESSION_PORT`, `SESSION_CALLERS` and `SESSION_SOURCES`,
-publish the port, and read the key's pin for the clients:
+Set `CAMOUFOX_TIMEZONE` and `CAMOUFOX_LOCALE` to match where your internet
+connection is. A browser whose clock disagrees with its address stands out.
+
+Check that it is up:
 
 ```bash
-# a caller's token, and the sha256 SESSION_CALLERS holds for it
-token="$(openssl rand -hex 32)"
-printf %s "$token" | sha256sum | cut -c1-64
-
-# the pin clients check, read inside the container, never off the network;
-# the key is made the first time the service starts with SESSION_PORT set
-docker exec rynocrawl python -I /app/service.py --tls-pin
+curl http://127.0.0.1:3002/
 ```
 
-## Settings
+```json
+{"service": "rynocrawl", "status": "healthy", "activePages": 0, "sessions": 0}
+```
 
-All from the environment. Only `SEARXNG_URL` has no default, and the service
-refuses to start the API without it.
+Read a page:
 
-| Setting | Default | What |
+```bash
+curl -s http://127.0.0.1:3002/v2/scrape \
+  -H 'Content-Type: application/json' \
+  -d '{"url": "https://example.com", "formats": ["markdown"]}'
+```
+
+```json
+{
+  "success": true,
+  "data": {
+    "markdown": "This domain is for use in documentation examples without needing permission. ...",
+    "metadata": {
+      "viewport": "width=device-width,initial-scale=1",
+      "title": "Example Domain",
+      "language": "en",
+      "favicon": "data:,",
+      "url": "https://example.com/",
+      "sourceURL": "https://example.com",
+      "statusCode": 200,
+      "contentType": "text/html; charset=utf-8"
+    }
+  }
+}
+```
+
+Firecrawl's SDKs take an API URL. Give them `http://127.0.0.1:3002` and any
+API key; rynocrawl does not check one.
+
+## The API
+
+| Endpoint | Does |
+|---|---|
+| `POST /v2/scrape` | Loads one page and returns `markdown`, `html`, `rawHtml` or `links` |
+| `POST /v2/search` | Searches through SearXNG and returns the results |
+| `POST /v2/map` | Lists a site's URLs from the sitemaps its `robots.txt` names, or `/sitemap.xml` |
+| `POST /v2/crawl` | Loads a site's pages and returns them all in one reply |
+| `GET /` | Health |
+
+Where rynocrawl differs from Firecrawl:
+
+- A crawl is synchronous and small. `POST /v2/crawl` answers once it is done,
+  with every page it loaded, up to `CRAWL_MAX_PAGES` (10). There is no job to
+  poll, and `GET /v2/crawl/<id>` answers 404 with a note saying so.
+- Search returns results without loading them. Scrape the ones you want.
+- Firecrawl's hosted-only endpoints (extract, agent, research, monitor) are
+  not offered. Neither are scrape's page `actions`, search's `scrapeOptions`,
+  or the `screenshot`, `summary`, `json` and `changeTracking` formats. Each
+  refusal says what the service offers instead, and the one for `actions`
+  points to browser sessions.
+- With `onlyMainContent` (the default), the page's `main` element is kept, or
+  its only `article`. Navigation, asides, small forms and consent banners are
+  dropped.
+
+The `/v2` fields were checked against self-hosted Firecrawl 2.11.900 and
+against what the `firecrawl-py` 4.17.0 SDK sends.
+
+## Browser sessions
+
+Some pages need a person's hands: a consent wall, a login, a form. The
+session API lets an agent open a browser tab on the service and act in it.
+It runs on its own port, over TLS 1.3 with a key the service makes the first
+time it starts with `SESSION_PORT` set. Clients pin that key, and each caller has its own bearer token.
+
+To turn it on, set `SESSION_PORT`, `SESSION_CALLERS` and `SESSION_SOURCES`,
+publish the port, and give each client its token and the key's pin.
+
+1. Make a token for each caller and its sha256:
+
+   ```bash
+   token="$(openssl rand -hex 32)"
+   printf %s "$token" | sha256sum | cut -c1-64
+   ```
+
+2. Add the caller to `SESSION_CALLERS` as `name:mode:sha256`. The mode `act`
+   may submit forms and type secrets. The mode `browse` may only read.
+3. Start the container with `SESSION_PORT` set (3010 in the examples here)
+   and the port published, then read the pin from inside it. Reading it over the network would trust whatever answered.
+
+   ```bash
+   docker exec rynocrawl python -I /app/service.py --tls-pin
+   ```
+
+## The MCP client
+
+[`mcp/server.py`](mcp/server.py) is an MCP server over stdio for rynocrawl.
+It is one file of Python 3.11 or later with no dependencies. With Claude Code:
+
+```bash
+claude mcp add rynocrawl -s user \
+  -e RYNOCRAWL_API_URL=http://127.0.0.1:3002 \
+  -e RYNOCRAWL_SESSION_URL=https://127.0.0.1:3010 \
+  -e RYNOCRAWL_SESSION_PIN='sha256//...' \
+  -- python3 -I /path/to/rynocrawl/mcp/server.py
+```
+
+The full server needs the session API as well as `/v2`. Its modes, the token
+login and the browser tools are in [`mcp/README.md`](mcp/README.md).
+
+## Configuration
+
+Everything is set through the environment.
+
+### API
+
+| Setting | Default | Meaning |
 |---|---|---|
-| `API_PORT` | off | the `/v2` API |
-| `SEARXNG_URL` | none, required with `API_PORT` | the SearXNG instance search asks, with `format=json` enabled. Each request carries the caller's address in `X-Forwarded-For`; point it at an address that keeps the header if a limiter there should see who asked. A limiter's 429 is passed back with its reason |
-| `UNATTENDED_CALLERS` | none | networks whose callers no human watches; text that reads as a prompt injection is cut from their pages, not only flagged |
-| `CRAWL_MAX_PAGES`, `CRAWL_MAX_S` | 10, 300 | a crawl's most pages and seconds |
-| `MAP_MAX_LOADS`, `MAP_MAX_S` | 6, 100 | a map's most robots.txt and sitemap loads, and seconds |
-| `SESSION_PORT` | off | the session API |
-| `SESSION_CALLERS` | none | `name:mode:sha256` per caller, space separated. `act` may submit forms and type secrets; `browse` sends nothing but reads. A malformed entry is logged and left out |
-| `SESSION_SOURCES` | none | networks a session caller may connect from; anything else is refused |
-| `SESSION_DENY_DOMAINS` | none | names a session or API load may never reach, with their subdomains: your own domains |
-| `SESSION_DENY_ADDRS` | none | public addresses it may never reach, such as your own exit |
-| `SESSION_IDLE_S`, `SESSION_MAX_S`, `SESSION_MAX_TABS`, `SESSION_NAV_TIMEOUT_MS` | 300, 1800, 4, 30000 | a session's limits |
-| `CAMOUFOX_IDENTITY` | `preset:windows` | `preset:<os>` keeps one fingerprint captured from a real device in `/data`; `synthetic:<os>` makes one per launch |
-| `CAMOUFOX_LOCALE`, `CAMOUFOX_TIMEZONE` | `en-US`, `America/New_York` | set them to match where the exit address is; a mismatch is a tell |
-| `SITE_GAP_MIN_MS`, `SITE_GAP_MAX_MS` | 3000, 9000 | a random gap between loads of one site, drawn fresh each time |
-| `GLOBAL_PER_MINUTE` | 20 | loads a minute across every site |
-| `GLOBAL_PER_HOUR` | 120 | loads an hour across every site, the ceiling on a long run; 0 turns it off |
-| `BLOCK_COOLDOWN_S` | 900 | how long a site that still reads as blocked is left alone |
-| `MAX_QUEUE_MS` | 60000 | a request that would wait longer is answered 429 at once |
-| `CHALLENGE_WAIT_MS`, `SETTLE_MS` | 15000, 3000 | how long a bot wall's challenge may take to clear, and the settle after load |
-| `MAX_CONCURRENT_PAGES`, `RECYCLE_AFTER` | 3, 200 | pages at once, and loads before the browser is restarted |
-| `BLOCK_IMAGES` | `false` | skip images |
-| `PORT`, `DATA_DIR` | 3000, `/data` | the playwright-service face, and where state is kept |
+| `API_PORT` | off | Port for the `/v2` API |
+| `SEARXNG_URL` | none | SearXNG base URL; required when `API_PORT` is set |
+| `UNATTENDED_CALLERS` | none | Networks whose callers no person watches |
+| `CRAWL_MAX_PAGES` | `10` | Most pages in one crawl |
+| `CRAWL_MAX_S` | `300` | Most seconds for one crawl |
+| `MAP_MAX_LOADS` | `6` | Most `robots.txt` and sitemap loads for one map |
+| `MAP_MAX_S` | `100` | Most seconds for one map |
 
-Private addresses are refused on the API and in sessions by the Guard, a
-SOCKS5 proxy inside the process that resolves each name itself and connects to
-the address it checked. `/scrape` on `PORT` has no guard: its caller decides
-what to load.
+Each search carries the caller's address in `X-Forwarded-For`, so a limiter
+on SearXNG sees who asked. A 429 from that limiter is passed back with its
+reason. For callers in `UNATTENDED_CALLERS`, text that reads as a prompt
+injection is cut from the page as well as flagged.
 
-## Tests
+### Pacing
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `SITE_GAP_MIN_MS` | `3000` | Shortest gap between loads of one site |
+| `SITE_GAP_MAX_MS` | `9000` | Longest gap between loads of one site |
+| `GLOBAL_PER_MINUTE` | `20` | Loads a minute across all sites |
+| `GLOBAL_PER_HOUR` | `120` | Loads an hour across all sites; `0` turns it off |
+| `BLOCK_COOLDOWN_S` | `900` | Seconds a site that still looks blocked is left alone |
+| `MAX_QUEUE_MS` | `60000` | Longest wait before a request is answered 429 instead |
+
+The gap for each load is drawn at random between the two site settings.
+
+### Browser
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `CAMOUFOX_IDENTITY` | `preset:windows` | `preset:<os>` or `synthetic:<os>` |
+| `CAMOUFOX_LOCALE` | `en-US` | Browser locale |
+| `CAMOUFOX_TIMEZONE` | `America/New_York` | Browser timezone |
+| `CHALLENGE_WAIT_MS` | `15000` | How long a bot check may take to clear |
+| `SETTLE_MS` | `3000` | Wait after a page loads |
+| `MAX_CONCURRENT_PAGES` | `3` | Pages open at once |
+| `RECYCLE_AFTER` | `200` | Loads before the browser restarts |
+| `BLOCK_IMAGES` | `false` | Skip images |
+
+`preset:<os>` keeps one fingerprint, captured from a real device, in `/data`
+for good. `synthetic:<os>` makes a new one at each launch.
+
+### Sessions
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `SESSION_PORT` | off | Port for the session API |
+| `SESSION_CALLERS` | none | Space-separated `name:mode:sha256` entries |
+| `SESSION_SOURCES` | none | Networks a session caller may connect from |
+| `SESSION_IDLE_S` | `300` | Idle seconds before a session closes |
+| `SESSION_MAX_S` | `1800` | Most seconds a session lasts |
+| `SESSION_MAX_TABS` | `4` | Most tabs in one session |
+| `SESSION_NAV_TIMEOUT_MS` | `30000` | Navigation timeout |
+
+A malformed `SESSION_CALLERS` entry is logged and left out. A caller from
+outside `SESSION_SOURCES` is refused.
+
+### Guard and other
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `SESSION_DENY_DOMAINS` | none | Domains, with their subdomains, that no load may reach |
+| `SESSION_DENY_ADDRS` | none | Public addresses that no load may reach |
+| `PORT` | `3000` | Port for the Firecrawl playwright-service endpoints |
+| `DATA_DIR` | `/data` | Where state is kept |
+
+Both deny lists apply to the API and to sessions.
+
+## Security
+
+- The `/v2` API has no authentication. Anyone who can reach it can make your
+  server load pages from your address. Publish it on localhost, as the quick
+  start does, or on a network you trust, or put an authenticating proxy in
+  front of it.
+- The guard lets the API and sessions reach public addresses only. Add your
+  own domains to `SESSION_DENY_DOMAINS` and your own public address to
+  `SESSION_DENY_ADDRS`, so a page cannot be pointed back at you.
+- `PORT` serves `POST /scrape` and `GET /health` in the shape of Firecrawl's
+  playwright-service, for a self-hosted Firecrawl that wants rynocrawl as its
+  browser. That endpoint has no guard, because its caller decides what to
+  load. It is always on inside the container; publish it only to a Firecrawl
+  you run.
+- `/data` holds the browser identity, its cookies and the session key. Treat
+  the volume as a secret.
+- `SESSION_CALLERS` holds each token's sha256, never the token itself.
+
+## Responsible use
+
+rynocrawl reads the web at about the pace of one person, and its defaults keep
+it there. It reads `robots.txt` only to find sitemaps for `/v2/map`, and it
+does not apply a site's crawl rules. Respecting a site's rules and terms of
+use is up to you.
+
+## Development
+
+The tests run inside the image with no network. Every page they load is a
+server on 127.0.0.1 inside the container, and search goes to a stub.
 
 ```bash
 # the MCP client, against a fake API on 127.0.0.1
 python3 -I mcp/test_server.py
 
-# the service, inside its image, with no network and the fixture names on loopback
+# the service, inside its image
 docker build -t rynocrawl-test service/
 for t in tests/session_test.py tests/api_test.py; do
   docker run --rm -i --network none --shm-size 1g --memory 2g \
@@ -122,79 +296,17 @@ for t in tests/session_test.py tests/api_test.py; do
 done
 ```
 
-No test loads a real site or searches for real. Every page the service tests
-drive is a server on 127.0.0.1 inside the container, and search goes to a
-stub. `ONLY=<part of a test's name>` runs only the tests whose names contain
-it, and `SERVICE_FILE=<path>` tests the package beside that copy of
-`service.py` rather than the image's `/app/service.py`.
+The code layout, the CI gate, dependency updates and how to re-lock
+`requirements.txt` are in [docs/development.md](docs/development.md).
 
-## CI
+## Licence and credits
 
-Forgejo Actions, on any runner that offers the `docker` label, which is
-Forgejo runner's default: Docker per job and the internet. No job needs the
-Docker socket. Each job names its own image by digest, so the runner's image
-is never used: the gate and the audit run on uv's
-`ghcr.io/astral-sh/uv:<version>-python3.13-trixie`, the `service` job on the
-Dockerfile's base.
+rynocrawl is released under the [MIT licence](LICENSE).
 
-| Workflow | When | What fails it |
-|---|---|---|
-| `.forgejo/workflows/quality.yml`, job `gate` | every push to `main`, every PR into it | a secret in a new commit (gitleaks); a ruff finding; a file that `ruff format` would change; a Semgrep finding; a mypy error; hadolint at warning level; a known vulnerability the change adds to `requirements.txt` (osv-scanner); the `service` job's image not being the Dockerfile's base; a failing MCP test |
-| `.forgejo/workflows/quality.yml`, job `service` | the same | `service/install.sh` failing on the base image; the smoke, session or API tests failing |
-| `.forgejo/workflows/audit.yml` | Mondays 11:17 UTC, or by hand | any known vulnerability in `requirements.txt` on `main` |
+The browser is [Camoufox](https://github.com/daijro/camoufox). The build
+downloads the browser, under the Mozilla Public License 2.0, and its Python
+library, under MIT. Search goes through
+[SearXNG](https://github.com/searxng/searxng).
 
-ruff, the format check, Semgrep and mypy judge the whole tree, and each is
-handed the tracked files by name, so an exclude in a config cannot drop a
-file. gitleaks and osv-scanner judge what the change adds, against the commit
-before the push (or a PR's merge base). Run `uv run ruff format` before
-committing. The commit that formatted the tree is in `.git-blame-ignore-revs`;
-`git config blame.ignoreRevsFile .git-blame-ignore-revs` makes local blame
-skip it too.
-
-No finding is silenced on its line: ruff runs with `--ignore-noqa` and Semgrep
-with `--disable-nosem`. An accepted ruff finding is a per-file-ignore in
-`pyproject.toml` with its reason, and a Semgrep rule that is off is named in
-`quality.yml` with its reason. mypy checks against the service's own
-libraries: the gate installs `service/requirements.txt` into a venv of its own
-and runs `uv run mypy --python-executable <that venv's python>`. Its wheels are
-x86_64 Linux only, so elsewhere install the same versions without the hashes.
-
-The Python tools are locked in `uv.lock` (`uv sync --group dev`);
-gitleaks, hadolint, osv-scanner and a snapshot of the open Semgrep rules are
-fetched by version and checked by sha256. Settings: ruff and mypy in
-`pyproject.toml`, hadolint in `.hadolint.yaml`, accepted advisories in
-`osv-scanner.toml` with an `effectiveUntil` date. A check whose tool did not run to the end (a crash,
-a failed download, a config it cannot read) fails the run too, and the report
-lists it apart from findings.
-
-The `service` job tests the service in its own runtime without building the
-image, since a job has no Docker socket. It runs on the Dockerfile's base image
-by the same digest (the gate checks they match), installs with
-`service/install.sh` as the Dockerfile does, and runs the tests as `camoufox`
-with `SERVICE_FILE` pointing at the checkout. A job cannot drop its network
-either, so in place of `--network none`, once the installs are done, `/etc/hosts`
-puts the four fixture names on 127.0.0.1, the resolver points at nothing, and
-the job proves no other name resolves before a test starts. Every page load
-goes through the service's Guard, and the tests refuse, and fail on, any address
-the service's own check would let through.
-
-Renovate opens PRs here, and CI judges them like any other. `renovate.json`
-limits it to digest refreshes of the `python:3.13-slim-bookworm` base image,
-in the Dockerfile and the `service` job alike, digest refreshes of the uv
-image the gate and the audit run on, and the weekly `uv.lock` refresh of the
-CI tools. A new uv is a hand bump in both workflows, and the image's uv must
-be no older than whichever uv last wrote `uv.lock`, or `uv sync --locked`
-can refuse it. `requirements.txt` stays a
-hand re-lock: Renovate's `pip_requirements` manager cannot read the one-line
-`--hash` form, and its hash rewrite would list every platform's wheels. A new
-CPython minor is off for the same reason: the lock is cp313 wheels.
-
-## Re-locking requirements.txt
-
-Every package is pinned to the one Linux wheel pip installs on Python 3.13
-slim-bookworm, by sha256. To re-lock: resolve `camoufox==<v>` and `aiohttp`
-with `uv pip compile` for Python 3.13, download those versions with
-`pip download --only-binary=:all: --python-version 3.13` for the manylinux
-x86_64 platforms, and hash the wheels it picks. Run the session tests after
-any Camoufox or Playwright bump: they pin the undocumented `aria-ref=`
-selector and `aria_snapshot(mode="ai")`.
+rynocrawl implements Firecrawl's public API so that existing tools work with
+it. It is an independent project, not affiliated with Firecrawl or Camoufox.
