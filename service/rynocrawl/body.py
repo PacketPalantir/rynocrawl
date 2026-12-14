@@ -7,7 +7,7 @@ from urllib.parse import urlsplit
 import soupsieve
 
 from .base import ApiError, valid_url
-from .loading import Load
+from .loading import Load, Shot
 from .guard import is_hostname
 from .document import Shape
 
@@ -15,9 +15,12 @@ from .document import Shape
 FORMATS = ("markdown", "html", "rawHtml", "links")
 
 
+# A scrape's screenshot, as Firecrawl's v2 names it, and as firecrawl-py names a
+# full page's (screenshot_full_page), which v2 itself refuses.
+SCREENSHOTS = ("screenshot", "screenshot@fullPage")
+
+
 FORMATS_ELSEWHERE = (
-    "screenshot",
-    "screenshot@fullPage",
     "json",
     "summary",
     "changeTracking",
@@ -223,11 +226,13 @@ class Body:
             return {}
         return v
 
-    def formats(self, key):
+    def formats(self, key, screenshot=False):
+        """(The format names asked for, each once, in order; the Shot asked for, or None).
+        A screenshot is offered where screenshot is true, which is a scrape."""
         v = self.of(key, list, "array")
         if v is MISSING:
-            return ["markdown"]
-        out = []
+            return ["markdown"], None
+        out, shot = [], None
         for i, item in enumerate(v):
             name = item.get("type") if isinstance(item, dict) else item
             if not isinstance(name, str):
@@ -235,22 +240,48 @@ class Body:
             elif name in FORMATS:
                 if name not in out:
                     out.append(name)
+            elif name in SCREENSHOTS and not screenshot:
+                self.add("custom", [key, i], "the screenshot format is offered on /v2/scrape only")
+            elif name in SCREENSHOTS:
+                if shot is not None:
+                    self.add("custom", [key, i], "You may only specify one screenshot format")
+                    continue
+                shot = self.shot(item, [key, i], name == "screenshot@fullPage")
+                out.append("screenshot")
             elif name in FORMATS_ELSEWHERE:
                 self.add(
                     "custom",
                     [key, i],
                     "the %s format is not offered here; this service "
-                    "makes markdown, html, rawHtml and links" % name,
+                    "makes markdown, html, rawHtml, links and screenshot" % name,
                 )
             else:
                 self.add(
                     "invalid_enum_value",
                     [key, i],
                     "Invalid enum value. Expected %s, received '%s'"
-                    % (" | ".join("'%s'" % f for f in FORMATS), name),
-                    options=list(FORMATS),
+                    % (" | ".join("'%s'" % f for f in FORMATS + ("screenshot",)), name),
+                    options=[*FORMATS, "screenshot"],
                 )
-        return out
+        return out, shot
+
+    def shot(self, item, path, full_page):
+        """The Shot a screenshot format asks for: "screenshot", or an object with fullPage,
+        quality (1 to 100) and viewport ({width, height}, up to Firecrawl's 7680x4320)."""
+        if not isinstance(item, dict):
+            return Shot(full_page=full_page)
+        b = Body(item, ("type", "fullPage", "quality", "viewport"), path=self.path + path, issues=self.issues)
+        full_page = b.bool("fullPage", full_page)
+        quality = b.int("quality", Shot.quality, 1, 100)
+        size = b.of("viewport", dict, "object")
+        if size is MISSING:
+            return Shot(full_page, quality)
+        v = Body(size, ("width", "height"), path=b.path + ["viewport"], issues=self.issues)
+        for k in ("width", "height"):
+            if v.value(k) is MISSING:
+                v.add("invalid_type", [k], "Required", expected="number", received="undefined")
+        width, height = v.int("width", None, 1, 7680), v.int("height", None, 1, 4320)
+        return Shot(full_page, quality, (width, height) if width and height else None)
 
 
 COMMON_KEYS = ("origin", "integration")
@@ -292,12 +323,14 @@ def common(b):
     return re.sub(r"[^\w.@:+-]", "", b.str("origin", max_len=200) or "", flags=re.ASCII)[:64] or "-"
 
 
-def scrape_options(b):
+def scrape_options(b, screenshot=False):
     """What a scrape honours, read from b: how to load the page and what to make of it.
     An API load moves like a person. Firecrawl's knobs that change nothing here (the
-    cache, ads, mobile, the proxy tier) are checked for type and dropped."""
+    cache, ads, mobile, the proxy tier) are checked for type and dropped. screenshot
+    offers the screenshot format, which only a scrape takes."""
+    formats, shot = b.formats("formats", screenshot)
     shape = Shape(
-        formats=tuple(b.formats("formats")),
+        formats=tuple(formats),
         only_main=b.bool("onlyMainContent", True),
         include=tuple(b.strings("includeTags", soupsieve.compile, "a CSS selector this service reads")),
         exclude=tuple(b.strings("excludeTags", soupsieve.compile, "a CSS selector this service reads")),
@@ -308,6 +341,7 @@ def scrape_options(b):
         headers=b.headers("headers"),
         skip_tls=b.bool("skipTlsVerification", False),
         human=True,
+        shot=shot,
     )
     for key in ("removeBase64Images", "mobile", "blockAds", "fastMode", "storeInCache", "zeroDataRetention"):
         b.bool(key, None)

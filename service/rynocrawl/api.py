@@ -17,7 +17,7 @@ from . import __version__, egress
 from .base import ApiError, first_line, log, network_list, registrable_domain, remote_ip, valid_url, whole
 from .browser import holder, sessions
 from .pacing import MAX_QUEUE_MS, Refused, pacer
-from .loading import LOAD_BASE_S, REASONS, Load
+from .loading import LOAD_BASE_S, REASONS, SHOT_S, Load
 from .injection import CUT_MARK, injection_rules, log_injection, safe_host
 from .document import CONVERT_MAX_S, PDF_MAX_S, Shape, crawl_skip, link_injections
 from .body import Body, COMMON_KEYS, MISSING, SCRAPE_ELSEWHERE, SCRAPE_KEYS, common, scrape_options
@@ -242,11 +242,13 @@ async def api_root(request):
 def api_limits():
     """The bounds a client needs to know how long to wait for an answer, in seconds:
     a load's turn (queueS), what a load takes besides twice its timeout and its
-    waitFor (loadS), a whole crawl and a whole map, and their size caps. loadS
-    runs to the document: it counts a PDF's read and the conversion."""
+    waitFor (loadS), what a screenshot adds to it (shotS), a whole crawl and a
+    whole map, and their size caps. loadS runs to the document: it counts a PDF's
+    read and the conversion."""
     return {
         "queueS": MAX_QUEUE_MS / 1000,
         "loadS": LOAD_BASE_S + PDF_MAX_S + CONVERT_MAX_S,
+        "shotS": SHOT_S,
         "crawlS": CRAWL_MAX_S,
         "crawlPages": CRAWL_MAX_PAGES,
         "mapS": MAP_MAX_S,
@@ -257,10 +259,19 @@ def api_limits():
 async def api_scrape(request):
     b = Body(await api_body(request), ("url",) + SCRAPE_KEYS + COMMON_KEYS, SCRAPE_ELSEWHERE)
     url = b.url("url")
-    how, shape = scrape_options(b)
+    how, shape = scrape_options(b, screenshot=True)
     origin = common(b)
     b.done()
     cut = unattended(request)
+    if cut and how.shot is not None:
+        # An image cannot be screened for prompt injection or cut, and a model that
+        # reads it reads text the markdown never carried.
+        raise ApiError(
+            403,
+            "the screenshot format is not offered to a caller that runs unattended "
+            "(UNATTENDED_CALLERS), since an image cannot be screened for prompt injection",
+            code="SCREENSHOT_REFUSED",
+        )
     doc = await scrape_doc(
         url,
         how,

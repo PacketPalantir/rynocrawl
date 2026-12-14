@@ -3,6 +3,7 @@ Pacer, and what came back made into a document.
 """
 
 import asyncio
+import base64
 import re
 import time
 import zlib
@@ -246,10 +247,7 @@ async def scrape_doc(url, how, shape, caller="-", need_links=False):
             status = 504 if "imeout" in first or "TIMEOUT" in first else 502
             return failed_document(url, shape.formats, status, "%s: %s" % (REASONS[status], cause(exc)))
         raise ApiError(500, "the page could not be loaded: %s" % cause(exc), code="SCRAPE_FAILED") from None
-    try:
-        doc = await make_document(result, url, shape)
-    except FileProblem as exc:
-        raise ApiError(422, str(exc), code="FILE_UNREADABLE") from None
+    doc = await documented(result, url, shape)
     log.info(
         "api scraped %s for %s status=%s chars=%d %dms",
         host,
@@ -276,6 +274,32 @@ def file_text(body):
         if unpack.unconsumed_tail or not unpack.eof:
             return None
     return body.decode("utf-8", "replace")
+
+
+async def documented(result, url, shape):
+    """make_document()'s document, with the screenshot when shape asks for one. Raises
+    ApiError 422 for a file the service cannot read."""
+    # The image stays out of make_document(), which has no use for it.
+    shot, notes = result.pop("screenshot", None), result.pop("shotNotes", [])
+    try:
+        doc = await make_document(result, url, shape)
+    except FileProblem as exc:
+        raise ApiError(422, str(exc), code="FILE_UNREADABLE") from None
+    if "screenshot" in shape.formats:
+        with_screenshot(doc, shot, notes)
+    return doc
+
+
+def with_screenshot(doc, data, notes):
+    """Add to doc the screenshot a scrape asked for, and a warning for each note on it.
+
+    The image is a data: URL holding the JPEG. Firecrawl's cloud sends a link to
+    an image it stores, and rynocrawl stores nothing. An image that could not be
+    taken is "", and a note says why.
+    """
+    doc["screenshot"] = "data:image/jpeg;base64," + base64.b64encode(data).decode("ascii") if data else ""
+    if notes:
+        doc["warning"] = "; ".join([w for w in (doc.get("warning"),) if w] + notes)
 
 
 async def fetch_file(url, deadline, caller="-"):

@@ -447,10 +447,10 @@ def wait_ms_fits(a):
 
 # The service's /v2 limits, as GET / reports them (its api_limits()): a load's turn,
 # what a load takes besides twice its timeout and its waitFor, a PDF's read and the
-# conversion counted, a whole crawl and a whole map, in seconds, and the most URLs a
-# map returns. Read by the first call that needs them; until a read succeeds, the
-# service's defaults.
-API_LIMITS = {"queueS": 60, "loadS": 123, "crawlS": 300, "mapS": 100, "mapUrls": 5000}
+# conversion counted, what a screenshot adds to it, a whole crawl and a whole map, in
+# seconds, and the most URLs a map returns. Read by the first call that needs them;
+# until a read succeeds, the service's defaults.
+API_LIMITS = {"queueS": 60, "loadS": 123, "shotS": 20, "crawlS": 300, "mapS": 100, "mapUrls": 5000}
 _api_limits: dict[str, float] = {}
 # Seconds a call waits past the service's own bound, for the reply to be made and sent.
 MARGIN_S = 30
@@ -815,9 +815,12 @@ def run_scrape(a):
     for k in ("waitFor", "timeout"):
         if k in a:
             body[k] = a[k]
-    # The load's turn, then its hard stop: twice its timeout, its waitFor and the rest.
+    # The load's turn, then its hard stop: twice its timeout, its waitFor and the rest,
+    # and the screenshot's time when one is asked for.
     lim = service_limits()
     stop = (2 * a.get("timeout", SCRAPE_TIMEOUT) + a.get("waitFor", 0)) / 1000 + lim["loadS"]
+    if "screenshot" in a["formats"]:
+        stop += lim["shotS"]
     data = post("scrape", body, wait_s(lim["queueS"] + stop))
     doc = data.get("data") or {}
     meta = doc.get("metadata") or {}
@@ -847,6 +850,13 @@ def run_scrape(a):
         parts.append(
             f"The site answered {status}: what follows may be its error page or a bot wall, not the content."
         )
+    return scrape_content(doc, parts, a)
+
+
+def scrape_content(doc, parts, a):
+    """The scrape's reply: parts, then each text format asked for, trimmed to maxChars,
+    and the screenshot as an image block before them when one was asked for."""
+    image = None
     for fmt in a["formats"]:
         if fmt == "markdown":
             parts.append("\n" + (doc.get("markdown") or "(no markdown)"))
@@ -855,7 +865,28 @@ def run_scrape(a):
             parts.append(f"\nLinks ({len(links)}):\n" + "\n".join(str(x) for x in links))
         elif fmt in ("html", "rawHtml"):
             parts.append(f"\n{fmt}:\n" + (doc.get(fmt) or f"(no {fmt})"))
-    return trim("\n".join(parts), a["maxChars"], "A larger maxChars loads the page again.")
+        elif fmt == "screenshot":
+            image = shot_block(doc)
+            if image is None:
+                parts.append("\n(no screenshot)")
+    text = trim("\n".join(parts), a["maxChars"], "A larger maxChars loads the page again.")
+    return [image, {"type": "text", "text": text}] if image else text
+
+
+SHOT_PREFIX = "data:image/jpeg;base64,"
+BASE64_RE = re.compile(r"[A-Za-z0-9+/]+={0,2}")
+
+
+def shot_block(doc):
+    """The scrape's screenshot as an MCP image block, or None when the reply holds no
+    JPEG data: URL."""
+    shot = doc.get("screenshot")
+    if not isinstance(shot, str) or not shot.startswith(SHOT_PREFIX):
+        return None
+    data = shot[len(SHOT_PREFIX) :]
+    if not BASE64_RE.fullmatch(data):
+        return None
+    return {"type": "image", "data": data, "mimeType": "image/jpeg"}
 
 
 def run_map(a):
@@ -1558,9 +1589,10 @@ TOOLS = [
             P(
                 "formats",
                 "string[]",
-                "What to return.",
+                "What to return. screenshot is a JPEG of the top of the page, as the browser's "
+                "window shows it.",
                 default=["markdown"],
-                enum=("markdown", "links", "html", "rawHtml"),
+                enum=("markdown", "links", "html", "rawHtml", "screenshot"),
             ),
             P("onlyMainContent", "boolean", "Drop navigation, headers and footers.", default=True),
             P(

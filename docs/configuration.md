@@ -236,7 +236,8 @@ or a reverse proxy's name passed through in `Host`, needs that name in
 
 `UNATTENDED_CALLERS` applies to the API and to browser sessions. For a caller
 on one of its networks, text that reads as a prompt injection is removed as
-well as flagged.
+well as flagged. Such a caller is refused a scrape's screenshot, because an
+image cannot be screened.
 
 `UNATTENDED_CALLERS` and `SESSION_SOURCES` match the address a connection
 arrives from inside the container. A caller on the Docker host that connects
@@ -345,6 +346,8 @@ with no other page and no session open.
 | `FILE_MAX_BYTES` | `20971520` (20 MB) | 0 to 2^40 | Largest PDF, download, sitemap, or JSON, text, XML or feed response, unpacked |
 | `PDF_MAX_S` | `20` | 0.1 to 3600 | Seconds a PDF may take to read |
 | `CONVERT_MAX_S` | `30` | 0.1 to 3600 | Seconds a loaded page, text response or PDF's text may take to become the answer |
+| `SCREENSHOT_MAX_HEIGHT` | `16000` | 1 to 32767 | Tallest full-page screenshot, in pixels |
+| `SCREENSHOT_MAX_BYTES` | `10485760` (10 MB) | 1 to 2^40 | Largest screenshot a scrape returns, as JPEG |
 
 `LOAD_MAX_BYTES` counts bytes on the wire, so it measures TLS and compressed
 sizes, and it applies to each connection. A connection that goes over it is

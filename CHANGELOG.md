@@ -11,6 +11,11 @@ The first tagged release.
 
 - A Firecrawl-compatible `/v2` API: scrape, search through SearXNG, map, and a
   small synchronous crawl, with Firecrawl's field names and replies.
+- Scrape takes Firecrawl's `screenshot` format, as a name or as an object with
+  `fullPage`, `quality` and `viewport`. The image comes back in
+  `data.screenshot` as a JPEG `data:` URL. A viewport larger than the browser
+  identity's screen is shrunk to the screen, and a full page is cut at
+  `SCREENSHOT_MAX_HEIGHT`. The reply's `warning` says when either happens.
 - Pages load in Camoufox, a Firefox build that presents one fingerprint copied
   from a real computer. Cookies are kept for each site.
 - The Pacer holds loads to one person's reading pace, per site and overall,
@@ -36,10 +41,12 @@ The first tagged release.
   which are killed past their limits.
 - Prompt-injection screening flags phrases aimed at an AI reader in the text,
   hidden text, links, attributes and metadata. For callers in
-  `UNATTENDED_CALLERS`, it also cuts them.
+  `UNATTENDED_CALLERS`, it also cuts them. Those callers are refused a
+  screenshot, since an image cannot be screened.
 
 ### The MCP client
 
 - `mcp/server.py` connects Claude Code and other MCP clients to the API and to
   browser sessions. It reports the same version as the service.
+- Its `scrape` returns a screenshot of the browser's window as an image block.
 - It takes its waits from the limits on the service's `GET /`.

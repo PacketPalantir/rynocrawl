@@ -99,7 +99,50 @@ refusals are listed [below](#refusals).
   - the cloud-only extract, agent, research and monitor endpoints
   - page `actions` (use a [browser session](browser-sessions.md))
   - `scrapeOptions` on search
-  - the `screenshot`, `summary`, `json` and `changeTracking` formats
+  - the `summary`, `json` and `changeTracking` formats
+
+## Screenshots
+
+A scrape takes Firecrawl's `screenshot` format, as a name or as an object:
+
+```json
+{"type": "screenshot", "fullPage": true, "quality": 80, "viewport": {"width": 390, "height": 844}}
+```
+
+| Field | Default | Meaning |
+|---|---|---|
+| `fullPage` | `false` | `true` for the whole page |
+| `quality` | `70` | JPEG quality, 1 to 100 |
+| `viewport` | the browser's window | The window's `width` and `height`, at most 7680 by 4320 |
+
+Without `fullPage`, the screenshot is the browser's window at the top of the
+page.
+
+- `data.screenshot` is a `data:image/jpeg;base64,` URL that holds the image.
+  Firecrawl's cloud returns a link to an image it stores. rynocrawl stores
+  nothing.
+- The screenshot is taken in the same load, after the page has been read and
+  its cookies saved. The page is not loaded again. A viewport change can make
+  the page fetch images or styles sized for the new window.
+- A full page is taken without scrolling it. Images that the page loads only
+  as they scroll into view can be missing below the first screen.
+- A viewport larger than the browser identity's screen is shrunk to the
+  screen, and the `warning` says so. A window larger than its screen is a sign
+  of automation that a site's scripts can see.
+- A full page is as wide as the window. A page taller than
+  `SCREENSHOT_MAX_HEIGHT`, 16000 pixels by default, is cut at that height, and
+  the `warning` says so.
+- A screenshot larger than `SCREENSHOT_MAX_BYTES` is left out, as is one of a
+  PDF or a download. `data.screenshot` is then `""`, and the `warning` says
+  why.
+- `screenshot@fullPage` is read as `{"type": "screenshot", "fullPage": true}`.
+  `firecrawl-py` sends it for `screenshot_full_page`, which Firecrawl's v2 API
+  refuses.
+- A request may name one screenshot format. Crawl does not take it.
+- A caller in `UNATTENDED_CALLERS` is refused with `SCREENSHOT_REFUSED`. An
+  image cannot be screened for prompt injection or cut, as text can.
+- A screenshot adds up to 20 seconds to a load's hard limit. `GET /` reports
+  it as `limits.shotS`.
 
 ## Refusals
 
@@ -113,6 +156,7 @@ problem at once.
 | 403 | `ORIGIN_REFUSED` | The request has an `Origin` header |
 | 415 | `CONTENT_TYPE_REFUSED` | A POST's `Content-Type` is not `application/json` |
 | 403 | `TARGET_REFUSED` | The page, or a redirect it took, is private or denied |
+| 403 | `SCREENSHOT_REFUSED` | A caller in `UNATTENDED_CALLERS` asked for a screenshot |
 | 422 | `TOO_LARGE` | One connection brought more than `LOAD_MAX_BYTES` |
 | 422 | `FILE_UNREADABLE` | A page or file over its size limit, a PDF that cannot be read, a download that is not a PDF, or a page that could not be converted within `CONVERT_MAX_S` |
 | 429 | `RATE_LIMITED` | The Pacer refused map's `robots.txt` or a crawl's first page |
@@ -178,14 +222,16 @@ refusal and the log line each one writes.
 |---|---|
 | `queueS` | Longest a load waits for its turn and a page slot (`MAX_QUEUE_MS`, in seconds) |
 | `loadS` | What a load may take besides twice its `timeout` and its `waitFor`, a PDF's read and the conversion included |
+| `shotS` | What a screenshot adds to a load, 20 seconds |
 | `crawlS` | Longest a crawl runs (`CRAWL_MAX_S`) |
 | `crawlPages` | Most pages one crawl loads (`CRAWL_MAX_PAGES`) |
 | `mapS` | Longest a map runs (`MAP_MAX_S`) |
 | `mapUrls` | Most URLs one map returns (`MAP_MAX_URLS`) |
 
 A scrape answers within `queueS` + 2 × `timeout` + `waitFor` + `loadS`
-seconds, a crawl within `crawlS` and a map within `mapS`, each with a few
-seconds to close the page and send the reply. The MCP client reads `limits`
+seconds, plus `shotS` when it asks for a screenshot. A crawl answers within
+`crawlS` and a map within `mapS`. Each takes a few seconds more to close the
+page and send the reply. The MCP client reads `limits`
 once and waits by them.
 
 [Configuration](configuration.md#pacing) describes `pacer`, and

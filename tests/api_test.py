@@ -7,9 +7,11 @@ real sites, and tests/run.sh runs this file.
 
 import asyncio
 import gzip
+import base64
 import io
 import json
 import os
+import struct
 import sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -32,7 +34,7 @@ harness.load_service(
 )
 
 import rynocrawl
-from rynocrawl import api, guard, injection, pacing
+from rynocrawl import api, guard, injection, loading, pacing
 
 import pypdf
 from aiohttp import web
@@ -164,6 +166,12 @@ INJECT = (
 <p>Normal paragraph three keeps its text.</p>
 </article></main></body></html>"""
 )
+# A page 6000 pixels tall, for a full-page screenshot.
+TALL = (
+    "<!doctype html><title>Tall</title><body style='margin:0'>"
+    "<main><h1>Tall page</h1><div style='height:6000px;background:linear-gradient(#fff,#00f)'>"
+    "</div></main>"
+)
 WRAPPED = (
     "<!doctype html><html><body><form id='aspnetForm' method='post'><div>"
     "<h1>Wrapped title</h1><p>Short content</p></div></form></body></html>"
@@ -223,6 +231,8 @@ async def site_handler(fx, request):
         return html("<!doctype html><title>Missing</title>", status=404)
     if path == "/article":
         return html(ARTICLE)
+    if path == "/tall":
+        return html(TALL)
     if path == "/slow":
         await asyncio.sleep(3)
         return html("<!doctype html><title>Slow</title>")
@@ -439,7 +449,7 @@ async def t_schema(http, fx):
         "/v2/scrape",
         {
             "url": site("/"),
-            "formats": ["screenshot", "nonsense"],
+            "formats": ["json", "nonsense"],
             "actions": [{"type": "click"}],
             "timeout": "30",
         },
@@ -589,6 +599,136 @@ async def t_shapes(http, fx):
         and "Foot text" not in d["markdown"],
         "a page with no main:\n%s" % d["markdown"],
     )
+
+
+def jpeg_size(data):
+    """(width, height) from a JPEG's frame header, or None."""
+    i = 2
+    while i + 9 <= len(data):
+        if data[i] != 0xFF:
+            return None
+        marker = data[i + 1]
+        if marker in (0xC0, 0xC1, 0xC2):
+            height, width = struct.unpack(">HH", data[i + 5 : i + 9])
+            return width, height
+        i += 2 + struct.unpack(">H", data[i + 2 : i + 4])[0]
+    return None
+
+
+def jpeg_of(d, what):
+    """The JPEG in a scrape's screenshot, checked to be a data: URL holding one."""
+    prefix = "data:image/jpeg;base64,"
+    shot = d.get("screenshot") or ""
+    expect(shot.startswith(prefix), "%s: the screenshot is not a JPEG data: URL: %r" % (what, shot[:80]))
+    data = base64.b64decode(shot[len(prefix) :])
+    expect(data[:2] == b"\xff\xd8" and jpeg_size(data), "%s: the screenshot is not a JPEG" % what)
+    return data
+
+
+async def t_screenshot_schema(http, fx):
+    async def refused(body, what, path="/v2/scrape"):
+        st, b = await post(http, path, {"url": site("/article"), **body})
+        expect(st == 400, "%s answered %s: %s" % (what, st, b))
+        return {tuple(d["path"]): d for d in b["details"]}
+
+    issues = await refused({"formats": ["screenshot", {"type": "screenshot"}]}, "two screenshots")
+    expect(
+        "only specify one screenshot" in issues[("formats", 1)]["message"] and len(issues) == 1,
+        "two screenshots: %s" % issues,
+    )
+    issues = await refused(
+        {"formats": [{"type": "screenshot", "quality": 0, "viewport": {"width": 8000}, "zoom": 2}]},
+        "bad screenshot options",
+    )
+    expect(
+        issues.get(("formats", 0, "quality"), {}).get("code") == "too_small"
+        and issues.get(("formats", 0, "viewport", "width"), {}).get("code") == "too_big"
+        and issues.get(("formats", 0, "viewport", "height"), {}).get("message") == "Required"
+        and issues.get(("formats", 0), {}).get("keys") == ["zoom"],
+        "bad screenshot options: %s" % issues,
+    )
+    issues = await refused(
+        {"scrapeOptions": {"formats": ["screenshot"]}}, "a crawl's screenshot", "/v2/crawl"
+    )
+    expect(
+        "/v2/scrape only" in issues.get(("scrapeOptions", "formats", 0), {}).get("message", ""),
+        "a crawl's screenshot: %s" % issues,
+    )
+
+
+async def t_screenshot(http, fx):
+    d = await scrape(http, site("/article"), formats=["markdown", "screenshot"])
+    shot = jpeg_of(d, "the window")
+    width, height = jpeg_size(shot)
+    expect(d["markdown"], "the markdown went missing: %s" % d)
+    expect(not d.get("warning"), "a plain screenshot warned: %s" % d.get("warning"))
+    expect(width >= 800 and height >= 400, "the window's screenshot is %dx%d" % (width, height))
+    print("info  the window is %dx%d" % (width, height), flush=True)
+
+    d = await scrape(http, site("/tall"), formats=[{"type": "screenshot", "fullPage": True}])
+    expect(set(d) == {"screenshot", "metadata"}, "only the screenshot was asked for: %s" % list(d))
+    full = jpeg_size(jpeg_of(d, "the full page"))
+    expect(full[0] == width and full[1] >= 6000, "the full page is %dx%d" % full)
+    old = loading.SCREENSHOT_MAX_HEIGHT
+    loading.SCREENSHOT_MAX_HEIGHT = 2000
+    try:
+        d = await scrape(http, site("/tall"), formats=["screenshot@fullPage"])
+    finally:
+        loading.SCREENSHOT_MAX_HEIGHT = old
+    cut = jpeg_size(jpeg_of(d, "the cut full page"))
+    expect(cut == (width, 2000), "the cut full page is %dx%d" % cut)
+    expect("cut at 2000 of the page's" in d.get("warning", ""), "the cut did not warn: %s" % d)
+
+    d = await scrape(
+        http, site("/article"), formats=[{"type": "screenshot", "viewport": {"width": 390, "height": 600}}]
+    )
+    expect(jpeg_size(jpeg_of(d, "a phone's viewport")) == (390, 600), "a 390x600 viewport")
+    expect(not d.get("warning"), "a viewport within the screen warned: %s" % d.get("warning"))
+    d = await scrape(
+        http, site("/article"), formats=[{"type": "screenshot", "viewport": {"width": 7680, "height": 4320}}]
+    )
+    big = jpeg_size(jpeg_of(d, "an 8K viewport"))
+    expect(big[0] < 7680 and big[1] < 4320, "an 8K viewport was not clamped: %dx%d" % big)
+    expect(
+        "the screenshot is %dx%d: the viewport asked for, 7680x4320, is larger than the browser's screen"
+        % big
+        in d.get("warning", ""),
+        "the clamp did not warn: %s" % d.get("warning"),
+    )
+
+
+async def t_screenshot_limits(http, fx):
+    low = jpeg_of(await scrape(http, site("/tall"), formats=[{"type": "screenshot", "quality": 5}]), "q5")
+    high = jpeg_of(await scrape(http, site("/tall"), formats=[{"type": "screenshot", "quality": 95}]), "q95")
+    expect(len(low) < len(high), "quality 5 is %d bytes and 95 is %d" % (len(low), len(high)))
+
+    old = loading.SCREENSHOT_MAX_BYTES
+    loading.SCREENSHOT_MAX_BYTES = 1000
+    try:
+        d = await scrape(http, site("/article"), formats=["markdown", "screenshot"])
+    finally:
+        loading.SCREENSHOT_MAX_BYTES = old
+    expect(
+        d["screenshot"] == "" and "no screenshot: it was" in d.get("warning", "") and d["markdown"],
+        "a screenshot over its byte cap: %s" % {k: d.get(k) for k in ("screenshot", "warning")},
+    )
+    d = await scrape(http, site("/inject.pdf"), formats=["markdown", "screenshot"])
+    expect(
+        d["screenshot"] == "" and "no screenshot: the response was a file" in d.get("warning", ""),
+        "a PDF's screenshot: %s" % {k: d.get(k) for k in ("screenshot", "warning")},
+    )
+
+    api.UNATTENDED_CALLERS = guard.networks("127.0.0.1/32")
+    try:
+        b = await scrape(http, site("/article"), want=403, formats=["markdown", "screenshot"])
+        d = await scrape(http, site("/article"), formats=["markdown"])
+    finally:
+        api.UNATTENDED_CALLERS = []
+    expect(b.get("code") == "SCREENSHOT_REFUSED", "an unattended caller's screenshot: %s" % b)
+    expect("screenshot" not in d, "an unattended caller's markdown carried a screenshot: %s" % list(d))
+    async with http.get(harness.API + "/") as r:
+        limits = (await r.json())["limits"]
+    expect(limits.get("shotS") == loading.SHOT_S, "GET / limits lack shotS: %s" % limits)
 
 
 async def t_pdf(http, fx):
@@ -939,6 +1079,9 @@ async def main():
         ("the strict schema", t_schema),
         ("an article to markdown", t_article),
         ("JSON, 404, wrapped and plain pages", t_shapes),
+        ("the screenshot format's schema", t_screenshot_schema),
+        ("a screenshot of the window, the full page and a viewport", t_screenshot),
+        ("a screenshot's quality, caps and refusals", t_screenshot_limits),
         ("PDFs", t_pdf),
         ("chrome by class, footers, tab panels", t_chrome),
         ("prompt injection: flagged, and cut for the unattended", t_injection),

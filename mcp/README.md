@@ -86,7 +86,7 @@ with `/mcp`.
 | Tool | Endpoint | Arguments |
 |---|---|---|
 | `search` | `POST /v2/search` | `query`, `limit` (5, at most 10) |
-| `scrape` | `POST /v2/scrape` | `url`, `formats` (`markdown`, `links`, `html`, `rawHtml`), `onlyMainContent`, `waitFor`, `timeout`, `maxChars` |
+| `scrape` | `POST /v2/scrape` | `url`, `formats` (`markdown`, `links`, `html`, `rawHtml`, `screenshot`), `onlyMainContent`, `waitFor`, `timeout`, `maxChars` |
 | `map` | `POST /v2/map` | `url`, `limit` (200), `search` |
 | `crawl` | `POST /v2/crawl` | `url`, `limit` (10, at most 1000), `includePaths`, `excludePaths`, `maxDiscoveryDepth`, `maxChars` |
 
@@ -99,6 +99,10 @@ with `/mcp`.
 - An argument the tool does not list is refused by name. Dropping it silently
   could lead the model to trust a filter that was never applied.
 - Search operators such as `site:` and `filetype:pdf` go in the query.
+- Scrape's `screenshot` returns an image block, a JPEG of the top of the page
+  in the browser's window. The client offers the window only. A full page can
+  be many thousands of pixels tall, and a model's image input shrinks such an
+  image past reading or refuses it.
 - Map reads the site's `robots.txt` and sitemaps. If they give no URLs, the
   service loads its start page and returns that page's links. Each of these
   is a paced browser load from the shared address, as a scrape is: up to the

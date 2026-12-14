@@ -523,9 +523,49 @@ class BodyShaping(Base):
         self.assertEqual(self.fake.seen, [])
 
     def test_bad_format(self):
-        text, err = self.call("scrape", {"url": PUBLIC, "formats": ["screenshot"]})
+        text, err = self.call("scrape", {"url": PUBLIC, "formats": ["json"]})
         self.assertTrue(err)
-        self.assertIn("screenshot", text)
+        self.assertIn("json", text)
+
+    def test_scrape_screenshot_is_an_image_block(self):
+        jpeg = base64.b64encode(b"\xff\xd8\xff\xe0 a jpeg").decode("ascii")
+        self.fake.routes[("POST", "/v2/scrape")] = (
+            200,
+            {
+                "success": True,
+                "data": {
+                    "markdown": "# Hi",
+                    "screenshot": "data:image/jpeg;base64," + jpeg,
+                    "metadata": {"url": PUBLIC, "statusCode": 200, "title": "T"},
+                },
+            },
+        )
+        r = server.call_tool("scrape", {"url": PUBLIC, "formats": ["markdown", "screenshot"]})
+        self.assertFalse(r["isError"])
+        self.assertEqual(r["content"][0], {"type": "image", "data": jpeg, "mimeType": "image/jpeg"})
+        self.assertIn("# Hi", r["content"][1]["text"])
+        self.assertNotIn(jpeg, r["content"][1]["text"])
+        self.assertEqual(self.fake.seen[0][2]["formats"], ["markdown", "screenshot"])
+
+    def test_scrape_without_a_screenshot_says_so(self):
+        for shot in ("", "data:image/png;base64,AAAA", "data:image/jpeg;base64,not base64!"):
+            with self.subTest(shot=shot):
+                self.fake.routes[("POST", "/v2/scrape")] = (
+                    200,
+                    {
+                        "success": True,
+                        "data": {
+                            "screenshot": shot,
+                            "warning": "no screenshot: the response was a file",
+                            "metadata": {"url": PUBLIC, "statusCode": 200},
+                        },
+                    },
+                )
+                r = server.call_tool("scrape", {"url": PUBLIC, "formats": ["screenshot"]})
+                self.assertFalse(r["isError"])
+                self.assertEqual([c["type"] for c in r["content"]], ["text"])
+                self.assertIn("(no screenshot)", r["content"][0]["text"])
+                self.assertIn("Warning: no screenshot: the response was a file", r["content"][0]["text"])
 
     def test_missing_required(self):
         text, err = self.call("scrape", {})
@@ -611,6 +651,20 @@ class ServiceLimits(Base):
         self.assertEqual(got["/v2/map"], server.wait_s(400))
         self.assertEqual(got["/v2/scrape"], server.wait_s(10 + (2 * 40000 + 2000) / 1000 + 20))
         self.assertEqual(self.fake.seen[-2][2]["limit"], 9000)
+
+    def test_a_screenshot_adds_its_time_to_the_wait(self):
+        limits = {"queueS": 10, "loadS": 20, "shotS": 7}
+        self.fake.routes[("GET", "/")] = (200, {"status": "healthy", "limits": limits})
+        self.fake.routes[("POST", "/v2/scrape")] = (
+            200,
+            {"success": True, "data": {"screenshot": "", "metadata": {"url": PUBLIC, "statusCode": 200}}},
+        )
+        got, spy = self.waits()
+        with spy:
+            self.assertFalse(
+                server.call_tool("scrape", {"url": PUBLIC, "formats": ["screenshot"]})["isError"]
+            )
+        self.assertEqual(got["/v2/scrape"], server.wait_s(10 + 2 * 30000 / 1000 + 20 + 7))
 
     def test_defaults_until_the_service_says(self):
         self.fake.routes[("GET", "/")] = (503, {"status": "unhealthy"})
