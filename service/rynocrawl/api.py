@@ -15,7 +15,7 @@ from aiohttp import ClientSession, ClientTimeout, web
 
 from .base import ApiError, first_line, log, registrable_domain, remote_ip, valid_url
 from .browser import holder, sessions
-from .pacing import Refused
+from .pacing import Refused, pacer
 from .loading import Load
 from .guard import networks
 from .injection import CUT_MARK, injection_rules, log_injection
@@ -171,7 +171,13 @@ async def api_root(request):
             {"success": False, "status": "unhealthy", "error": first_line(exc)}, status=503
         )
     return web.json_response(
-        {"service": "rynocrawl", "status": "healthy", "activePages": holder.active, "sessions": len(sessions)}
+        {
+            "service": "rynocrawl",
+            "status": "healthy",
+            "activePages": holder.active,
+            "sessions": len(sessions),
+            "pacer": pacer.snapshot(),
+        }
     )
 
 

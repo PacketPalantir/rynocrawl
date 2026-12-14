@@ -25,7 +25,7 @@ from .loading import (
 )
 from .guard import Guard, literal_refusal, vet
 from .injection import log_injection
-from .document import document, failed_document
+from .document import failed_document, make_document
 
 
 class TargetRefused(Exception):
@@ -177,7 +177,7 @@ async def scrape_doc(url, how, shape, caller="-", need_links=False):
             return failed_document(url, shape.formats, status, "%s: %s" % (REASONS[status], first))
         raise ApiError(500, "the page could not be loaded: %s" % first, code="SCRAPE_FAILED") from None
     try:
-        doc = await asyncio.to_thread(document, result, url, shape)
+        doc = await make_document(result, url, shape)
     except FileProblem as exc:
         raise ApiError(422, str(exc), code="FILE_UNREADABLE") from None
     log.info(

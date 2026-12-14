@@ -581,8 +581,8 @@ jobs:
   #
   # A job cannot build an image (no Docker socket) and cannot drop its own
   # network (Docker's seccomp refuses unshare, user namespace or not). So the
-  # tests' rule, never a real site, is held by two things where the README's
-  # test command uses --network none:
+  # tests' rule, never a real site, is held by two things where tests/run.sh
+  # uses --network none:
   #   - once installed, nothing resolves but the four fixture names, which
   #     /etc/hosts puts on 127.0.0.1, and the step proves it before any test;
   #   - every page load goes through the service's Guard, and the tests refuse,
@@ -598,7 +598,7 @@ jobs:
     container:
       # service/Dockerfile's FROM; the gate's image check fails if they differ.
       image: python:3.13-slim-bookworm@sha256:a5a7017efc5969e00ae2b91c8eb0631049a569652aa4ffc4501769049ae45c72
-      # As camoufox-test.sh runs the tests. The runner drops --shm-size from a
+      # As tests/run.sh runs the tests. The runner drops --shm-size from a
       # workflow but keeps --tmpfs and --memory.
       options: --tmpfs /dev/shm:rw,nosuid,nodev,exec,size=1g --memory 2g
     defaults:
@@ -669,16 +669,20 @@ jobs:
           exit 0
 
       # As the image runs them: user camoufox, the code from the checkout.
-      # Each suite prints "all N passed" or "N of M failed" when it finishes;
+      # Every tests/*_test.py runs, each writing tests-<name>.rc and .txt.
+      # Each prints "all N passed" or "N of M failed" when it finishes;
       # without either it did not finish.
       - name: Tests
         run: |
-          for t in smoke session api; do echo 2 > "$GATE/$t.rc"; done
+          shopt -s nullglob
+          suites=(smoke)
+          for f in tests/*_test.py; do t="${f#tests/}"; suites+=("tests-${t%_test.py}"); done
+          for t in "${suites[@]}"; do echo 2 > "$GATE/$t.rc"; done
           why=""
           [[ "$(cat "$GATE/install.rc")" == 0 ]] || why="service/install.sh failed"
           [[ "$(cat "$GATE/seal.rc")" == 0 ]] || why="the network is not sealed, and the tests never run with it open"
           if [[ -n "$why" ]]; then
-            for t in smoke session api; do echo "not run: $why" > "$GATE/$t.txt"; done
+            for t in "${suites[@]}"; do echo "not run: $why" > "$GATE/$t.txt"; done
             echo "not run: $why"; exit 0
           fi
           # runuser keeps the environment, so the job's tokens are scrubbed here.
@@ -701,13 +705,14 @@ jobs:
           (( rc == 0 )) || rc=1
           echo "$rc" > "$GATE/smoke.rc"
           cat "$GATE/smoke.txt"
-          for t in session api; do
-            rc=0; as_camoufox python -I "tests/${t}_test.py" > "$GATE/$t.txt" 2>&1 || rc=$?
+          for t in "${suites[@]:1}"; do
+            f="tests/${t#tests-}_test.py"
+            rc=0; as_camoufox python -I "$f" > "$GATE/$t.txt" 2>&1 || rc=$?
             if (( rc != 0 )); then
               if grep -qE '^(all [0-9]+ passed|[0-9]+ of [0-9]+ failed)$' "$GATE/$t.txt"; then rc=1; else rc=2; fi
             fi
             echo "$rc" > "$GATE/$t.rc"
-            echo "== tests/${t}_test.py"; tail -n 40 "$GATE/$t.txt"
+            echo "== $f"; tail -n 40 "$GATE/$t.txt"
           done
           exit 0
 
@@ -734,8 +739,16 @@ jobs:
           check install "install: service/install.sh failed on the image's base"
           check seal    "seal"
           check smoke   "smoke: service.py --smoke failed"
-          check session "tests: tests/session_test.py failed"
-          check api     "tests: tests/api_test.py failed"
+          # The same files the Tests step ran.
+          shopt -s nullglob
+          suites=(tests/*_test.py)
+          if (( ${#suites[@]} == 0 )); then
+            echo "no tests/*_test.py in the checkout" > "$GATE/none.txt"
+            fail=1; section "tests: none found" "$GATE/none.txt"
+          fi
+          for f in "${suites[@]}"; do
+            t="${f#tests/}"; check "tests-${t%_test.py}" "tests: $f failed"
+          done
           # For sizing the runner, which runs this job beside its others.
           peak="$(cat "$GATE/anon.peak" 2>/dev/null)"
           if [[ "$peak" =~ ^[0-9]+$ ]]; then peak="$(( peak / 1048576 )) MiB"; else peak=unknown; fi

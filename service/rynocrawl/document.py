@@ -2,6 +2,7 @@
 markdown, and a PDF's text.
 """
 
+import asyncio
 import contextlib
 import io
 import re
@@ -470,6 +471,11 @@ def document(result, source, shape):
     if warnings:
         out["warning"] = "; ".join(warnings)
     return out
+
+
+async def make_document(result, source, shape):
+    """document() in a worker thread, since parsing a large page would stall the event loop."""
+    return await asyncio.to_thread(document, result, source, shape)
 
 
 def failed_document(url, formats, status, error):

@@ -1,0 +1,7 @@
+# The Camoufox browser build service/install.sh accepts, as the version.json
+# that `camoufox fetch` writes beside the build it installs. camoufox checks the
+# download against the sha256 its GitHub release lists; this file makes a new
+# build a reviewed change. A mismatch fails the install and names both builds.
+version=158.0.1
+build=beta.41
+sha256=3f2eb1d0451fa58e45e43e55f5e6181565069791ae60c0574f0ceb1f01341c33

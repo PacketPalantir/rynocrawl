@@ -1,33 +1,23 @@
 """Tests for rynocrawl's Firecrawl-compatible API, run inside its image against servers on 127.0.0.1.
 
-Never against a real site, and never against a real SearXNG. Run it in a
-throwaway container with no network, where four names resolve to 127.0.0.1
-(README.md has the command):
-
-  site.test, other.test   the fixture site, which the test lets the API reach
-  inside.test             a stand-in for the private network, which must see no request
-  denied.test             the fixture site under a name on the deny list
-
-Search goes to a stub SearXNG on 127.0.0.1. It runs /app/service.py and tests
-the rynocrawl package beside it, so it tests exactly the code the image carries;
-SERVICE_FILE names another copy's entry, as CI's service job does. It replaces
-only guard.address_allowed: the fixture's port on 127.0.0.1 is let through, the
-real check decides the rest, and an address that check would let through fails
-the run, so a test cannot reach a real site even where the network is up.
+Never against a real site, and never against a real SearXNG: search goes to a
+stub SearXNG on 127.0.0.1. tests/harness.py says how the tests are kept off
+real sites, and tests/run.sh runs this file.
 """
 
 import asyncio
 import gzip
-import importlib.util
 import io
 import json
-import logging
 import os
 import sys
-import time
-import traceback
 
-os.environ.update(
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+import harness
+from harness import Fixture, Outcomes, expect, expect_outcomes, inside, site
+
+harness.load_service(
     {
         "DATA_DIR": "/tmp/api-test",
         "SESSION_DENY_DOMAINS": "denied.test",
@@ -40,59 +30,18 @@ os.environ.update(
         "CRAWL_MAX_PAGES": "5",
     }
 )
-os.makedirs("/tmp/api-test/sites", exist_ok=True)
 
-spec = importlib.util.spec_from_file_location("service", os.environ.get("SERVICE_FILE", "/app/service.py"))
-if spec is None or spec.loader is None or spec.origin is None:
-    sys.exit("SERVICE_FILE does not name a Python file the service can be loaded from")
-service = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(service)
+from rynocrawl import api, guard, injection, pacing
 
-# The entry put the package beside it first on sys.path. Test that copy, no other.
-from rynocrawl import api, base, browser, guard, injection, pacing
+import pypdf
+from aiohttp import web
 
-beside = os.path.join(os.path.dirname(os.path.abspath(spec.origin)), "rynocrawl")
-if os.path.dirname(os.path.abspath(base.__file__)) != beside:
-    sys.exit("the rynocrawl package imported is %s, not the one beside %s" % (base.__file__, spec.origin))
-
-import pypdf  # after the service, like aiohttp
-from aiohttp import ClientSession, web  # after the service, which pins it
-
-SITE_PORT = INSIDE_PORT = 0  # main() sets them, and API, before any test
-API = ""
-real_allowed = guard.address_allowed
-PUBLIC: list[str] = []
-
-
-def allowed(addr, port):
-    if str(addr) == "127.0.0.1" and port == SITE_PORT:
-        return True
-    if real_allowed(addr, port):
-        # A public address the service would have connected to. The tests
-        # never reach a real site, and CI's job has the internet, so refuse
-        # it here and fail the run in main().
-        PUBLIC.append("%s:%s" % (addr, port))
-        return False
-    return False
-
-
-guard.address_allowed = allowed
-
-
-def bound_port(tcp):
-    """The port a started aiohttp site listens on."""
-    server = tcp._server
-    if not isinstance(server, asyncio.Server):
-        raise RuntimeError("the site did not start")
-    return server.sockets[0].getsockname()[1]
-
-
-def site(path, host="site.test"):
-    return "http://%s:%d%s" % (host, SITE_PORT, path)
-
-
-def inside(path, host="inside.test"):
-    return "http://%s:%d%s" % (host, INSIDE_PORT, path)
+# The MCP client's --self-test bodies, from the client itself (mcp/server.py
+# SELF_TEST): every field the client sends, and one invalid value that must be
+# the only issue reported. The service is loaded already, so mcp/ first on the
+# path can shadow nothing it imports.
+sys.path.insert(0, os.path.join(os.path.dirname(HERE), "mcp"))
+from server import SELF_TEST
 
 
 def lock_pdf(data, user=""):
@@ -138,34 +87,6 @@ def make_pdf(text, title=None):
         + b"\n%%EOF\n"
     )
     return out
-
-
-class Fixture:
-    """An aiohttp server on 127.0.0.1 that records every request it is sent."""
-
-    def __init__(self, handler):
-        self.handler = handler
-        self.seen = []  # (monotonic time, method, host, path)
-        self.requests = []
-        self.runner = None
-        self.port = 0
-
-    async def start(self):
-        async def record(request):
-            self.seen.append((time.monotonic(), request.method, request.host.split(":")[0], request.path))
-            self.requests.append(request)
-            return await self.handler(self, request)
-
-        app = web.Application()
-        app.router.add_route("*", "/{tail:.*}", record)
-        self.runner = web.AppRunner(app, access_log=None)
-        await self.runner.setup()
-        tcp = web.TCPSite(self.runner, "127.0.0.1", 0)
-        await tcp.start()
-        self.port = bound_port(tcp)
-
-    def hits(self, path, host="site.test"):
-        return [t for t, m, h, p in self.seen if p == path and h == host]
 
 
 ARTICLE = """<!doctype html><html lang="en"><head><title>Article title</title>
@@ -273,7 +194,7 @@ def urlset(*urls):
 
 async def site_handler(fx, request):
     path, host = request.path, request.host.split(":")[0]
-    port = SITE_PORT
+    port = harness.SITE_PORT
 
     def html(body, status=200, headers=None):
         return web.Response(text=body, status=status, content_type="text/html", headers=headers)
@@ -453,52 +374,9 @@ async def searx_handler(fx, request):
     )
 
 
-class Fail(Exception):
-    pass
-
-
-def expect(cond, what):
-    if not cond:
-        raise Fail(what)
-
-
-class Outcomes(logging.Handler):
-    """The service's outcome lines while a with block runs, each as a dict of its fields."""
-
-    def __init__(self):
-        super().__init__()
-        self.lines = []
-
-    def emit(self, record):
-        message = record.getMessage()
-        if message.startswith("outcome "):
-            self.lines.append(dict(kv.split("=", 1) for kv in message.split()[1:]))
-
-    def __enter__(self):
-        self.was = base.log.level, base.log.propagate
-        base.log.addHandler(self)
-        base.log.setLevel(logging.INFO)
-        base.log.propagate = False
-        return self
-
-    def __exit__(self, *exc):
-        base.log.removeHandler(self)
-        base.log.setLevel(self.was[0])
-        base.log.propagate = self.was[1]
-
-
-def expect_outcomes(lines, want):
-    """Each line has the fields its want names, an ms, and no path or query."""
-    expect(len(lines) == len(want), "outcome lines %s, wanted %s" % (lines, want))
-    for line, w in zip(lines, want, strict=True):
-        expect(all(line.get(k) == v for k, v in w.items()), "outcome line %s, wanted %s" % (line, w))
-        expect(line.get("ms", "").isdigit(), "outcome line has no ms: %s" % line)
-        expect("/" not in line.get("site", "/"), "outcome line carries a path: %s" % line)
-
-
 async def post(http, path, body, raw=None):
     data = raw if raw is not None else json.dumps(body)
-    async with http.post(API + path, data=data, headers={"Content-Type": "application/json"}) as r:
+    async with http.post(harness.API + path, data=data, headers={"Content-Type": "application/json"}) as r:
         return r.status, await r.json(content_type=None)
 
 
@@ -512,34 +390,6 @@ async def scrape(http, url, want=200, **body):
     return b
 
 
-# The MCP client's --self-test bodies (rynocrawl mcp/server.py SELF_TEST): every field
-# the client sends, and one invalid value that must be the only issue reported.
-SELF_TEST = {
-    "search": ({"query": "self-test", "limit": 0, "origin": "claude-code-mcp"}, "limit"),
-    "scrape": (
-        {
-            "url": "http://invalid",
-            "formats": ["markdown", "html", "rawHtml", "links"],
-            "onlyMainContent": True,
-            "waitFor": 1000,
-            "timeout": 30000,
-            "origin": "claude-code-mcp",
-        },
-        "url",
-    ),
-    "map": ({"url": "http://invalid", "limit": 5, "search": "docs", "origin": "claude-code-mcp"}, "url"),
-    "crawl": (
-        {
-            "url": "http://invalid",
-            "limit": 2,
-            "includePaths": ["^/docs/"],
-            "excludePaths": ["^/blog/"],
-            "maxDiscoveryDepth": 1,
-            "origin": "claude-code-mcp",
-        },
-        "url",
-    ),
-}
 # What firecrawl-py 4.17.0 sends for scrape(url, formats=..., timeout=...): its
 # defaults ride along with every call.
 FIRECRAWL_PY = {
@@ -578,7 +428,7 @@ async def t_schema(http, fx):
         )
         other = [d for d in details if d["path"][:1] != [invalid]]
         expect(not other, "%s self-test: issues besides %s: %s" % (endpoint, invalid, other))
-    async with http.get(API + "/v2/crawl/00000000-0000-0000-0000-000000000000") as r:
+    async with http.get(harness.API + "/v2/crawl/00000000-0000-0000-0000-000000000000") as r:
         expect(r.status == 404, "crawl status of an unknown id: %s" % r.status)
     st, b = await post(http, "/v2/scrape", {"url": site("/"), "bogus": 1, "other": 2})
     keys = [k for d in b.get("details", []) if d["code"] == "unrecognized_keys" for k in d["keys"]]
@@ -621,7 +471,7 @@ async def t_schema(http, fx):
     expect(st == 400 and b.get("success") is False, "bad JSON: %s %s" % (st, b))
     st, b = await post(http, "/v2/extract", {"urls": [site("/")]})
     expect(st == 404 and b.get("success") is False and "/v2/scrape" in b["error"], "unknown endpoint: %s" % b)
-    async with http.get(API + "/") as r:
+    async with http.get(harness.API + "/") as r:
         root = await r.json()
         expect(r.status == 200 and root.get("status") == "healthy", "GET /: %s %s" % (r.status, root))
     expect(not fx.seen, "a request that failed validation reached the site: %s" % fx.seen)
@@ -1076,18 +926,11 @@ async def t_hourly(http, fx):
 
 
 async def main():
-    global SITE_PORT, INSIDE_PORT, API
     fx, inner, searx = Fixture(site_handler), Fixture(inside_handler), Fixture(searx_handler)
     for f in (fx, inner, searx):
         await f.start()
-    SITE_PORT, INSIDE_PORT = fx.port, inner.port
+    harness.SITE_PORT, harness.INSIDE_PORT = fx.port, inner.port
     api.SEARXNG_URL = "http://127.0.0.1:%d" % searx.port
-    runner = web.AppRunner(api.api_app(), access_log=None)
-    await runner.setup()
-    tcp = web.TCPSite(runner, "127.0.0.1", 0)
-    await tcp.start()
-    API = "http://127.0.0.1:%d" % bound_port(tcp)
-    await browser.holder.ensure()
     tests = [
         ("the strict schema", t_schema),
         ("an article to markdown", t_article),
@@ -1103,36 +946,8 @@ async def main():
         ("a bot wall's cooldown", t_cooldown),
         ("the hourly cap", t_hourly),
     ]
-    failed = 0
-    only = os.environ.get("ONLY")
-    tests = [t for t in tests if not only or only in t[0]]
-    async with ClientSession() as http:
-        for name, test in tests:
-            started = time.monotonic()
-            try:
-                await test(http, fx)
-                print("ok    %s (%.1fs)" % (name, time.monotonic() - started), flush=True)
-            except Exception as exc:
-                failed += 1
-                print("FAIL  %s: %s" % (name, exc), flush=True)
-                if not isinstance(exc, Fail):
-                    traceback.print_exc()
-    await runner.cleanup()
-    await browser.holder.close()
-    if PUBLIC:
-        failed += 1
-        print(
-            "FAIL  a test asked for a public address, refused: %s" % ", ".join(sorted(set(PUBLIC))),
-            flush=True,
-        )
-    print("%d of %d failed" % (failed, len(tests)) if failed else "all %d passed" % len(tests))
-    return 1 if failed else 0
+    return await harness.run(tests, api.api_app(), fx)
 
 
 if __name__ == "__main__":
-    import logging
-
-    logging.basicConfig(
-        level=os.environ.get("LOG", "WARNING"), format="%(levelname)s %(message)s", stream=sys.stdout
-    )
-    sys.exit(asyncio.run(main()))
+    harness.main(main)

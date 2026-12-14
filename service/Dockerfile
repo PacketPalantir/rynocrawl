@@ -2,7 +2,7 @@ FROM python:3.13-slim-bookworm@sha256:a5a7017efc5969e00ae2b91c8eb0631049a569652a
 ENV PIP_DISABLE_PIP_VERSION_CHECK=1 PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
 # install.sh is also what CI's service job runs on this same base, so a change
 # to the runtime goes through the tests before it reaches an image.
-COPY requirements.txt install.sh /app/
+COPY requirements.txt install.sh browser.lock /app/
 RUN sh /app/install.sh /app/requirements.txt
 USER camoufox
 COPY service.py /app/service.py

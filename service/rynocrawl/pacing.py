@@ -57,6 +57,10 @@ class Pacer:
         self.hour: collections.deque[float] = collections.deque()  # loads in the last hour
         self.global_lock = asyncio.Lock()
 
+    def snapshot(self):
+        """What GET / reports of the Pacer's state: nothing yet."""
+        return {}
+
     def cooling_left(self, site):
         until = self.cooling.get(site, 0)
         return max(0, until - time.monotonic())

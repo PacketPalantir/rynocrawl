@@ -1,24 +1,12 @@
 """Tests for rynocrawl's session API, run inside its image against servers on 127.0.0.1.
 
-Never against a real site. Run it in a throwaway container with no network, where
-four names resolve to 127.0.0.1 (README.md has the command):
-
-  site.test, other.test   the fixture site, which the test lets sessions reach
-  inside.test             a stand-in for the private network, which must see no request
-  denied.test             the fixture site under a name on the deny list
-
-It runs /app/service.py and tests the rynocrawl package beside it, so it tests
-exactly the code the image carries; SERVICE_FILE names another copy's entry, as
-CI's service job does. It replaces only guard.address_allowed: the fixture's
-port on 127.0.0.1 is let through, the real check decides the rest, and an
-address that check would let through fails the run, so a test cannot reach a
-real site even where the network is up.
+Never against a real site: tests/harness.py says how the tests are kept off
+them, and tests/run.sh runs this file.
 """
 
 import asyncio
 import base64
 import hashlib
-import importlib.util
 import json
 import logging
 import os
@@ -26,16 +14,18 @@ import re
 import ssl
 import subprocess
 import sys
-import time
-import traceback
 from urllib.parse import quote_plus
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import harness
+from harness import Fail, Fixture, Outcomes, expect, expect_outcomes, inside, site
 
 
 def sha(text):
     return hashlib.sha256(text.encode()).hexdigest()
 
 
-os.environ.update(
+harness.load_service(
     {
         "DATA_DIR": "/tmp/session-test",
         "SESSION_PORT": "0",
@@ -50,87 +40,19 @@ os.environ.update(
         "SETTLE_MS": "500",
     }
 )
-os.makedirs("/tmp/session-test/sites", exist_ok=True)
 
-spec = importlib.util.spec_from_file_location("service", os.environ.get("SERVICE_FILE", "/app/service.py"))
-if spec is None or spec.loader is None or spec.origin is None:
-    sys.exit("SERVICE_FILE does not name a Python file the service can be loaded from")
-service = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(service)
-
-# The entry put the package beside it first on sys.path. Test that copy, no other.
 from rynocrawl import actions, base, browser, guard, loading, pacing, session, session_port, tls
 
-beside = os.path.join(os.path.dirname(os.path.abspath(spec.origin)), "rynocrawl")
-if os.path.dirname(os.path.abspath(base.__file__)) != beside:
-    sys.exit("the rynocrawl package imported is %s, not the one beside %s" % (base.__file__, spec.origin))
-
-from aiohttp import ClientSession, web  # after the service, which pins it
-
-SITE_PORT = INSIDE_PORT = 0  # main() sets them, and API, before any test
-API = ""
-real_allowed = guard.address_allowed
-PUBLIC: list[str] = []
+from aiohttp import web
 
 
-def allowed(addr, port):
-    if str(addr) == "127.0.0.1" and port == SITE_PORT:
-        return True
-    if real_allowed(addr, port):
-        # A public address the service would have connected to. The tests
-        # never reach a real site, and CI's job has the internet, so refuse
-        # it here and fail the run in main().
-        PUBLIC.append("%s:%s" % (addr, port))
-        return False
-    return False
-
-
-guard.address_allowed = allowed
-
-
-def bound_port(tcp):
-    """The port a started aiohttp site listens on."""
-    server = tcp._server
-    if not isinstance(server, asyncio.Server):
-        raise RuntimeError("the site did not start")
-    return server.sockets[0].getsockname()[1]
-
-
-def site(path, host="site.test"):
-    return "http://%s:%d%s" % (host, SITE_PORT, path)
-
-
-def inside(path, host="inside.test"):
-    return "http://%s:%d%s" % (host, INSIDE_PORT, path)
-
-
-class Fixture:
-    """An aiohttp server on 127.0.0.1 that records every request it is sent."""
+class Site(Fixture):
+    """The fixture site, which also keeps what its forms and its pages' scripts POST."""
 
     def __init__(self, handler):
-        self.handler = handler
-        self.seen = []  # (monotonic time, method, host, path)
+        super().__init__(handler)
         self.posts = []
         self.script_posts = []  # paths a page's script POSTed to
-        self.runner = None
-        self.port = 0
-
-    async def start(self):
-        async def record(request):
-            self.seen.append((time.monotonic(), request.method, request.host.split(":")[0], request.path))
-            return await self.handler(self, request)
-
-        app = web.Application()
-        app.router.add_route("*", "/{tail:.*}", record)
-        self.runner = web.AppRunner(app, access_log=None)
-        await self.runner.setup()
-        tcp = web.TCPSite(self.runner, "127.0.0.1", 0)
-        await tcp.start()
-        self.port = bound_port(tcp)
-
-    def last(self, path, host="site.test"):
-        times = [t for t, m, h, p in self.seen if p == path and h == host and m == "GET"]
-        return times[-1] if times else None
 
 
 PAGES = {
@@ -230,49 +152,6 @@ async def inside_handler(fx, request):
     return web.Response(text="secret")
 
 
-class Fail(Exception):
-    pass
-
-
-def expect(cond, what):
-    if not cond:
-        raise Fail(what)
-
-
-class Outcomes(logging.Handler):
-    """The service's outcome lines while a with block runs, each as a dict of its fields."""
-
-    def __init__(self):
-        super().__init__()
-        self.lines = []
-
-    def emit(self, record):
-        message = record.getMessage()
-        if message.startswith("outcome "):
-            self.lines.append(dict(kv.split("=", 1) for kv in message.split()[1:]))
-
-    def __enter__(self):
-        self.was = base.log.level, base.log.propagate
-        base.log.addHandler(self)
-        base.log.setLevel(logging.INFO)
-        base.log.propagate = False
-        return self
-
-    def __exit__(self, *exc):
-        base.log.removeHandler(self)
-        base.log.setLevel(self.was[0])
-        base.log.propagate = self.was[1]
-
-
-def expect_outcomes(lines, want):
-    """Each line has the fields its want names, an ms, and no path or query."""
-    expect(len(lines) == len(want), "outcome lines %s, wanted %s" % (lines, want))
-    for line, w in zip(lines, want, strict=True):
-        expect(all(line.get(k) == v for k, v in w.items()), "outcome line %s, wanted %s" % (line, w))
-        expect(line.get("ms", "").isdigit(), "outcome line has no ms: %s" % line)
-        expect("/" not in line.get("site", "/"), "outcome line carries a path: %s" % line)
-
-
 def ref(snapshot, role, name):
     m = re.search(r'%s "%s"[^\n]*?\[ref=([A-Za-z0-9_-]+)\]' % (role, re.escape(name)), snapshot or "")
     if m is None:
@@ -282,7 +161,7 @@ def ref(snapshot, role, name):
 
 async def call(http, path, body=None, token="agent-token", method="POST"):
     headers = {"Authorization": "Bearer " + token} if token else {}
-    async with http.request(method, API + path, json=body, headers=headers) as r:
+    async with http.request(method, harness.API + path, json=body, headers=headers) as r:
         return r.status, await r.json()
 
 
@@ -723,7 +602,7 @@ async def t_tls(http, fx):
     await runner.setup()
     tcp = web.TCPSite(runner, "127.0.0.1", 0, ssl_context=ctx)
     await tcp.start()
-    port = bound_port(tcp)
+    port = harness.bound_port(tcp)
     try:
         client = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
         client.check_hostname = False
@@ -773,19 +652,10 @@ async def t_reaper(http, fx):
 
 
 async def main():
-    global SITE_PORT, INSIDE_PORT, API
-    fx = Fixture(site_handler)
-    inner = Fixture(inside_handler)
-    await fx.start()
-    await inner.start()
-    SITE_PORT, INSIDE_PORT = fx.port, inner.port
-    runner = web.AppRunner(session_port.session_app(), access_log=None)
-    await runner.setup()
-    tcp = web.TCPSite(runner, "127.0.0.1", 0)
-    await tcp.start()
-    API = "http://127.0.0.1:%d" % bound_port(tcp)
-    await browser.holder.ensure()
-    reaper = asyncio.create_task(session_port.reap())
+    fx, inner = Site(site_handler), Fixture(inside_handler)
+    for f in (fx, inner):
+        await f.start()
+    harness.SITE_PORT, harness.INSIDE_PORT = fx.port, inner.port
     tests = [
         ("auth", t_auth),
         ("open, click, back", t_open_click_back),
@@ -802,38 +672,15 @@ async def main():
         ("a bot wall's cooldown", t_cooldown),
         ("the idle reaper", t_reaper),
     ]
-    failed = 0
-    only = os.environ.get("ONLY")
-    tests = [t for t in tests if not only or only in t[0]]
-    async with ClientSession() as http:
-        for name, test in tests:
-            try:
-                await test(http, fx)
-                print("ok    %s" % name, flush=True)
-            except Exception as exc:
-                failed += 1
-                print("FAIL  %s: %s" % (name, exc), flush=True)
-                if not isinstance(exc, Fail):
-                    traceback.print_exc()
-            for s in list(browser.sessions.values()):
-                await session_port.close_session(s, "test cleanup")
-    reaper.cancel()
-    await runner.cleanup()
-    await browser.holder.close()
-    if PUBLIC:
-        failed += 1
-        print(
-            "FAIL  a test asked for a public address, refused: %s" % ", ".join(sorted(set(PUBLIC))),
-            flush=True,
-        )
-    print("%d of %d failed" % (failed, len(tests)) if failed else "all %d passed" % len(tests))
-    return 1 if failed else 0
+
+    async def cleanup():
+        for s in list(browser.sessions.values()):
+            await session_port.close_session(s, "test cleanup")
+
+    return await harness.run(
+        tests, session_port.session_app(), fx, during=[session_port.reap], after_each=cleanup
+    )
 
 
 if __name__ == "__main__":
-    import logging
-
-    logging.basicConfig(
-        level=os.environ.get("LOG", "WARNING"), format="%(levelname)s %(message)s", stream=sys.stdout
-    )
-    sys.exit(asyncio.run(main()))
+    harness.main(main)

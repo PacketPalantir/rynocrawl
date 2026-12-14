@@ -13,6 +13,7 @@ from urllib.parse import urlsplit
 
 from .base import log, registrable_domain, write_json
 from .browser import holder, pages
+from .visible import page_html
 
 
 CHALLENGE_WAIT_MS = int(os.environ.get("CHALLENGE_WAIT_MS", "15000"))
@@ -356,7 +357,7 @@ async def outcome(page, doc, files, began=False):
     "wall" is the vendor guess the outcome log carries."""
     still_blocked = challenged(doc, await title_of(page))
     wall = await wall_of(page, doc)
-    content = await page.content()
+    content = await page_html(page)
     landed = page.url
     content_type = None
     if doc is not None:
