@@ -25,7 +25,7 @@ MAX_PAGES = int(os.environ.get("MAX_CONCURRENT_PAGES", "3"))
 RECYCLE_AFTER = int(os.environ.get("RECYCLE_AFTER", "200"))
 
 
-IDENTITY = os.environ.get("CAMOUFOX_IDENTITY", "preset:windows")
+IDENTITY = os.environ.get("CAMOUFOX_IDENTITY", "preset:linux")
 
 
 LAUNCH = {
@@ -34,8 +34,9 @@ LAUNCH = {
     "locale": os.environ.get("CAMOUFOX_LOCALE", "en-US"),
     "config": {"timezone": os.environ.get("CAMOUFOX_TIMEZONE", "America/New_York")},
     "block_images": os.environ.get("BLOCK_IMAGES", "false") == "true",
-    # Both act only on a context behind a proxy, which only sessions have. Without
-    # them Firefox sends localhost and WebRTC around a session's Guard.
+    # Both act only on a context behind a proxy. Every context that loads a site
+    # has one, since each session and each API load goes through its own Guard.
+    # Without them Firefox sends localhost and WebRTC around the Guard.
     "firefox_user_prefs": {
         "network.proxy.allow_hijacking_localhost": True,
         "media.peerconnection.ice.proxy_only_if_behind_proxy": True,

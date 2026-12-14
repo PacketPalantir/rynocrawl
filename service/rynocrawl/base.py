@@ -12,7 +12,7 @@ from urllib.parse import urlsplit
 DATA_DIR = os.environ.get("DATA_DIR", "/data")
 
 
-log = logging.getLogger("camoufox-service")
+log = logging.getLogger("rynocrawl")
 
 
 def write_json(path, data):

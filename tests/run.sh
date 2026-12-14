@@ -103,7 +103,7 @@ while :; do
 done
 
 started=1
-docker run -d --name "$name" --platform linux/amd64 --network none --shm-size 1g --memory 2g \
+docker run -d --name "$name" --platform linux/amd64 --network none --cap-add NET_ADMIN --shm-size 1g --memory 2g \
   -v "$src:/src:ro" -e SERVICE_FILE=/src/service/service.py "$@" \
   "$image" python -I "/src/$rel" > /dev/null
 drop_lock

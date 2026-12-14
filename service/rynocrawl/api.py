@@ -13,6 +13,7 @@ from urllib.parse import urljoin, urlsplit
 
 from aiohttp import ClientSession, ClientTimeout, web
 
+from . import egress
 from .base import ApiError, first_line, log, registrable_domain, remote_ip, valid_url
 from .browser import holder, sessions
 from .pacing import Refused, pacer
@@ -22,6 +23,7 @@ from .injection import CUT_MARK, injection_rules, log_injection
 from .document import Shape
 from .body import Body, COMMON_KEYS, MISSING, SCRAPE_ELSEWHERE, SCRAPE_KEYS, common, scrape_options
 from .fetch import check_target, fetch_file, scrape_doc
+from .gate import gate
 
 
 # The API's callers no human watches, such as an agent on a schedule: what reads
@@ -165,7 +167,7 @@ async def api_body(request):
 
 async def api_root(request):
     try:
-        await holder.ensure()
+        browser = await holder.ensure()
     except Exception as exc:
         return web.json_response(
             {"success": False, "status": "unhealthy", "error": first_line(exc)}, status=503
@@ -177,6 +179,8 @@ async def api_root(request):
             "activePages": holder.active,
             "sessions": len(sessions),
             "pacer": pacer.snapshot(),
+            "browser": browser.version,
+            "egress": egress.status(),
         }
     )
 
@@ -575,7 +579,8 @@ async def api_crawl_status(request):
 
 
 def api_app():
-    app = web.Application(client_max_size=1024 * 1024, middlewares=[api_failures])
+    # The gate comes first, so a request it refuses reaches nothing else.
+    app = web.Application(client_max_size=1024 * 1024, middlewares=[gate, api_failures])
     app.router.add_get("/", api_root)
     app.router.add_post("/v2/scrape", api_scrape)
     app.router.add_post("/v2/search", api_search)
