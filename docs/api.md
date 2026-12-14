@@ -166,6 +166,7 @@ refusal and the log line each one writes.
 | Field | Meaning |
 |---|---|
 | `status` | `healthy` |
+| `version` | rynocrawl's version, such as `0.1.0` |
 | `activePages` | API loads open now |
 | `sessions` | Browser sessions open now |
 | `pacer` | The Pacer's counts, limits and cooling sites |

@@ -3,6 +3,8 @@
 # uv.lock, and their settings. `uv sync --locked --group dev` installs them.
 [project]
 name = "rynocrawl"
+# uv needs a version, and this one never changes, so a release leaves uv.lock
+# alone. rynocrawl's version is __version__ in service/rynocrawl/__init__.py.
 version = "0"
 requires-python = ">=3.13"
 dependencies = []

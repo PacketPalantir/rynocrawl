@@ -13,7 +13,7 @@ from urllib.parse import urljoin, urlsplit
 
 from aiohttp import ClientSession, ClientTimeout, web
 
-from . import egress
+from . import __version__, egress
 from .base import ApiError, first_line, log, network_list, registrable_domain, remote_ip, valid_url, whole
 from .browser import holder, sessions
 from .pacing import MAX_QUEUE_MS, Refused, pacer
@@ -227,6 +227,7 @@ async def api_root(request):
     return web.json_response(
         {
             "service": "rynocrawl",
+            "version": __version__,
             "status": "healthy",
             "activePages": holder.active,
             "sessions": len(sessions),

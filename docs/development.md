@@ -11,6 +11,7 @@ To run the service, see the [README](../README.md).
 | `tests/` | The service tests, `harness.py`, which they share, and `run.sh`, which runs one in the image |
 | `mcp/` | The MCP client `server.py`, its tests and its [README](../mcp/README.md) |
 | `docs/` | Configuration, API and browser session guides, and this page |
+| `CHANGELOG.md` | Each release's notes, newest first |
 | `.github/workflow-diffs/` | How the two copies of each workflow differ, and `check.py`, which checks it |
 
 The docstring in `service/rynocrawl/__init__.py` describes the whole service.
@@ -336,3 +337,41 @@ digits of the recorded sha256.
 `tests/session_many_test.py` also prints whether Playwright's
 `route_web_socket` takes effect under the browser. If a new build makes it
 work, the test prints a line that says so.
+
+## Releases
+
+Versions follow semantic versioning within 0.x. A release that adds a feature,
+or changes what a caller sees, raises the minor version. A release of fixes
+alone raises the patch version.
+
+The version is set in two files:
+
+| File | Name | Reported |
+|---|---|---|
+| `service/rynocrawl/__init__.py` | `__version__` | On `GET /` and in the service's start line |
+| `mcp/server.py` | `VERSION` | To the client's MCP host, in `serverInfo` |
+
+The client is often copied on its own onto other hosts, so it carries the
+number itself. Its tests fail when the two files differ, and when the newest
+heading in `CHANGELOG.md` names another version. The version in
+`pyproject.toml` is `0` and never changes, so a release leaves `uv.lock` alone.
+
+To cut a release:
+
+1. Open a pull request that sets the new version in both files and adds the
+   release's notes to the top of `CHANGELOG.md`, under `## <version> - <date>`.
+   The date is the day the pull request merges.
+2. Merge it once CI passes.
+3. Tag the merge commit, signed, and push the tag:
+
+   ```bash
+   git fetch origin
+   git tag -s v<version> -m "rynocrawl <version>" <merge commit>
+   git push origin v<version>
+   ```
+
+4. On GitHub, publish a release from the tag, with the version's
+   `CHANGELOG.md` section as its notes.
+
+A deployment names a release by its tag. Between releases, `main` reports the
+version of the last release.

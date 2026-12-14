@@ -31,6 +31,7 @@ harness.load_service(
     }
 )
 
+import rynocrawl
 from rynocrawl import api, guard, injection, pacing
 
 import pypdf
@@ -474,6 +475,7 @@ async def t_schema(http, fx):
     async with http.get(harness.API + "/") as r:
         root = await r.json()
         expect(r.status == 200 and root.get("status") == "healthy", "GET /: %s %s" % (r.status, root))
+        expect(root.get("version") == rynocrawl.__version__, "GET / version: %s" % root.get("version"))
     expect(not fx.seen, "a request that failed validation reached the site: %s" % fx.seen)
 
 

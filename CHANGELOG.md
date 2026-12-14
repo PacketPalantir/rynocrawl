@@ -1,0 +1,45 @@
+# Changelog
+
+Each release is tagged `v<version>` on the commit that sets its version.
+[Releases](docs/development.md#releases) describes how a release is cut.
+
+## 0.1.0 - 2026-12-14
+
+The first tagged release.
+
+### The service
+
+- A Firecrawl-compatible `/v2` API: scrape, search through SearXNG, map, and a
+  small synchronous crawl, with Firecrawl's field names and replies.
+- Pages load in Camoufox, a Firefox build that presents one fingerprint copied
+  from a real computer. Cookies are kept for each site.
+- The Pacer holds loads to one person's reading pace, per site and overall,
+  with limits per minute and per hour.
+- Browser sessions run on `SESSION_PORT` over TLS with a pinned key. Each
+  caller has its own token. A session can type a secret from its caller's
+  vault, and only into the site the item names.
+- The service reports its version on `GET /` and in its start line.
+
+### Security
+
+- A gate refuses what a web page would send: a `Host` that is neither an
+  address nor a name in `API_HOSTS`, an `Origin` header, or a POST that is not
+  JSON.
+- Every load goes through a Guard of its own, which refuses private and denied
+  addresses. Egress rules in the container refuse the same addresses for a
+  connection that never went through the Guard. `DENY_ADDRS_FILE` adds
+  addresses to deny.
+- A load stops at a hard limit, a crawl at `CRAWL_MAX_S` and a map at
+  `MAP_MAX_S`. `GET /` reports the limits a client needs to know how long to
+  wait.
+- PDFs, page conversion and a crawl's path patterns run in worker processes,
+  which are killed past their limits.
+- Prompt-injection screening flags phrases aimed at an AI reader in the text,
+  hidden text, links, attributes and metadata. For callers in
+  `UNATTENDED_CALLERS`, it also cuts them.
+
+### The MCP client
+
+- `mcp/server.py` connects Claude Code and other MCP clients to the API and to
+  browser sessions. It reports the same version as the service.
+- It takes its waits from the limits on the service's `GET /`.

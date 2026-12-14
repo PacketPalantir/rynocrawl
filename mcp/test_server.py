@@ -13,6 +13,7 @@ import importlib.util
 import io
 import json
 import os
+import re
 import socket
 import ssl
 import subprocess
@@ -265,6 +266,7 @@ class Handshake(unittest.TestCase):
         init = out[1]["result"]
         self.assertEqual(init["protocolVersion"], "2025-06-18")
         self.assertEqual(init["serverInfo"]["name"], "rynocrawl")
+        self.assertEqual(init["serverInfo"]["version"], server.VERSION)
         self.assertIn("never retry in a loop", init["instructions"])
         self.assertIn("stop at a 429", init["instructions"])
         names = [t["name"] for t in out[2]["result"]["tools"]]
@@ -657,6 +659,24 @@ class MirroredNumbers(unittest.TestCase):
         p = next(p for p in server.BY_NAME["scrape"]["params"] if p.name == "timeout")
         with self.assertRaisesRegex(server.ToolError, "must be an integer"):
             server.as_integer("timeout", p, float("inf"))
+
+
+class Version(unittest.TestCase):
+    """The client's VERSION is the service's __version__, and the changelog's newest release."""
+
+    def test_the_client_says_the_service_version(self):
+        init = (HERE.parent / "service" / "rynocrawl" / "__init__.py").read_text(encoding="utf-8")
+        found = re.findall(r'^__version__ = "([^"]*)"$', init, re.M)
+        self.assertEqual(found, [server.VERSION], "service/rynocrawl/__init__.py and mcp/server.py differ")
+
+    def test_the_version_is_semver(self):
+        self.assertRegex(server.VERSION, r"^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$")
+
+    def test_the_changelog_heads_with_this_version(self):
+        log = (HERE.parent / "CHANGELOG.md").read_text(encoding="utf-8")
+        releases = re.findall(r"^## (\S+) - [0-9]{4}-[0-9]{2}-[0-9]{2}$", log, re.M)
+        self.assertTrue(releases, "CHANGELOG.md has no release heading")
+        self.assertEqual(releases[0], server.VERSION, "the newest release in CHANGELOG.md is not VERSION")
 
 
 class Errors(Base):

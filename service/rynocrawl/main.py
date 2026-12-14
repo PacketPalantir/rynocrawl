@@ -17,7 +17,7 @@ import pypdf
 from aiohttp import web
 from camoufox.async_api import AsyncCamoufox
 
-from . import egress, guard, watchdog
+from . import __version__, egress, guard, watchdog
 from .base import DATA_DIR, first_line, log
 from .browser import holder, launch_options, sessions
 from .session_port import SESSION_CALLERS, SESSION_PORT, close_session, reap, session_app
@@ -82,6 +82,7 @@ async def serve():
     loop = asyncio.get_running_loop()
     for sig in (signal.SIGTERM, signal.SIGINT):
         loop.add_signal_handler(sig, stop.set)
+    log.info("rynocrawl %s starting", __version__)
     watchdog.start()
     try:
         await on_startup()

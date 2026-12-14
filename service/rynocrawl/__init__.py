@@ -129,3 +129,8 @@ Screenshots are refused while it is visible on the page, and while such a
 field holds anything without showing dots. A closed shadow root cannot be
 read, so the check does not see a secret shown only inside one.
 """
+
+# The release this tree is: tagged v<version> on the commit that sets it, and
+# reported on GET / and in the start line. The MCP client's VERSION is the same
+# number, and its tests fail when the two differ.
+__version__ = "0.1.0"
