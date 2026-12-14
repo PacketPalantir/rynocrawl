@@ -5,8 +5,8 @@
 rynocrawl reads web pages for AI agents and scripts. It loads each page in a
 real browser on your own server and returns the text as Markdown.
 
-It implements [Firecrawl](https://github.com/firecrawl/firecrawl)'s API, so
-tools built for Firecrawl work with it once they point at your server.
+It offers a [Firecrawl](https://github.com/firecrawl/firecrawl)-compatible
+API, so tools built for Firecrawl work with it once they point at your server.
 
 rynocrawl is designed for a single internet connection. It paces its requests
 like one person reading, and websites see the same browser on every visit.
@@ -263,7 +263,7 @@ Connections from outside `SESSION_SOURCES` are refused.
 |---|---|---|
 | `SESSION_DENY_DOMAINS` | none | Domains rynocrawl never opens, including their subdomains |
 | `SESSION_DENY_ADDRS` | none | Public addresses rynocrawl never opens |
-| `PORT` | `3000` | Port for Firecrawl's browser endpoints (see [Security](#security)) |
+| `PORT` | `3000` | Port for the Firecrawl-compatible browser endpoints (see [Security](#security)) |
 | `DATA_DIR` | `/data` | Location of the fingerprint, cookies and keys |
 
 Both deny lists apply to the API and to browser sessions.
@@ -307,5 +307,5 @@ MIT. Searches go through [SearXNG](https://github.com/searxng/searxng). The
 logo is set in [JetBrains Mono](https://github.com/JetBrains/JetBrainsMono),
 under the SIL Open Font License.
 
-rynocrawl implements Firecrawl's public API so that existing tools work with
+rynocrawl offers a Firecrawl-compatible API so that existing tools work with
 it. It is an independent project with no affiliation to Firecrawl or Camoufox.

@@ -1,4 +1,4 @@
-"""rynocrawl: a self-hosted browser service that implements Firecrawl's API.
+"""rynocrawl: a self-hosted browser service with a Firecrawl-compatible API.
 
 It began as a drop-in replacement for Firecrawl's playwright-service and still
 answers POST /scrape and GET /health on PORT. It drives Camoufox, a Firefox
@@ -83,9 +83,9 @@ goes only into an https page and frame on one of the item's hosts. Every
 reply after that masks the value, and screenshots are refused while it is
 visible on the page.
 
-The API runs on API_PORT when it is set. It answers the part of Firecrawl's /v2
-API that agents use to read the web: scrape, search, map and a small
-synchronous crawl. Field names and replies match Firecrawl's, so a caller
+The API runs on API_PORT when it is set. It is a Firecrawl-compatible version
+of the /v2 endpoints that agents use to read the web: scrape, search, map and
+a small synchronous crawl. Field names and replies match Firecrawl's, so a caller
 written for Firecrawl needs no changes.
   - API page loads share the Pacer, cookie jars and identity with /scrape.
   - They pass through a Guard like a session's, so only public pages load.
