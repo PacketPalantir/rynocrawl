@@ -124,8 +124,8 @@ The `gate` job fails on any of the following:
 - a Semgrep finding
 - a mypy error
 - a hadolint warning
-- a known vulnerability that the change adds to `requirements.txt`
-  (osv-scanner)
+- a known vulnerability that the change adds to `service/requirements.txt`
+  or `uv.lock` (osv-scanner)
 - a `service` job, in either copy of `quality.yml`, whose image does not match
   the Dockerfile's base
 - two copies of a workflow that differ other than as
@@ -140,7 +140,8 @@ The `service` job fails on any of the following:
 - `entrypoint.sh --print-rules` fails or prints nothing, or `nft` reports an
   error in the rules it prints
 
-The audit fails on any known vulnerability in `requirements.txt` on `main`.
+The audit fails on any known vulnerability in `service/requirements.txt` or
+`uv.lock` on `main`.
 
 ### The workflow copies
 
@@ -172,7 +173,7 @@ and is listed in the gate's report.
 | ruff format | The same, or any Markdown file |
 | hadolint | `service/Dockerfile` or `.hadolint.yaml` |
 | The MCP tests | `mcp/` |
-| osv-scanner | `service/requirements.txt` |
+| osv-scanner | `service/requirements.txt` or `uv.lock` |
 | The `service` job | `service/` or `tests/` |
 
 A change to either copy of `quality.yml` runs every check, as does a failure
@@ -184,6 +185,12 @@ in `changes`.
   the tracked files by name, so an exclude in a config cannot drop a file.
 - gitleaks and osv-scanner check only what the change adds, compared with the
   commit before the push or with the pull request's merge base.
+- osv-scanner reads `osv-scanner.toml` from that base commit. An advisory
+  accepted there counts from the next change on. A new pin with an advisory
+  to accept therefore takes two pull requests: the acceptance first, with
+  its reason and `effectiveUntil`, then the pin.
+- The gate scans copies of the lock files in a directory of their own, so an
+  `osv-scanner.toml` that a change adds beside a lock file is never read.
 - Inline suppressions are disabled: ruff runs with `--ignore-noqa` and Semgrep
   with `--disable-nosem`. To accept a ruff finding, add a per-file ignore to
   `pyproject.toml` with the reason. To turn off a Semgrep rule, name it in

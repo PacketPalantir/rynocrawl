@@ -15,6 +15,7 @@
 #   mypy      no type error, against the service's own libraries
 #   hadolint  the Dockerfile passes at warning level
 #   osv       no known vulnerability the change adds to service/requirements.txt
+#             or uv.lock
 #   image     the service job runs on service/Dockerfile's base, digest and all,
 #             in both copies of this workflow
 #   copies    the two copies of each workflow, Forgejo's and GitHub's, differ
@@ -445,8 +446,9 @@ jobs:
             "$GATE/copies.txt"
           exit 0
 
-      # Only when the change touches the wheels: what it adds is judged here,
-      # what was already known is audit.yml's.
+      # Only when the change touches a lock file: what it adds is judged here,
+      # what was already known is audit.yml's. service/requirements.txt holds
+      # the service's wheels and uv.lock the CI tools.
       - name: Dependency audit
         env:
           OSV_VERSION: v2.7.1
@@ -454,35 +456,61 @@ jobs:
         run: |
           base="$(cat "$GATE/base")"
           : > "$GATE/osv.txt"; echo 2 > "$GATE/osv.rc"
-          if git diff --quiet "$base" HEAD -- service/requirements.txt; then
-            echo "service/requirements.txt unchanged" | tee "$GATE/osv.txt"; echo 0 > "$GATE/osv.rc"; exit 0
+          locks=()
+          git diff --quiet "$base" HEAD -- service/requirements.txt || locks+=(service/requirements.txt)
+          git diff --quiet "$base" HEAD -- uv.lock || locks+=(uv.lock)
+          if (( ${#locks[@]} == 0 )); then
+            echo "service/requirements.txt and uv.lock unchanged" | tee "$GATE/osv.txt"; echo 0 > "$GATE/osv.rc"; exit 0
           fi
           python3 -c 'import sys, urllib.request; urllib.request.urlretrieve(sys.argv[1], sys.argv[2])' \
             "https://github.com/google/osv-scanner/releases/download/${OSV_VERSION}/osv-scanner_linux_amd64" /tmp/osv \
             && echo "${OSV_SHA256}  /tmp/osv" | sha256sum -c --quiet - \
             || { echo "osv-scanner did not download or did not match its sha256" > "$GATE/osv.txt"; exit 0; }
           chmod +x /tmp/osv
-          git show "$base:service/requirements.txt" > /tmp/req-base.txt 2>/dev/null || : > /tmp/req-base.txt
+          # osv-scanner reads an osv-scanner.toml it finds beside the lock file it
+          # scans, so a change could add one there that accepts its own advisories.
+          # Both sides are scanned as copies under /tmp, with --config naming
+          # BASE's osv-scanner.toml. An advisory a change accepts counts from the
+          # next change on, once the acceptance is on main.
+          git show "$base:osv-scanner.toml" > /tmp/osv-config.toml 2>/dev/null || : > /tmp/osv-config.toml
           for side in base head; do
-            f=/tmp/req-base.txt; [[ $side == head ]] && f=service/requirements.txt
-            rc=0; /tmp/osv scan source --format json --lockfile "requirements.txt:$f" > "/tmp/osv-$side.json" 2>/dev/null || rc=$?
+            mkdir -p "/tmp/osv-$side"
+            echo '{"results": []}' > "/tmp/osv-$side.json"
+            args=()
+            for lock in "${locks[@]}"; do
+              copy="/tmp/osv-$side/${lock##*/}"
+              if [[ $side == base ]]; then
+                git show "$base:$lock" > "$copy" 2>/dev/null || { rm -f "$copy"; continue; }
+              else
+                cp "$lock" "$copy"
+              fi
+              case "$lock" in
+                *requirements.txt) args+=(--lockfile "requirements.txt:$copy") ;;
+                *) args+=(--lockfile "$copy") ;;
+              esac
+            done
+            (( ${#args[@]} )) || continue
+            rc=0; /tmp/osv scan source --format json --config /tmp/osv-config.toml "${args[@]}" \
+              > "/tmp/osv-$side.json" 2>/dev/null || rc=$?
             # 0 is clean, 1 is findings; anything else is the scanner failing.
             if (( rc > 1 )); then echo "osv-scanner failed on the $side side (exit $rc)" > "$GATE/osv.txt"; exit 0; fi
           done
           python3 -I - /tmp/osv-base.json /tmp/osv-head.json > "$GATE/osv.txt" <<'EOF'
-          import json, sys
+          import json, os, sys
           def found(path):
               out = {}
               for result in json.load(open(path)).get("results") or []:
+                  lock = os.path.basename((result.get("source") or {}).get("path") or "")
                   for pkg in result.get("packages") or []:
                       p = pkg["package"]
                       for v in pkg.get("vulnerabilities") or []:
-                          out[(p["name"], p["version"], v["id"])] = v.get("summary", "")
+                          out[(lock, p["name"], p["version"], v["id"])] = v.get("summary", "")
               return out
           base, head = found(sys.argv[1]), found(sys.argv[2])
-          for (name, version, vid), summary in sorted(head.items()):
-              if (name, vid) not in {(n, i) for n, _, i in base}:
-                  print(f"{name} {version} {vid} https://osv.dev/{vid} {summary}")
+          known = {(lock, name, vid) for lock, name, _, vid in base}
+          for (lock, name, version, vid), summary in sorted(head.items()):
+              if (lock, name, vid) not in known:
+                  print(f"{lock}: {name} {version} {vid} https://osv.dev/{vid} {summary}")
           EOF
           if [[ -s "$GATE/osv.txt" ]]; then echo 1 > "$GATE/osv.rc"; else echo 0 > "$GATE/osv.rc"; fi
           cat "$GATE/osv.txt"
@@ -519,10 +547,12 @@ jobs:
           scrub uv run --no-sync mypy --cache-dir /tmp/mypy-cache --python-executable /tmp/svc/bin/python \
             "${py[@]}" > "$GATE/mypy.txt" 2>&1 || rc=$?
           # mypy exits 1 for type errors and 2 for its own failures (a crash, a
-          # plugin it cannot load, a file it cannot parse), but 0 after an
+          # plugin it cannot load, a file it cannot parse). It exits 0 after an
           # option in its config it does not know or cannot read, which it
-          # reports and drops.
-          if grep -q '^pyproject\.toml: \[mypy' "$GATE/mypy.txt"; then rc=2
+          # reports and drops. It also exits 0, saying Success, when
+          # pyproject.toml is not TOML at all, and then checks with no config.
+          # Each of these is reported on a line that starts with pyproject.toml:.
+          if grep -q '^pyproject\.toml:' "$GATE/mypy.txt"; then rc=2
           elif (( rc == 0 )) && grep -qE '^Success: no issues found in [0-9]+ source files?$' "$GATE/mypy.txt"; then rc=0
           elif (( rc == 1 )) && grep -qE '^Found [0-9]+ errors? in [0-9]+ files? \(checked [0-9]+ source files?\)$' \
                  "$GATE/mypy.txt"; then rc=1
@@ -582,7 +612,7 @@ jobs:
           check semgrep  "semgrep: findings"
           check mypy     "mypy: type errors"
           check hadolint "hadolint: service/Dockerfile"
-          check osv      "osv: known vulnerabilities this change adds to service/requirements.txt"
+          check osv      "osv: known vulnerabilities this change adds to service/requirements.txt or uv.lock"
           check image    "image: the service job's container is not service/Dockerfile's base"
           check copies   "copies: the workflow copies differ other than as .github/workflow-diffs/ records"
           check tests    "tests: mcp/test_server.py failed"
