@@ -11,6 +11,7 @@ To run the service, see the [README](../README.md).
 | `tests/session_test.py` | Tests for browser sessions |
 | `tests/api_test.py` | Tests for the `/v2` API, with a stub SearXNG |
 | `mcp/` | The MCP client `server.py`, its tests and its [README](../mcp/README.md) |
+| `docs/` | Configuration, API and browser session guides, and this page |
 
 The docstring in `service/rynocrawl/__init__.py` describes the whole service.
 

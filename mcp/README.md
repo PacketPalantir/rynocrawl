@@ -85,6 +85,8 @@ request each site once, never retry in a loop, and stop at a 429.
 ## Browser sessions
 
 The `browser_*` tools drive a session on the service's session API.
+[Browser sessions](../docs/browser-sessions.md) explains how to enable
+sessions on the service and issue a token.
 
 | Tool | Description |
 |---|---|
