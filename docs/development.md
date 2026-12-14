@@ -1,175 +1,210 @@
 # Developing rynocrawl
 
-How the code is laid out, how it is tested, what the CI gate checks, and how
-the dependencies are kept current. Running the service is in the
-[README](../README.md).
+To run the service, see the [README](../README.md).
 
 ## Layout
 
 | Path | What it is |
 |---|---|
-| `service/` | `service.py`, which starts the service, its `Dockerfile` and `install.sh`, and `requirements.txt` |
-| `service/rynocrawl/` | The service's code, a module per job: `browser`, `pacing`, `loading`, `guard`, the session modules, the API's, and `main` |
-| `tests/session_test.py` | The session API's tests |
-| `tests/api_test.py` | The `/v2` API's tests, with a stub SearXNG |
-| `mcp/` | The MCP client, `server.py`, its tests and its [README](../mcp/README.md) |
+| `service/` | `service.py` (the entry point), `Dockerfile`, `install.sh`, `requirements.txt` |
+| `service/rynocrawl/` | The service code, one module per job |
+| `tests/session_test.py` | Tests for browser sessions |
+| `tests/api_test.py` | Tests for the `/v2` API, with a stub SearXNG |
+| `mcp/` | The MCP client `server.py`, its tests and its [README](../mcp/README.md) |
 
-The package docstring in `service/rynocrawl/__init__.py` describes the whole
-service.
+The docstring in `service/rynocrawl/__init__.py` describes the whole service.
 
 ## Tests
 
-The README has the commands. Inside the container, every page the service
-tests drive is a server on 127.0.0.1, and search goes to a stub, so no test
-loads a real site or searches for real.
+The service tests run inside the image with networking off. Every page they
+load comes from a test server on 127.0.0.1. Search goes to a stub.
+
+```bash
+# the MCP client, against a fake API on 127.0.0.1
+python3 -I mcp/test_server.py
+
+# the service, inside its image
+docker build -t rynocrawl-test service/
+for t in tests/session_test.py tests/api_test.py; do
+  docker run --rm -i --network none --shm-size 1g --memory 2g \
+    --add-host site.test:127.0.0.1 --add-host other.test:127.0.0.1 \
+    --add-host inside.test:127.0.0.1 --add-host denied.test:127.0.0.1 \
+    rynocrawl-test python -I - < "$t" || break
+done
+```
 
 | Variable | Effect |
 |---|---|
-| `ONLY=<text>` | Runs only the tests whose names contain it |
-| `SERVICE_FILE=<path>` | Tests the package beside that copy of `service.py` in place of the image's `/app/service.py` |
+| `ONLY=<text>` | Runs only the tests whose names contain the text |
+| `SERVICE_FILE=<path>` | Tests the package next to that `service.py`. The default is the image's `/app/service.py` |
 
 ## CI
 
-CI runs on Forgejo Actions from `.forgejo/workflows`, on any runner that
-offers the `docker` label, which is the Forgejo runner's default: Docker per
-job and the internet. No job needs the Docker socket. The same workflows run on
-GitHub Actions from `.github/workflows`, on GitHub-hosted Ubuntu runners, with
-a token that can only read the repository. The GitHub service job hands that
-token to `install.sh`, because `camoufox fetch` reads GitHub's API and shared
-runners often meet its anonymous rate limit. Forgejo reads only
-`.forgejo/workflows` when it exists, so each forge runs its own copy. A change
-to one copy goes in the other in the same commit; the gate's image check
-compares both copies' service job with the Dockerfile. Each job names its own image by digest, so the
-runner's image is never used. The gate and the audit run on uv's
-`ghcr.io/astral-sh/uv:<version>-python3.13-trixie`, and the `service` job on
-the Dockerfile's base.
+Each forge runs its own copy of the workflows.
 
-| Workflow | When |
+| Forge | Workflows | Runner |
+|---|---|---|
+| Forgejo | `.forgejo/workflows` | Any runner with the `docker` label (the default) |
+| GitHub | `.github/workflows` | GitHub-hosted Ubuntu, with a read-only token |
+
+- Forgejo ignores `.github/workflows` when `.forgejo/workflows` exists. Change
+  both copies in the same commit.
+- No job needs the Docker socket.
+- Every job pins its image by digest. The gate and the audit use
+  `ghcr.io/astral-sh/uv:<version>-python3.13-trixie`. The `service` job uses
+  the Dockerfile's base image.
+- On GitHub, the `service` job passes its token to `install.sh`. This is
+  because `camoufox fetch` calls GitHub's API. Shared runners often hit the
+  anonymous rate limit.
+
+| Workflow | Runs |
 |---|---|
-| `.forgejo/workflows/quality.yml`, job `gate` | Every push to `main`, every PR into it |
-| `.forgejo/workflows/quality.yml`, job `service` | The same |
-| `.forgejo/workflows/audit.yml` | Mondays 11:17 UTC, or by hand |
+| `quality.yml`, jobs `gate` and `service` | On every push to `main` and every PR into it |
+| `audit.yml` | Mondays at 11:17 UTC, or by hand |
 
 The `gate` job fails on any of these:
 
 - a secret in a new commit (gitleaks)
-- a ruff finding, or a file that `ruff format` would change
+- a ruff finding, or a file `ruff format` would change
 - a Semgrep finding
 - a mypy error
-- hadolint at warning level
+- a hadolint warning
 - a known vulnerability the change adds to `requirements.txt` (osv-scanner)
-- the `service` job's image not being the Dockerfile's base
+- a `service` job, in either copy of `quality.yml`, whose image doesn't match
+  the Dockerfile's base
 - a failing MCP test
 
-The `service` job fails when `service/install.sh` fails on the base image, or
-when the smoke, session or API tests fail.
+The `service` job fails if `install.sh` fails on the base image. It also fails
+if the smoke, session or API tests fail.
 
-A first job, `changes`, reads which files the change touches, and the rest
-skip what has nothing to check. A skipped check passes, and the gate's report
-names it.
+The audit fails on any known vulnerability in `requirements.txt` on `main`.
+
+### What a change runs
+
+The first job, `changes`, lists the files a change touches. Each check runs
+only if its files changed. A skipped check counts as passed. The gate's report
+lists it.
 
 | Check | Runs when the change touches |
 |---|---|
-| gitleaks, the image check | always |
-| ruff lint, Semgrep, mypy | Python files, `pyproject.toml` or `uv.lock`; Semgrep also `service/Dockerfile`, mypy also `service/requirements.txt` |
-| ruff format | the same as ruff lint, or any Markdown file |
+| gitleaks, the image check | Always |
+| ruff lint | Python files, `pyproject.toml` or `uv.lock` |
+| Semgrep | The same, or `service/Dockerfile` |
+| mypy | The same, or `service/requirements.txt` |
+| ruff format | The same, or any Markdown file |
 | hadolint | `service/Dockerfile` or `.hadolint.yaml` |
-| the MCP tests | `mcp/` |
+| The MCP tests | `mcp/` |
 | osv-scanner | `service/requirements.txt` |
-| the `service` job | `service/` or `tests/` |
+| The `service` job | `service/` or `tests/` |
 
-A change to either copy of `quality.yml` runs everything. If `changes` itself
-fails, every check runs. The audit fails on any known
-vulnerability in `requirements.txt` on `main`.
+Changing either `quality.yml` runs every check. So does a failure in
+`changes`.
 
-ruff, the format check, Semgrep and mypy judge the whole tree, and each is
-handed the tracked files by name, so an exclude in a config cannot drop a
-file. gitleaks and osv-scanner judge what the change adds, against the commit
-before the push or a PR's merge base. Run `uv run ruff format` before
-committing.
+### How the checks run
 
-No finding is silenced on its line: ruff runs with `--ignore-noqa` and Semgrep
-with `--disable-nosem`. An accepted ruff finding is a per-file-ignore in
-`pyproject.toml` with its reason, and a Semgrep rule that is off is named in
-`quality.yml` with its reason. mypy checks against the service's own
-libraries: the gate installs `service/requirements.txt` into a venv of its own
-and runs `uv run mypy --python-executable <that venv's python>`. Those wheels
-are x86_64 Linux only, so on another platform install the same versions
-without the hashes.
+- ruff, ruff format, Semgrep and mypy check the whole tree. They get the
+  tracked files by name. A config exclude can't drop a file.
+- gitleaks and osv-scanner check only what the change adds. They compare
+  against the commit before the push or the PR's merge base.
+- Inline suppressions don't work. ruff runs with `--ignore-noqa`. Semgrep runs
+  with `--disable-nosem`.
+- To accept a ruff finding, add a per-file ignore to `pyproject.toml` with the
+  reason. To turn off a Semgrep rule, name it in `quality.yml` with the reason.
+- mypy checks against the service's real dependencies. The gate installs
+  `service/requirements.txt` into its own venv. Then it runs
+  `uv run mypy --python-executable <venv python>`.
+- Those wheels are x86_64 Linux only. On another platform, install the same
+  versions without the hashes.
+- If a tool doesn't finish, its check fails. A crash, a failed download or an
+  unreadable config all count. The report lists these apart from findings.
 
-The Python tools are locked in `uv.lock` (`uv sync --group dev`). gitleaks,
-hadolint, osv-scanner and a snapshot of the open Semgrep rules are fetched by
-version and checked by sha256. Settings live in `pyproject.toml` (ruff and
-mypy), `.hadolint.yaml`, and `osv-scanner.toml`, which holds accepted
-advisories with an `effectiveUntil` date. A check whose tool did not run to the
-end (a crash, a failed download, a config it cannot read) fails the run too,
-and the report lists it apart from findings.
+Run `uv run ruff format` before you commit.
 
-The `service` job tests the service in its own runtime without building the
-image, since a job has no Docker socket. It runs on the Dockerfile's base image
-by the same digest, installs with `service/install.sh` as the Dockerfile does,
-and runs the tests as `camoufox` with `SERVICE_FILE` pointing at the checkout.
-A job cannot drop its network either. Once the installs are done, `/etc/hosts`
-puts the four fixture names on 127.0.0.1, the resolver points at nothing, and
-the job proves no other name resolves before a test starts. Every page load
-goes through the service's guard, and the tests fail on any address the
-service's own check would let through.
+`uv.lock` pins the Python tools. Install them with `uv sync --group dev`.
+gitleaks, hadolint, osv-scanner and the Semgrep rules are downloaded by
+version and checked by sha256.
 
-## Repository settings on GitHub
+| File | Settings for |
+|---|---|
+| `pyproject.toml` | ruff and mypy |
+| `.hadolint.yaml` | hadolint |
+| `osv-scanner.toml` | osv-scanner. Each accepted advisory has an `effectiveUntil` date |
 
-The GitHub repository adds GitHub's own checks to the CI, and settings that
-keep a public repository's CI from being turned against it.
+### The service job
+
+Jobs have no Docker socket. The `service` job can't build the image. It sets
+up the same runtime by hand:
+
+1. Start from the Dockerfile's base image, at the same digest.
+2. Install with `service/install.sh`, as the Dockerfile does.
+3. Run the tests as the `camoufox` user, with `SERVICE_FILE` pointing at the
+   checkout.
+
+A job can't turn off its network either. After the installs:
+
+1. `/etc/hosts` maps the four fixture names to 127.0.0.1.
+2. The resolver is pointed at nothing.
+3. The job checks that no other name resolves.
+
+Every page load goes through the service's guard. The tests fail if a load
+reaches an address the real guard would allow. No test can reach a real site.
+
+## GitHub repository settings
 
 | Setting | Value |
 |---|---|
-| Secret scanning | on, with push protection |
-| Dependabot alerts | on |
-| Dependabot security update pull requests | off |
-| Private vulnerability reporting | on (see [SECURITY.md](../SECURITY.md)) |
-| Actions allowed | the repository's own workflows only |
-| Default workflow token | read-only, cannot approve pull requests |
-| Workflows from outside contributors | run after a maintainer approves them |
-| `main` | no deletion or force push; a pull request with `gate` and `service` passing; admins may bypass |
+| Secret scanning | On, with push protection |
+| Secret scanning's non-provider patterns and validity checks | Off |
+| Dependabot alerts | On |
+| Dependabot security update pull requests | Off |
+| Code scanning (CodeQL) | Not set up |
+| Private vulnerability reporting | On. See [SECURITY.md](../SECURITY.md) |
+| Actions allowed | This repository's workflows only |
+| Default workflow token | Read-only. Can't approve pull requests |
+| Workflows from outside contributors | Run only after a maintainer approves |
+| `main` | No deletion or force push. Needs a PR with `gate` and `service` passing. Admins can bypass |
 
-Secret scanning and push protection catch known token formats, and gitleaks
-in the gate catches the rest, in every commit a change adds. Dependabot's
-security update pull requests are off because dependencies move through
-Renovate and the hand re-lock described below; its alerts stay on.
+The Actions, token and outside-contributor settings stop a pull request from
+turning the CI against the repository.
 
-Two things are not set up. GitHub's code scanning (CodeQL) is not configured,
-because Semgrep in the gate runs over the whole tree. Secret scanning's
-non-provider patterns and validity checks are off, because gitleaks covers
-generic secrets.
+Some of GitHub's checks are off because the gate already covers them:
+
+- Secret scanning's non-provider patterns. gitleaks finds generic secrets in
+  every new commit.
+- CodeQL. Semgrep scans the whole tree.
+- Dependabot pull requests. Renovate and the hand re-lock below handle
+  updates. Dependabot alerts stay on.
 
 ## Dependency updates
 
-Renovate opens PRs, and CI judges them like any other. `renovate.json` limits
-it to:
+Renovate opens PRs. CI checks them like any other PR. `renovate.json` limits
+Renovate to:
 
-- digest refreshes of the `python:3.13-slim-bookworm` base image, in the
-  Dockerfile and the `service` job alike
-- digest refreshes of the uv image the gate and the audit run on
+- digest updates of the `python:3.13-slim-bookworm` base image, in the
+  Dockerfile and the `service` job
+- digest updates of the uv image the gate and the audit use
 - the weekly `uv.lock` refresh of the CI tools
 
-A new uv is a hand bump in both workflows. The image's uv must be no older
-than whichever uv last wrote `uv.lock`, or `uv sync --locked` can refuse it.
+Bump uv by hand in both workflows. The image's uv must be at least as new as
+the uv that last wrote `uv.lock`. Otherwise `uv sync --locked` may refuse it.
 
-`requirements.txt` is re-locked by hand. Renovate's `pip_requirements` manager
-cannot read the one-line `--hash` form, and its hash rewrite would list every
-platform's wheels. A new CPython minor is off for the same reason: the lock is
-cp313 wheels.
+Re-lock `requirements.txt` by hand. Renovate's `pip_requirements` manager
+can't read the one-line `--hash` form. Its hash rewrite would also list wheels
+for every platform. New CPython minor versions are off too, because the lock
+holds cp313 wheels.
 
 ## Re-locking requirements.txt
 
-Every package is pinned by sha256 to the one Linux wheel pip installs on
-Python 3.13 slim-bookworm. To re-lock:
+Each package is pinned by sha256 to the one wheel pip installs on Python 3.13
+slim-bookworm. To re-lock:
 
 1. Resolve `camoufox==<version>` and `aiohttp` with `uv pip compile` for
    Python 3.13.
 2. Download those versions with
    `pip download --only-binary=:all: --python-version 3.13` for the manylinux
    x86_64 platforms.
-3. Hash the wheels it picks, and write each as `name==version --hash=sha256:...`.
+3. Hash the wheels it picks. Write each line as
+   `name==version --hash=sha256:...`.
 
-Run the session tests after any Camoufox or Playwright bump. They pin the
-undocumented `aria-ref=` selector and `aria_snapshot(mode="ai")`.
+Run the session tests after any Camoufox or Playwright bump. They depend on
+the undocumented `aria-ref=` selector and `aria_snapshot(mode="ai")`.
