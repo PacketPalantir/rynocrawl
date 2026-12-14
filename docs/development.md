@@ -62,7 +62,24 @@ The `gate` job fails on any of these:
 - a failing MCP test
 
 The `service` job fails when `service/install.sh` fails on the base image, or
-when the smoke, session or API tests fail. The audit fails on any known
+when the smoke, session or API tests fail.
+
+A first job, `changes`, reads which files the change touches, and the rest
+skip what has nothing to check. A skipped check passes, and the gate's report
+names it.
+
+| Check | Runs when the change touches |
+|---|---|
+| gitleaks, the image check | always |
+| ruff lint, Semgrep, mypy | Python files, `pyproject.toml` or `uv.lock`; Semgrep also `service/Dockerfile`, mypy also `service/requirements.txt` |
+| ruff format | the same as ruff lint, or any Markdown file |
+| hadolint | `service/Dockerfile` or `.hadolint.yaml` |
+| the MCP tests | `mcp/` |
+| osv-scanner | `service/requirements.txt` |
+| the `service` job | `service/` or `tests/` |
+
+A change to either copy of `quality.yml` runs everything. If `changes` itself
+fails, every check runs. The audit fails on any known
 vulnerability in `requirements.txt` on `main`.
 
 ruff, the format check, Semgrep and mypy judge the whole tree, and each is
