@@ -69,6 +69,7 @@ PAGES = {
     "<input name='user' aria-label='User'> "
     "<input name='pass' type='password' aria-label='Password'> "
     "<input name='code' aria-label='Code'> "
+    "<textarea name='note' aria-label='Comment'></textarea> "
     "<button type='submit'>Sign in</button></form>",
     # A form that sends by GET, so the password lands in the next page's URL.
     "/getlogin": "<title>Get login</title><form method='get' action='/next'>"
@@ -212,8 +213,6 @@ async def t_open_click_back(http, fx):
         expect(b["title"] == "Home" and b["status"] == 200, b)
         expect("[ref=" in b["snapshot"], "the snapshot carries no refs:\n" + b["snapshot"])
         expect(browser.pages._value == browser.MAX_PAGES, "a session took a scrape page")
-        st, again = await call(http, "/session/open", {"url": site("/")})
-        expect(st == 409 and again.get("id") == sid, "a second open: %s %s" % (st, again))
         scraped = await loading.render(site("/next"), loading.Load(timeout=15000))
         expect("Second page" in scraped["content"], "a scrape alongside a session failed")
         loads = len(pacing.pacer.recent)
@@ -337,7 +336,7 @@ async def t_actions(http, fx):
     sid = b["id"]
     try:
         await act(http, "scroll", sid, dy=1500)
-        scrolled = await browser.sessions["agent"].page().evaluate("window.scrollY")
+        scrolled = await browser.sessions[sid].page().evaluate("window.scrollY")
         expect(scrolled > 0, "scroll left scrollY at %s" % scrolled)
         await act(http, "press", sid, key="Home")
         await act(http, "navigate", sid, url=site("/late"))
@@ -364,11 +363,18 @@ async def t_guard(http, fx, inner):
             inside("/"),
             inside("/", "127.0.0.1"),
             site("/", "denied.test"),
-            site("/", "localhost"),
             inside("/", "[::1]"),
         ):
             b = await act(http, "navigate", sid, url=url)
             expect(any(n.startswith("refused") for n in b["notes"]), "%s was not refused: %s" % (url, b))
+            # The refusal is the whole story: no second note of a failed navigation.
+            expect(not any("navigation failed" in n for n in b["notes"]), "%s: %s" % (url, b["notes"]))
+        # A host the API would not take is not taken here either: a single label,
+        # and a name written with an escape, which would be a site of its own.
+        for url in (site("/", "localhost"), site("/", "site%2etest"), "http://ex%61mple.com/"):
+            await act(http, "navigate", sid, want=400, url=url)
+            st, b = await call(http, "/session/open", {"url": url})
+            expect(st == 400, "open took %s: %s %s" % (url, st, b))
         # A refused redirect leaves Firefox's error page at the target's URL, so
         # what counts is that nothing arrived there, and that a note says so.
         for path in ("/to-inside", "/to-literal", "/to-denied"):
@@ -434,8 +440,11 @@ async def t_cooldown(http, fx):
 SECRET = "p@ss w0rd!"  # a space, an @ and a ! so its URL-encoded forms differ
 
 
-async def field_value(name):
-    page = browser.sessions["agent"].page()
+CODE = "804213"  # a one-time code
+
+
+async def field_value(sid, name):
+    page = browser.sessions[sid].page()
     return await page.evaluate("n => document.querySelector('[name=' + n + ']').value", name)
 
 
@@ -458,7 +467,44 @@ async def secret_refused(http, sid, snap, pw):
         sites=["site.test"],
     )
     await act(http, "type_secret", sid, want=400, ref=pw, text="abc", sites=["site.test"])
-    expect(await field_value("pass") == "", "a refused secret was typed")
+    expect(await field_value(sid, "pass") == "", "a refused secret was typed")
+    # A password goes only into a password field: a text field or a textarea on
+    # the item's own site may be a comment box. A value sent with no kind is one.
+    for name in ("Code", "Comment"):
+        for kind in ({}, {"kind": "password"}):
+            b = await act(
+                http,
+                "type_secret",
+                sid,
+                want=400,
+                ref=ref(snap, "textbox", name),
+                text=SECRET,
+                sites=["site.test"],
+                **kind,
+            )
+            expect("only into a password field" in b["error"], b)
+    # A one-time code goes into a text field too, and never into a textarea. Only
+    # digits are a code, so a password is not typed under a code's rule.
+    code, comment = ref(snap, "textbox", "Code"), ref(snap, "textbox", "Comment")
+    await act(http, "type_secret", sid, want=400, ref=comment, text=CODE, sites=["site.test"], kind="code")
+    await act(http, "type_secret", sid, want=400, ref=code, text=SECRET, sites=["site.test"], kind="code")
+    # Any other concealed field of the item goes into a text field, and no textarea.
+    await act(
+        http, "type_secret", sid, want=400, ref=comment, text="M-4242", sites=["site.test"], kind="text"
+    )
+    await act(
+        http,
+        "type_secret",
+        sid,
+        want=400,
+        ref=pw,
+        text=SECRET,
+        sites=["site.test"],
+        kind="code",
+        concealed=False,
+    )
+    for name in ("code", "note"):
+        expect(await field_value(sid, name) == "", "a refused value was typed into %s" % name)
 
 
 async def secret_typed(http, fx, sid, snap, pw):
@@ -474,9 +520,9 @@ async def secret_typed(http, fx, sid, snap, pw):
     )
     # www. on the item's URL still means the site.
     b = await act(http, "type_secret", sid, ref=pw, text=SECRET, sites=["www.site.test"])
-    expect(await field_value("pass") == SECRET, "the secret was not typed")
+    expect(await field_value(sid, "pass") == SECRET, "the secret was not typed")
     expect(SECRET not in json.dumps(b), "the reply carries the secret: %s" % b["snapshot"])
-    raw = await browser.sessions["agent"].snapshot(browser.sessions["agent"].current)
+    raw = await browser.sessions[sid].snapshot(browser.sessions[sid].current)
     print(
         "info  the aria snapshot %s a password field's value"
         % ("shows" if SECRET in raw else "does not show"),
@@ -485,13 +531,21 @@ async def secret_typed(http, fx, sid, snap, pw):
     await act(http, "screenshot", sid)  # a password field shows dots
 
     b = await act(
-        http, "type_secret", sid, ref=ref(snap, "textbox", "Code"), text=SECRET, sites=["site.test"]
+        http,
+        "type_secret",
+        sid,
+        ref=ref(snap, "textbox", "Code"),
+        text=CODE,
+        sites=["site.test"],
+        kind="code",
     )
-    expect(SECRET not in json.dumps(b), "the reply carries the secret: %s" % b["snapshot"])
+    expect(CODE not in json.dumps(b), "the reply carries the code: %s" % b["snapshot"])
     expect("[secret]" in b["snapshot"], "a text field's value is not masked:\n" + b["snapshot"])
     await act(http, "screenshot", sid, want=409)
     b = await act(http, "type_secret", sid, ref=pw, text=SECRET, sites=["site.test"], submit=True)
-    expect(fx.posts[-1] == {"user": "ada", "pass": SECRET, "code": SECRET}, "posted %s" % fx.posts[-1:])
+    expect(
+        fx.posts[-1] == {"user": "ada", "pass": SECRET, "code": CODE, "note": ""}, "posted %s" % fx.posts[-1:]
+    )
     expect(b["title"] == "Thanks", b)
     await act(http, "screenshot", sid)  # gone from the page with the navigation
 

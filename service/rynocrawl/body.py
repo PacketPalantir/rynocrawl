@@ -1,6 +1,7 @@
 """An API request's body, checked against Firecrawl's field names and types."""
 
 import ipaddress
+import re
 from urllib.parse import urlsplit
 
 import soupsieve
@@ -285,8 +286,10 @@ SCRAPE_ELSEWHERE = {
 
 
 def common(b):
+    """The caller's origin, for the log lines, cut to characters a log line can carry as
+    one word: a newline or a space in it cannot start a line of its own."""
     b.str("integration", max_len=200)
-    return b.str("origin", max_len=200) or "-"
+    return re.sub(r"[^\w.@:+-]", "", b.str("origin", max_len=200) or "", flags=re.ASCII)[:64] or "-"
 
 
 def scrape_options(b):

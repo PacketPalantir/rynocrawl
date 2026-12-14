@@ -5,8 +5,74 @@ and the error a handler raises to answer with a status.
 import ipaddress
 import json
 import logging
+import math
 import os
-from urllib.parse import urlsplit
+import re
+import sys
+from urllib.parse import unquote, urlsplit
+
+from . import psl
+
+
+def _raw(name):
+    """A setting's text, stripped, or None when it is unset or empty. Compose writes an
+    unset ${VAR} as an empty string, which is taken as unset too."""
+    raw = os.environ.get(name, "").strip()
+    return raw or None
+
+
+def whole(name, default, lo, hi=10**9):
+    """A whole-number setting from lo to hi, or default when unset. Anything else stops
+    the service at start, naming the setting and what it takes."""
+    raw = _raw(name)
+    if raw is None:
+        return default
+    if re.fullmatch(r"[+-]?[0-9]+", raw):
+        value = int(raw)
+        if lo <= value <= hi:
+            return value
+    sys.exit("%s is %r: it takes a whole number from %d to %d." % (name, raw, lo, hi))
+
+
+def number(name, default, lo, hi):
+    """A setting that may have a fraction, from lo to hi, or default when unset."""
+    raw = _raw(name)
+    if raw is None:
+        return default
+    try:
+        value = float(raw)
+    except ValueError:
+        value = math.nan
+    if math.isfinite(value) and lo <= value <= hi:
+        return value
+    sys.exit("%s is %r: it takes a number from %g to %g." % (name, raw, lo, hi))
+
+
+def flag(name, default):
+    """A true or false setting: true, 1, yes or on, and false, 0, no or off."""
+    raw = _raw(name)
+    if raw is None:
+        return default
+    if raw.lower() in ("true", "1", "yes", "on"):
+        return True
+    if raw.lower() in ("false", "0", "no", "off"):
+        return False
+    sys.exit("%s is %r: it takes true or false." % (name, raw))
+
+
+def network_list(name):
+    """A space-separated list of addresses and networks. A bad entry, or a comma between
+    entries, stops the service at start, naming the setting and the entry."""
+    nets = []
+    for entry in (_raw(name) or "").split():
+        try:
+            nets.append(ipaddress.ip_network(entry, strict=False))
+        except ValueError:
+            sys.exit(
+                "%s holds %r, which is not an address or a network. It takes addresses and "
+                "networks such as 203.0.113.7 or 10.0.0.0/8, separated by spaces." % (name, entry)
+            )
+    return nets
 
 
 DATA_DIR = os.environ.get("DATA_DIR", "/data")
@@ -31,9 +97,22 @@ def valid_url(url):
 
 
 def registrable_domain(url):
-    host = urlsplit(url).hostname or ""
-    labels = host.split(".")
-    return ".".join(labels[-2:]) if len(labels) > 2 else host
+    """The site url is on, by the public suffix list: bbc.co.uk for a.bbc.co.uk, and
+    a.github.io for a.github.io. An IP literal is its own site.
+
+    The host is read as a browser reads it, so each way of writing one name is
+    one site: %61 is a, and a name in Unicode is its punycode. A host that is
+    no plain name read that way stays as written.
+    """
+    host = (urlsplit(url).hostname or "").rstrip(".")
+    if "%" in host or not host.isascii():
+        try:
+            plain = unquote(host).lower().encode("idna").decode("ascii").rstrip(".")
+        except UnicodeError:
+            plain = ""
+        if re.fullmatch(r"[a-z0-9_.-]+", plain):
+            host = plain
+    return psl.registrable(host)
 
 
 class ApiError(Exception):
@@ -43,6 +122,20 @@ class ApiError(Exception):
         super().__init__(message)
         self.status = status
         self.body = {"error": message, **extra}
+
+
+def span(seconds):
+    """seconds in words: whole minutes where they are, else seconds."""
+    seconds = int(seconds)
+    n, unit = (seconds // 60, "minute") if seconds and seconds % 60 == 0 else (seconds, "second")
+    return "%d %s%s" % (n, unit, "" if n == 1 else "s")
+
+
+def megabytes(n):
+    """n bytes in MB as a refusal words it: "20 MB" when whole, else to two places, "20.03 MB"."""
+    if n % (1 << 20) == 0:
+        return "%d MB" % (n >> 20)
+    return ("%.2f" % (n / (1 << 20))).rstrip("0").rstrip(".") + " MB"
 
 
 def first_line(exc):

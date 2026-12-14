@@ -14,7 +14,7 @@ import sys
 import time
 from urllib.parse import urlsplit
 
-from .base import log
+from .base import log, megabytes, network_list, whole
 
 
 # One DNS label: letters, digits and hyphens, neither first nor last a hyphen. A
@@ -30,10 +30,26 @@ def networks(text):
     return [ipaddress.ip_network(x, strict=False) for x in text.split()]
 
 
-DENY_DOMAINS = tuple(d.lower().strip(".") for d in os.environ.get("SESSION_DENY_DOMAINS", "").split())
+def deny_domains(text):
+    """SESSION_DENY_DOMAINS: bare domain names, separated by spaces. Any other entry stops
+    the service at start, since an entry that never matches leaves its domain open."""
+    names = []
+    for entry in text.split():
+        name = entry.lower().strip(".")
+        if not name or not all(LABEL.fullmatch(label) for label in name.split(".")):
+            sys.exit(
+                "SESSION_DENY_DOMAINS holds %r, which is not a domain name. It takes bare names "
+                "such as example.com, separated by spaces, and each covers its subdomains. A "
+                "name with letters outside ASCII goes in its xn-- form." % entry
+            )
+        names.append(name)
+    return tuple(names)
 
 
-DENY_ADDRS = networks(os.environ.get("SESSION_DENY_ADDRS", ""))
+DENY_DOMAINS = deny_domains(os.environ.get("SESSION_DENY_DOMAINS", ""))
+
+
+DENY_ADDRS = network_list("SESSION_DENY_ADDRS")
 
 
 # More addresses to deny, in a file that something outside the service keeps:
@@ -53,7 +69,7 @@ DENY_FILE_MAX = 1024 * 1024
 # The most one connection may carry from a site to the browser, 0 for no limit.
 # A body that states no length has no other cap: every size check made after a
 # load has already taken the whole body in.
-LOAD_MAX_BYTES = int(os.environ.get("LOAD_MAX_BYTES", str(200 * 1024 * 1024)))
+LOAD_MAX_BYTES = whole("LOAD_MAX_BYTES", 200 * 1024 * 1024, 0, 2**40)
 
 
 # Names are resolved on threads of the Guard's own, two for vet()'s direct
@@ -107,7 +123,7 @@ class DenyFile:
 
     def __init__(self, path):
         self.path = path
-        self.nets = ()
+        self.nets: tuple[ipaddress.IPv4Network | ipaddress.IPv6Network, ...] = ()
         self.good = None  # the signature of the file nets came from
         self.bad = None  # the signature of a file that could not be used
         self.trouble = None  # what is wrong now, already logged
@@ -233,7 +249,10 @@ def open_deny_file(path):
     return found
 
 
-deny_file = open_deny_file(DENY_ADDRS_FILE) if DENY_ADDRS_FILE else None
+# Set by main() past the health check, from open_deny_file(DENY_ADDRS_FILE): a
+# file that goes missing while the service runs leaves the last good list in
+# force, and must not turn the health check, a fresh process, unhealthy.
+deny_file: "DenyFile | None" = None
 
 
 def is_hostname(name):
@@ -360,10 +379,6 @@ async def relay(reader, writer, budget=0):
         except OSError:
             pass
     return over
-
-
-def megabytes(n):
-    return "%d MB" % (n >> 20) if n >= 1 << 20 else "%d bytes" % n
 
 
 def reset(writer):

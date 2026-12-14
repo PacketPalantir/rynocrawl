@@ -518,6 +518,36 @@ def test_no_setuid():
     expect("0" not in log.splitlines(), "the command ran as root: %s" % log)
 
 
+def test_host_network():
+    # The entrypoint's check alone runs first, with no rules: loading them into the host's
+    # namespace is what it exists to stop. The whole entrypoint runs under host networking
+    # only once the check has seen the host's namespace.
+    probe = (
+        'eval "$(sed -n "/^host_interface() {/,/^}/p" /app/entrypoint.sh)"; '
+        "if host_interface; then echo host; else echo own; fi"
+    )
+    seen = {}
+    for network in ("host", "none"):
+        got = docker("run", "--rm", "--network", network, "--entrypoint", "sh", world["image"], "-c", probe)
+        seen[network] = got.stdout.strip().splitlines()
+    expect(seen["none"] == ["own"], "a container's own namespace read as the host's: %s" % seen["none"])
+    expect(
+        len(seen["host"]) == 2 and seen["host"][1] == "host", "the host's namespace went unseen: %s" % seen
+    )
+    name = "rc-test-egress-%s-hostnet" % TAG
+    with slots(1):
+        docker(*run_args(name, network="host"), "-d", world["image"], "true")
+    try:
+        rc = int(docker("wait", name, timeout=120).stdout.strip())
+        logs = docker("logs", name)
+        log = logs.stdout + logs.stderr
+    finally:
+        docker("rm", "-f", name, check=False)
+    expect(
+        rc == 78 and "entrypoint: step network:" in log, "under host networking it ended %d: %s" % (rc, log)
+    )
+
+
 def test_user_set():
     rc, log = once("user", "--user", str(UID), world["image"], "true")
     expect(rc == 78 and "entrypoint: step user:" in log, "started as %d it ended %d: %s" % (UID, rc, log))
@@ -678,6 +708,7 @@ ALONE = [
     ("no SETPCAP stops at the drop step", test_no_setpcap),
     ("no SETUID runs nothing", test_no_setuid),
     ("a user setting stops at the user step", test_user_set),
+    ("host networking stops at the network step, before any rule", test_host_network),
     ("a bad setting stops, named", test_bad_settings),
     ("EGRESS_RULES=off runs without rules, as the user", test_off),
     ("require() exits when the entrypoint was stepped around", test_require_without_rules),

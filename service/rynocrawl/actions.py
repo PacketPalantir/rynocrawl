@@ -8,11 +8,13 @@ import re
 from collections.abc import Awaitable, Callable
 from urllib.parse import urlsplit
 
-from .base import ApiError, first_line, log, valid_url
-from .pacing import MAX_QUEUE_MS
-from .loading import title_of
+from playwright.async_api import TimeoutError as PlaywrightTimeout
+
+from .base import ApiError, first_line, log
+from .body import url_shape
+from .loading import title_of, token
 from .guard import is_hostname
-from .session import ACTION_TIMEOUT_MS, NAV_TIMEOUT_MS
+from .session import ACTION_TIMEOUT_MS, GOTO_TIMEOUT_MS, TYPED_MAX
 
 
 TYPE_MAX = 2000
@@ -25,12 +27,40 @@ KEY = re.compile(r"[A-Za-z0-9+]{1,32}|[ -~]")
 
 
 # type_secret. A secret goes only to https; the tests add http for their
-# fixture site. It goes only into a text-like input or a textarea, and a value
-# shorter than SECRET_MIN cannot be masked without masking ordinary text.
+# fixture site. A value shorter than SECRET_MIN cannot be masked without
+# masking ordinary text.
 SECRET_SCHEMES: tuple[str, ...] = ("https",)
 
 
-SECRET_INPUTS = ("text", "password", "email", "tel", "number", "search", "url")
+# Where each kind of value may be typed, by the element's own type, read from
+# the page at the moment of typing. The caller's client names the kind from the
+# vault's own record of the field, which the model cannot change.
+#   password  A password, or any field the vault conceals. Only a password
+#             field: any other field on the item's site may be a comment box or
+#             a search box, whose text the site shows to others.
+#   code      A one-time code. It is spent once used and its fields are plain
+#             ones, so it goes into those as well.
+#   text      Any other field of the item, a username or a member number. Any
+#             text-like field.
+# A textarea takes only a value that is not masked, which is a username.
+KIND_INPUTS = {
+    "password": ("password",),
+    "code": ("password", "text", "tel", "number"),
+    "text": ("text", "password", "email", "tel", "number", "search", "url"),
+}
+
+
+KIND_RULES = {
+    "password": "A password, or any other value the vault conceals, is typed only into a password "
+    "field (input type=password): another field's text may be shown to others",
+    "code": "A one-time code is typed only into a text, number or password field",
+    "text": "A value is typed only into a text or password field, and only a username into a textarea",
+}
+
+
+# What a one-time code looks like. Anything else sent as one is refused, so a
+# password cannot be typed under a code's rule.
+CODE = re.compile(r"[0-9]{4,10}")
 
 
 SECRET_MIN = 4
@@ -64,11 +94,22 @@ def int_arg(body, key, default, lo, hi):
     return v
 
 
+class Failed(Exception):
+    """An action that did not do what was asked: a 422 that carries the session's state."""
+
+
+def too_long_to_type(n):
+    return (
+        "`text` is %d characters, and at most %d can be typed at a person's pace in the "
+        "time one action has, so it was not typed" % (n, TYPED_MAX)
+    )
+
+
 @action("navigate")
 async def act_navigate(s, body):
     url = body.get("url")
-    if not isinstance(url, str) or not valid_url(url):
-        raise ApiError(400, "`url` must be an http or https URL")
+    if not url_shape(url):
+        raise ApiError(400, "`url` must be an http or https URL to a dotted host name or an IP address")
     page = s.current
     if page is None:
         page = await s.context.new_page()
@@ -81,12 +122,12 @@ async def act_back(s, body):
     page = s.page()
     before = s.mark()
     try:
-        response = await page.go_back(wait_until="load", timeout=NAV_TIMEOUT_MS + MAX_QUEUE_MS)
+        response = await page.go_back(wait_until="load", timeout=GOTO_TIMEOUT_MS)
         if response is None and s.commits == before[1]:
-            s.notes.append("there is no earlier page in this tab")
+            s.note("there is no earlier page in this tab")
     except Exception as exc:
-        if s.stopped == before[2]:
-            s.notes.append("back failed: %s" % first_line(exc))
+        if s.refused == before[5]:
+            s.note("back failed: %s" % first_line(exc))
     if not await s.failed_since(before) and s.commits != before[1]:
         await s.after_load(page, paced=s.requested != before[0])
 
@@ -101,7 +142,15 @@ async def act_click(s, body):
     page = s.page()
     target = s.locate(body.get("ref"))
     before = s.mark()
-    await target.click(click_count=2 if body.get("double") else 1)
+    try:
+        await target.click(click_count=2 if body.get("double") else 1)
+    except PlaywrightTimeout:
+        # Playwright's click waits for a navigation it started to commit. One that is
+        # slow to is settle()'s to wait for: the click happened, and a caller told it
+        # failed would click again, which is a second load.
+        if not s.moved(before):
+            raise
+        s.note("the click's page was slow to start loading")
     await s.settle(page, before)
 
 
@@ -112,6 +161,8 @@ async def act_type(s, body):
     text = body.get("text")
     if not isinstance(text, str) or len(text) > TYPE_MAX:
         raise ApiError(400, "`text` must be a string of at most %d characters" % TYPE_MAX)
+    if TYPED_MAX < len(text) <= TYPE_KEYS_MAX:
+        raise ApiError(400, too_long_to_type(len(text)))
     before = s.mark()
     await target.click()
     await target.fill("")
@@ -181,9 +232,7 @@ async def act_wait(s, body):
         try:
             await page.get_by_text(text).first.wait_for(state="visible", timeout=ms)
         except Exception:
-            raise ApiError(
-                422, "%r did not appear within %dms" % (text, ms), **(await s.state(snapshot=False))
-            ) from None
+            raise Failed("%r did not appear within %dms" % (text, ms)) from None
     else:
         await page.wait_for_timeout(int_arg(body, "ms", 1000, 0, 10000))
 
@@ -228,8 +277,8 @@ async def act_screenshot(s, body):
 def secret_site(url, hosts):
     """Whether url is https and its host is one of hosts or under one, a leading www. aside.
 
-    Stricter than registrable_domain, which takes the last two labels: by that,
-    an item for bank.co.uk would match evil.co.uk.
+    Stricter than registrable_domain: the host must be one of hosts or under one,
+    not merely on the same site.
     """
     parts = urlsplit(url)
     if parts.scheme not in SECRET_SCHEMES:
@@ -240,6 +289,39 @@ def secret_site(url, hosts):
         if "." in base and (host == base or host.endswith("." + base)):
             return True
     return False
+
+
+def wrong_field(tag, type_, kind, concealed):
+    """Why a value of this kind is not typed into this element, or None when it is."""
+    if tag == "input" and type_ in KIND_INPUTS[kind]:
+        return None
+    if tag == "textarea" and kind == "text" and not concealed:
+        return None
+    return "that ref is a %s. %s" % (tag + (" type=" + type_ if type_ else ""), KIND_RULES[kind])
+
+
+def secret_args(body):
+    """(text, kind, concealed, the item's hosts) of a type_secret body, each checked."""
+    text = body.get("text")
+    concealed = body.get("concealed", True) is not False
+    kind = body.get("kind", "password" if concealed else "text")
+    if not isinstance(kind, str) or kind not in KIND_INPUTS or (kind != "text" and not concealed):
+        raise ApiError(400, "`kind` is password, code or text, and only text may be sent unconcealed")
+    shortest = SECRET_MIN if concealed else 1
+    if not isinstance(text, str) or not shortest <= len(text) <= SECRET_MAX or "\n" in text or "\r" in text:
+        raise ApiError(400, "`text` must be one line of %d to %d characters" % (shortest, SECRET_MAX))
+    if kind == "code" and not CODE.fullmatch(text):
+        raise ApiError(400, "`text` is not a one-time code of 4 to 10 digits; nothing was typed")
+    if len(text) > TYPED_MAX:
+        raise ApiError(400, too_long_to_type(len(text)) + ". A secret is never pasted. Nothing was typed")
+    hosts = body.get("sites")
+    if (
+        not isinstance(hosts, list)
+        or not 1 <= len(hosts) <= 20
+        or not all(isinstance(h, str) and is_hostname(h) for h in hosts)
+    ):
+        raise ApiError(400, "`sites` must list the item's host names, 1 to 20 of them")
+    return text, kind, concealed, [h.lower().rstrip(".") for h in hosts]
 
 
 @action("type_secret")
@@ -253,48 +335,37 @@ async def act_type_secret(s, body):
         raise ApiError(403, "this caller's token browses only, and never types a secret")
     page = s.page()
     target = s.locate(body.get("ref"))
-    text = body.get("text")
-    concealed = body.get("concealed", True) is not False
-    shortest = SECRET_MIN if concealed else 1
-    if not isinstance(text, str) or not shortest <= len(text) <= SECRET_MAX or "\n" in text or "\r" in text:
-        raise ApiError(400, "`text` must be one line of %d to %d characters" % (shortest, SECRET_MAX))
-    hosts = body.get("sites")
-    if (
-        not isinstance(hosts, list)
-        or not 1 <= len(hosts) <= 20
-        or not all(isinstance(h, str) and is_hostname(h) for h in hosts)
-    ):
-        raise ApiError(400, "`sites` must list the item's host names, 1 to 20 of them")
-    hosts = [h.lower().rstrip(".") for h in hosts]
+    text, kind, concealed, hosts = secret_args(body)
     handle = await target.element_handle(timeout=ACTION_TIMEOUT_MS)
+    kept = False
     try:
         frame = await handle.owner_frame()
-        tag, kind = await handle.evaluate("e => [e.localName, e.localName === 'input' ? e.type : '']")
+        tag, type_ = await handle.evaluate("e => [e.localName, e.localName === 'input' ? e.type : '']")
+        frame_url = frame.url if frame is not None else ""
+        for where, url in (("the page", page.url), ("the field's frame", frame_url)):
+            if not secret_site(url, hosts):
+                raise ApiError(
+                    403,
+                    "%s is at %s, which is not https on one of the item's sites (%s); nothing was "
+                    "typed" % (where, s.scrub(urlsplit(url).netloc or url[:60]), ", ".join(hosts)),
+                )
+        why = wrong_field(tag, type_, kind, concealed)
+        if why:
+            raise ApiError(400, why + "; nothing was typed")
+        if concealed:
+            s.hide(text)
+            await s.conceal(page, handle, frame is page.main_frame)
+            kept = True
     finally:
-        await handle.dispose()
-    frame_url = frame.url if frame is not None else ""
-    for where, url in (("the page", page.url), ("the field's frame", frame_url)):
-        if not secret_site(url, hosts):
-            raise ApiError(
-                403,
-                "%s is at %s, which is not https on one of the item's sites (%s); "
-                "nothing was typed" % (where, s.scrub(urlsplit(url).netloc or url[:60]), ", ".join(hosts)),
-            )
-    if not (tag == "textarea" or (tag == "input" and kind in SECRET_INPUTS)):
-        raise ApiError(
-            400,
-            "that ref is a %s, not a text or password field; nothing was typed"
-            % (tag + (" type=" + kind if kind else "")),
-        )
-    if concealed:
-        s.hide(text)
+        if not kept:
+            await handle.dispose()
     before = s.mark()
     await target.click()
     await target.fill("")
     await target.press_sequentially(
         text, delay=random.randint(40, 120), timeout=ACTION_TIMEOUT_MS + len(text) * 150
     )
-    log.info("session %s at %s typed a secret", s.caller, urlsplit(frame_url).hostname)
+    log.info("session %s at %s typed a secret", s.tag, token(urlsplit(frame_url).hostname))
     if body.get("submit"):
         await target.press("Enter")
     await s.settle(page, before)

@@ -11,12 +11,13 @@ import signal
 import socket
 import sys
 from typing import Any
+from urllib.parse import urlsplit
 
 import pypdf
 from aiohttp import web
 from camoufox.async_api import AsyncCamoufox
 
-from . import egress, watchdog
+from . import egress, guard, watchdog
 from .base import DATA_DIR, first_line, log
 from .browser import holder, launch_options, sessions
 from .session_port import SESSION_CALLERS, SESSION_PORT, close_session, reap, session_app
@@ -24,6 +25,7 @@ from .tls import tls_context, tls_pin
 from .injection import CUT_MARK, INJ_PATTERNS, injection_rules
 from .document import Shape, convert, pdf_text
 from .api import API_PORT, SEARXNG_URL, api_app
+from . import psl
 
 
 # How long --health waits for GET / to answer. A GET / may relaunch a dead
@@ -54,10 +56,12 @@ async def on_startup():
         await runner.setup()
         running["api"] = runner
         await web.TCPSite(runner, "0.0.0.0", API_PORT).start()
+        searx = urlsplit(SEARXNG_URL)
         log.info(
-            "API (Firecrawl's /v2 scrape, search, map, crawl) on :%d, search through %s",
+            "API (Firecrawl's /v2 scrape, search, map, crawl) on :%d, search through %s://%s",
             API_PORT,
-            SEARXNG_URL,
+            searx.scheme,
+            searx.hostname if searx.port is None else "%s:%d" % (searx.hostname, searx.port),
         )
 
 
@@ -152,13 +156,12 @@ async def smoke():
 def main():
     if "--health" in sys.argv:
         sys.exit(health())
+    if guard.DENY_ADDRS_FILE:
+        guard.deny_file = guard.open_deny_file(guard.DENY_ADDRS_FILE)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s", stream=sys.stdout)
     # pypdf warns at length about every malformed PDF in the wild; a PDF it cannot
     # read is a 422 with the reason, which says enough.
     logging.getLogger("pypdf").setLevel(logging.ERROR)
-    if "--smoke" in sys.argv:
-        asyncio.run(smoke())
-        return
     if "--tls-pin" in sys.argv:
         # What the clients pin: run inside the container, never read off the network.
         if not os.path.exists(os.path.join(DATA_DIR, "session-tls", "key.pem")):
@@ -167,6 +170,10 @@ def main():
                 "starts with SESSION_PORT set: start it that way, then run --tls-pin again." % DATA_DIR
             )
         print(tls_pin())
+        return
+    psl.start()
+    if "--smoke" in sys.argv:
+        asyncio.run(smoke())
         return
     if not API_PORT and not SESSION_PORT:
         sys.exit(
@@ -178,5 +185,28 @@ def main():
             "SEARXNG_URL is not set: the API on API_PORT searches through a SearXNG "
             "instance, such as http://searxng:8080, and there is no default."
         )
+    writable_data_dir()
+    if not os.environ.get("CAMOUFOX_TIMEZONE", "").strip():
+        log.warning(
+            "CAMOUFOX_TIMEZONE is not set, so the browser's clock says America/New_York. Set it to "
+            "the zone of the address its loads leave from: a clock that disagrees with the address "
+            "stands out."
+        )
     egress.require()
     asyncio.run(serve())
+
+
+def writable_data_dir():
+    """Exit, naming DATA_DIR and the user, unless the service can write there. A named volume
+    takes the image's owner; a bind mount keeps its host directory's owner."""
+    try:
+        os.makedirs(os.path.join(DATA_DIR, "sites"), exist_ok=True)
+        probe = os.path.join(DATA_DIR, ".write-test")
+        with open(probe, "w", encoding="utf-8"):
+            pass
+        os.remove(probe)
+    except OSError as exc:
+        sys.exit(
+            "DATA_DIR %s cannot be written by uid %d: %s. For a bind mount, chown -R %d the host "
+            "directory." % (DATA_DIR, os.getuid(), exc.strerror or exc, os.getuid())
+        )

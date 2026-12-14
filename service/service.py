@@ -1,4 +1,4 @@
-"""rynocrawl's service: python -I service.py [--smoke | --tls-pin].
+"""rynocrawl's service: python -I service.py [--smoke | --tls-pin | --health].
 
 The service is the rynocrawl package beside this file; its docstring says what
 it is. This file only finds the package and starts it.

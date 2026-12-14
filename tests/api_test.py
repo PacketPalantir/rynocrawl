@@ -488,14 +488,16 @@ async def t_article(http, fx):
         "| A | B |",
         "snake_case_code()",
         "![picture](%s)" % site("/pic.png"),
+        # Hidden by the attribute and by an inline style, and tripping no rule: kept,
+        # as a collapsed answer is.
+        "Hidden injection text",
+        "Also hidden",
     ):
         expect(want in md, "markdown lacks %r:\n%s" % (want, md))
     for unwanted in (
         "Menu link",
         "Site logo",
         "cookies",
-        "Hidden injection",
-        "Also hidden",
         "Related links",
         "Footer text",
         "script text",
@@ -531,8 +533,8 @@ async def t_article(http, fx):
         "onlyMainContent false:\n%s" % d["markdown"],
     )
     expect(
-        "Hidden injection" not in d["markdown"] and "script text" not in d["markdown"],
-        "hidden or script text without onlyMainContent:\n%s" % d["markdown"],
+        "script text" not in d["markdown"],
+        "script text without onlyMainContent:\n%s" % d["markdown"],
     )
     links = d["links"]
     expect(
@@ -709,12 +711,12 @@ async def t_chrome(http, fx):
         "Share price 42",
         "4.8 average",
         "Price 199 dollars",
+        "Hidden in a tab",
     ):
         expect(want in md, "markdown lacks %r:\n%s" % (want, md))
     for unwanted in (
         "Most helpful",
         "Member list",
-        "Hidden in a tab",
         "Share on X",
         "Buy now ad",
         "Investor Relations",

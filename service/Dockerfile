@@ -5,7 +5,7 @@ ENV PIP_DISABLE_PIP_VERSION_CHECK=1 PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
 COPY requirements.txt install.sh browser.lock /app/
 RUN sh /app/install.sh /app/requirements.txt
 COPY --chmod=0755 entrypoint.sh /app/entrypoint.sh
-COPY service.py /app/
+COPY service.py worker_main.py /app/
 COPY rynocrawl /app/rynocrawl
 USER camoufox
 # The browser keeps its profiles in ~/.camoufox and stops if it cannot make the

@@ -31,9 +31,11 @@ like one person reading, and websites see the same browser on every visit.
   copied from a real computer and keeps cookies for each site.
 - **Paced requests.** Per-site and overall limits hold the load to about one
   person's reading pace.
-- **Private-network guard.** Internal and private addresses are refused.
-- **Prompt-injection screening.** Hidden text is removed, and phrases aimed at
-  an AI reader are flagged.
+- **Private-network guard.** Internal and private addresses are refused, by a
+  proxy inside the service and again by egress rules in the container.
+- **Prompt-injection screening.** Text no reader can see is removed, and
+  phrases aimed at an AI reader are flagged, in hidden text, links and
+  attributes too.
 - **Browser sessions.** Agents can click, type and scroll through cookie
   banners, logins and forms.
 - **MCP client.** A single Python file connects Claude Code and other MCP
@@ -41,8 +43,10 @@ like one person reading, and websites see the same browser on every visit.
 
 ## Requirements
 
-- Docker on an x86-64 host. The image does not build on ARM, including Apple
-  Silicon.
+- Docker on an x86-64 host, with nf_tables in the kernel that runs the
+  containers. The image is built for x86-64 only. On ARM, including Apple
+  Silicon, `docker build --platform linux/amd64` builds it under emulation,
+  which is slow.
 - A [SearXNG](https://docs.searxng.org/) instance with the JSON format
   enabled, for web search.
 
@@ -55,7 +59,8 @@ git clone https://github.com/PacketPalantir/rynocrawl.git
 cd rynocrawl
 docker build -t rynocrawl service/
 
-docker run -d --name rynocrawl --init --shm-size 1g \
+docker run -d --name rynocrawl --init --shm-size 1g --restart unless-stopped \
+  --cap-drop ALL --cap-add NET_ADMIN --cap-add SETUID --cap-add SETGID --cap-add SETPCAP \
   --security-opt no-new-privileges:true \
   -v rynocrawl-data:/data --tmpfs /tmp:nosuid,size=512m \
   -e API_PORT=3002 \
@@ -66,10 +71,15 @@ docker run -d --name rynocrawl --init --shm-size 1g \
 ```
 
 The API has no authentication, so this example publishes it on `127.0.0.1`
-only. [docs/configuration.md](docs/configuration.md) explains the data volume,
-the time zone and every other setting.
+only. The container starts as root to load its egress rules, then runs the
+service as uid 10001 with no capabilities. It needs the four capabilities
+above for that, and no `--user`. `SEARXNG_URL`'s host must resolve when the
+container starts. [docs/configuration.md](docs/configuration.md) explains the
+container, the data volume, the time zone and every other setting.
 
-Check that the service is running, then scrape a page:
+Check that the service is running, then scrape a page. Call the API by its
+IP address: it refuses a host name, such as `localhost`, unless the name is
+listed in `API_HOSTS`.
 
 ```bash
 curl http://127.0.0.1:3002/
@@ -103,7 +113,7 @@ not check.
 | `POST /v2/search` | Searches the web through SearXNG |
 | `POST /v2/map` | Lists a site's pages from its sitemaps, or from the links on its start page |
 | `POST /v2/crawl` | Reads several pages of one site and returns them together |
-| `GET /` | Reports whether the service is healthy |
+| `GET /` | Reports the service's health, the browser's version, the egress rules' state, the Pacer's counts and the API's limits |
 
 The API is compatible with Firecrawl's v2 API, with a few differences such as
 synchronous crawls. [docs/api.md](docs/api.md) lists them.
@@ -116,12 +126,13 @@ requires Python 3.11 or later and nothing else. To add it to Claude Code:
 ```bash
 claude mcp add rynocrawl -s user \
   -e RYNOCRAWL_API_URL=http://127.0.0.1:3002 \
-  -e RYNOCRAWL_SESSION_URL=https://127.0.0.1:3010 \
-  -e RYNOCRAWL_SESSION_PIN='sha256//...' \
   -- python3 -I /path/to/rynocrawl/mcp/server.py
 ```
 
-The client uses browser sessions, which must be enabled on the service first.
+That gives search, scrape, map and crawl. With browser sessions enabled on the
+service, `RYNOCRAWL_SESSION_URL` and `RYNOCRAWL_SESSION_PIN` add the
+`browser_*` tools. [mcp/README.md](mcp/README.md) covers both, and where the
+client keeps the session token.
 
 ## Documentation
 
@@ -138,9 +149,12 @@ The client uses browser sessions, which must be enabled on the service first.
 - The API has no authentication, and anyone who can reach it can load pages
   through your connection. Keep it on `127.0.0.1` or a trusted network, or put
   an authenticating proxy in front of it.
-- Port 3000 serves endpoints that let a self-hosted Firecrawl use rynocrawl as
-  its browser. It loads any address it is given, including private ones, so
-  publish it only to your own Firecrawl server.
+- The API refuses requests that only a web page would send, so a page open
+  in a browser on your network cannot use it as a proxy. A caller must name
+  the service by IP address, send no `Origin` header, and POST
+  `application/json`.
+- The container's egress rules refuse private addresses and every protocol
+  but DNS and TCP, even for a connection that bypasses the service's proxy.
 - The `/data` volume holds the browser's cookies and the session certificate's
   private key. Treat it as a secret.
 

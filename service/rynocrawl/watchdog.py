@@ -15,11 +15,11 @@ import threading
 import time
 import traceback
 
-from .base import log
+from .base import log, whole
 
 
 # Seconds the event loop may go without running before the process exits; 0 turns the watchdog off.
-WATCHDOG_S = int(os.environ.get("WATCHDOG_S", "120"))
+WATCHDOG_S = whole("WATCHDOG_S", 120, 0, 86400)
 
 
 EXIT_STATUS = 70  # EX_SOFTWARE in sysexits.h

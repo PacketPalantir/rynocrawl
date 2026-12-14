@@ -34,6 +34,25 @@ fail() {
   exit 78
 }
 
+# The name of an interface that only a host's own network namespace holds, or
+# nothing: a bridge, the host end of a veth pair, or a physical card. Under host
+# networking the container's namespace is the host's, and the rules' drop
+# policy would cut the whole host off from its network and outlive the
+# container.
+host_interface() {
+  for dev in /sys/class/net/*; do
+    name="${dev##*/}"
+    case "$name" in
+      docker0 | podman* | cni-* | br-* | virbr* | veth*) echo "$name"; return 0 ;;
+    esac
+    if [ -e "$dev/device" ]; then
+      echo "$name"
+      return 0
+    fi
+  done
+  return 1
+}
+
 if [ "${1:-}" = --print-rules ]; then
   exec python -I "$egress" --rules
 fi
@@ -71,6 +90,9 @@ me="$(id -u)" || fail user "id -u failed"
 
 if [ "$rules" = on ]; then
   [ "$me" = 0 ] || fail user "started as uid $me. Loading the egress rules needs root: remove the user setting, or set EGRESS_RULES=off"
+  if dev="$(host_interface)"; then
+    fail network "this container shares the host's network: $dev is here. The egress rules would apply to the whole host. Run it on a bridge network, the default; EGRESS_RULES=off runs it without the rules"
+  fi
   text="$(python -I "$egress" --rules)" || fail rules "the rules could not be built from the settings"
   printf '%s' "$text" | nft -f - \
     || fail load "nft refused the rules. The container needs the NET_ADMIN capability, and a kernel with nf_tables"
