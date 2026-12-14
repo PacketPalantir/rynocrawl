@@ -1,15 +1,15 @@
 #!/usr/bin/env python3
 """rynocrawl's MCP client: search, scrape, map and crawl, and a browser session.
 
-Standard library only. Needs Python 3.11 or later. Speaks MCP over stdio as
-newline-delimited JSON-RPC 2.0. Calls the service's /v2 API with an allowlist
-of fields for each endpoint. The browser_* tools drive a session on the
-service's session API, over TLS pinned to its key. README.md here covers every
-mode and setting.
+It uses only the standard library and requires Python 3.11 or later. It
+speaks MCP over stdio as newline-delimited JSON-RPC 2.0 and calls the
+service's /v2 API with an allowlist of fields for each endpoint. The browser_*
+tools drive a session on the service's session API, over TLS pinned to its
+key. README.md in this directory covers every mode and setting.
 
-With --browser-only it is a browser client for another agent. It offers only
-the browser_* tools. It reads the token from a file, or runs with no token
-behind a relay on loopback that adds one.
+With --browser-only it acts as a browser client for another agent and offers
+only the browser_* tools. It reads the token from a file, or runs without one
+behind a loopback relay that adds it.
 
 Usage:
   ./mcp/server.py               # MCP server on stdio, every tool
@@ -18,8 +18,8 @@ Usage:
   ./mcp/server.py --browser-only --token-file ~/.config/rynocrawl-session.token
   ./mcp/server.py --browser-only --relay http://127.0.0.1:3011
 
-Settings come from the environment. A mode that is missing one exits and names
-it. There are no default addresses.
+Settings come from the environment. A mode that is missing a required setting
+exits with an error that names it, and no addresses are built in.
   RYNOCRAWL_API_URL            the /v2 API                     the server, --self-test
   RYNOCRAWL_SESSION_URL        the session API, https          the server, --token-file
   RYNOCRAWL_SESSION_PIN        its key's pin, sha256//...      the server, --token-file
