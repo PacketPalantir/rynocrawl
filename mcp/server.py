@@ -1,15 +1,15 @@
 #!/usr/bin/env python3
 """rynocrawl's MCP client: search, scrape, map and crawl, and a browser session.
 
-Stdlib only, Python 3.11 or later. Speaks MCP over stdio (newline-delimited
-JSON-RPC 2.0) and calls the service's /v2 API, Firecrawl's as rynocrawl answers
-it, with an allowlist of fields per endpoint. The browser_* tools drive a
-session on the service's session API, over TLS pinned to its key. README.md
-here describes every mode and setting.
+It uses only the standard library and requires Python 3.11 or later. It
+speaks MCP over stdio as newline-delimited JSON-RPC 2.0 and calls the
+service's /v2 API with an allowlist of fields for each endpoint. The browser_*
+tools drive a session on the service's session API, over TLS pinned to its
+key. README.md in this directory covers every mode and setting.
 
-With --browser-only it is another agent's browser client: only the browser_*
-tools, with the token read from a file rather than the keychain, or with no
-token behind a relay on loopback that adds its own.
+With --browser-only it acts as a browser client for another agent and offers
+only the browser_* tools. It reads the token from a file, or runs without one
+behind a loopback relay that adds it.
 
 Usage:
   ./mcp/server.py               # MCP server on stdio, every tool
@@ -18,8 +18,8 @@ Usage:
   ./mcp/server.py --browser-only --token-file ~/.config/rynocrawl-session.token
   ./mcp/server.py --browser-only --relay http://127.0.0.1:3011
 
-Settings come from the environment. A mode refuses to start without one it
-needs, naming it; none falls back to a built-in address.
+Settings come from the environment. A mode that is missing a required setting
+exits with an error that names it, and no addresses are built in.
   RYNOCRAWL_API_URL            the /v2 API                     the server, --self-test
   RYNOCRAWL_SESSION_URL        the session API, https          the server, --token-file
   RYNOCRAWL_SESSION_PIN        its key's pin, sha256//...      the server, --token-file
@@ -712,24 +712,24 @@ def run_scrape(a):
 
 def run_map(a):
     url = check_target(a["url"])
-    # The service stops reading the sitemap at limit and only then sorts by search, so a
-    # small limit would sort a handful of URLs. Ask for all of them and cut here.
+    # With search set, ask for every URL and cut here, so the reply can say how many there were.
     body = {"url": url, "limit": MAP_SEARCH_LIMIT if "search" in a else a["limit"], "origin": ORIGIN}
     if "search" in a:
         body["search"] = a["search"]
     data = post("map", body, 120)
     found = data.get("links") or []
+    warning = f"Warning: {data['warning']}" if data.get("warning") else ""
     if not found:
-        return (
-            f"No URLs for {url}. Map reads only robots.txt and the sitemap here, so a site "
-            "without a sitemap returns nothing. Scrape the page and read its links instead."
-        )
+        empty = f"No URLs for {url}. It has no sitemap, and its start page gave no links."
+        return f"{empty}\n{warning}" if warning else empty
     links = found[: a["limit"]]
     lines = [
         f"{len(links)} of {len(found)} URLs for {url}:"
         if len(found) > len(links)
         else f"{len(links)} URLs for {url}:"
     ]
+    if warning:
+        lines.append(warning)
     for x in links:
         if isinstance(x, dict):
             t = (x.get("title") or "").strip()
@@ -1197,9 +1197,10 @@ TOOLS = [
         "name": "map",
         "run": run_map,
         "description": (
-            "List a site's URLs from its robots.txt and sitemap; no page is loaded in the browser. "
-            "A site without a sitemap returns nothing. search puts URLs containing its words "
-            "first, out of every URL in the sitemap. Internal and private addresses are refused."
+            "List a site's URLs from its sitemaps, which are read without the browser. If the "
+            "site has no sitemap, the service loads its start page in the browser and returns "
+            "its links. search puts URLs containing its words first. Internal and private "
+            "addresses are refused."
         ),
         "params": [
             P("url", "string", "The site.", required=True),

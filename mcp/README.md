@@ -1,40 +1,47 @@
 # rynocrawl MCP client
 
-An MCP server for rynocrawl: one file of stdlib-only Python that speaks MCP
-over stdio to the service's `/v2` API, Firecrawl's API as rynocrawl answers
-it, and drives browser sessions on its session API. It needs Python 3.11 or
-later, and nothing else. On macOS, run it with a Homebrew or python.org
-`python3`, not Apple's `/usr/bin/python3` (3.9).
+`server.py` is an MCP server that gives assistants such as Claude Code access
+to rynocrawl's search, scrape, map and crawl tools and to its browser
+sessions. It is a single file that uses only the Python standard library.
 
-It replaced upstream's `firecrawl-mcp`, which has become a client for
-Firecrawl's hosted service: from 3.25.0 its search sends `toolDetail` and
-`domainTools` to every request, which a strict schema rejects. This client
-sends each endpoint only the fields it lists.
+It requires Python 3.11 or later. On macOS, use a `python3` from Homebrew or
+python.org, because Apple's `/usr/bin/python3` is version 3.9.
 
-## Modes and settings
+Upstream's `firecrawl-mcp` does not work with rynocrawl. Since version 3.25.0
+its search sends `toolDetail` and `domainTools`, which rynocrawl's strict
+schema rejects. This client sends each endpoint only the fields on its
+allowlist.
 
-Every value that names a deployment is a setting, read from the environment.
-A mode refuses to start without a setting it needs, and names it; nothing
-falls back to a built-in address.
+## Modes
 
-| Mode | Command | Needs |
+| Mode | Command | Requires |
 |---|---|---|
-| The server, every tool | `server.py` | `RYNOCRAWL_API_URL`, `RYNOCRAWL_SESSION_URL`, `RYNOCRAWL_SESSION_PIN` |
+| All tools | `server.py` | `RYNOCRAWL_API_URL`, `RYNOCRAWL_SESSION_URL`, `RYNOCRAWL_SESSION_PIN` |
 | Check the API after a change | `server.py --self-test` | `RYNOCRAWL_API_URL` |
-| Cache the session token | `server.py --login` | `RYNOCRAWL_SESSION_TOKEN_REF` |
-| Another agent's browser, token in a file | `server.py --browser-only --token-file <path>` | `RYNOCRAWL_SESSION_URL`, `RYNOCRAWL_SESSION_PIN` |
-| Another agent's browser, behind a relay | `server.py --browser-only --relay http://127.0.0.1:<port>` | nothing |
+| Store the session token | `server.py --login` | `RYNOCRAWL_SESSION_TOKEN_REF` |
+| Browser only, token in a file | `server.py --browser-only --token-file <path>` | `RYNOCRAWL_SESSION_URL`, `RYNOCRAWL_SESSION_PIN` |
+| Browser only, behind a relay | `server.py --browser-only --relay http://127.0.0.1:<port>` | Nothing |
 
-| Setting | What |
+## Settings
+
+All settings are environment variables. A mode that is missing a required
+setting exits with an error that names it. No addresses are built in.
+
+| Setting | Description |
 |---|---|
-| `RYNOCRAWL_API_URL` | the service's `/v2` API, such as `http://rynocrawl.example:3002` |
-| `RYNOCRAWL_SESSION_URL` | its session API, https, such as `https://rynocrawl.example:3010`. Plain http only to 127.0.0.1 |
-| `RYNOCRAWL_SESSION_PIN` | the session key's pin, `sha256//` and 44 characters of base64, as the service's `--tls-pin` prints it |
-| `RYNOCRAWL_SESSION_TOKEN_REF` | the `op://` reference of this client's session token, which `--login` reads |
-| `RYNOCRAWL_KEYCHAIN_SERVICE` | the keychain service the token is kept under; `rynocrawl-session` if unset |
-| `RYNOCRAWL_SECRET_VAULT` | the one 1Password vault `browser_type_secret` reads. Unset, the tool is not offered, and the server says so on stderr |
+| `RYNOCRAWL_API_URL` | The `/v2` API, for example `http://rynocrawl.example:3002` |
+| `RYNOCRAWL_SESSION_URL` | The session API, for example `https://rynocrawl.example:3010` |
+| `RYNOCRAWL_SESSION_PIN` | The session key's pin: `sha256//` followed by 44 base64 characters |
+| `RYNOCRAWL_SESSION_TOKEN_REF` | The `op://` reference that `--login` reads the token from |
+| `RYNOCRAWL_KEYCHAIN_SERVICE` | The keychain service that holds the token. Defaults to `rynocrawl-session` |
+| `RYNOCRAWL_SECRET_VAULT` | The only 1Password vault that `browser_type_secret` may read |
 
-## Registering it with Claude Code
+The session URL must use https, except for `127.0.0.1`, where plain http is
+allowed. The service's `--tls-pin` option prints the pin. If
+`RYNOCRAWL_SECRET_VAULT` is not set, `browser_type_secret` is not offered and
+the server notes this on stderr.
+
+## Adding it to Claude Code
 
 ```bash
 claude mcp add rynocrawl -s user \
@@ -46,9 +53,9 @@ claude mcp add rynocrawl -s user \
 claude mcp get rynocrawl     # Status: Connected
 ```
 
-A running session keeps the server it started with, and the environment that
-server was given. Only a new session, or `/mcp` reconnecting, picks up a change
-to `server.py` or its settings.
+A running session keeps the server and environment it started with. To pick
+up a change to `server.py` or its settings, start a new session or reconnect
+with `/mcp`.
 
 ## Tools
 
@@ -59,130 +66,161 @@ to `server.py` or its settings.
 | `map` | `POST /v2/map` | `url`, `limit` (200), `search` |
 | `crawl` | `POST /v2/crawl` | `url`, `limit` (10, at most 10), `includePaths`, `excludePaths`, `maxDiscoveryDepth`, `maxChars` |
 
-`maxChars` is applied by the client and never sent. Every body also carries
-`origin: "claude-code-mcp"`, which tells these requests apart in the service's
-logs. An argument a tool does not list is refused with its name. It is not
-dropped, because a silently ignored filter returns results the model believes
-are filtered.
+- The client applies `maxChars` itself and never sends it to the service.
+- Every request includes `origin: "claude-code-mcp"`, which identifies it in
+  the service's logs.
+- An argument the tool does not list is refused by name. Dropping it silently
+  could lead the model to trust a filter that was never applied.
+- Search operators such as `site:` and `filetype:pdf` go in the query.
+- Map reads the site's sitemaps with plain HTTP requests. If the site has no
+  sitemap, the service loads its start page in the browser and returns that
+  page's links.
+- When `search` is set, the client requests every URL and trims the list to
+  `limit` itself, so the reply can report how many URLs matched.
 
-Search offers only `query` and `limit` because that is all the service acts
-on. It passes `lang` and `safe` to SearXNG and drops `tbs`, `location` and
-`country`. It returns web results only, so the `news` and `images` sources
-come back empty. `categories: ["pdf"]` only appends `filetype:pdf` to the
-query. Operators like `site:` and `filetype:` work typed into the query.
-
-Map reads robots.txt and the sitemap, with plain requests and no browser. A
-site without a sitemap returns nothing. The service stops reading the sitemap
-at `limit` and only then sorts by `search`, so when `search` is set the client
-asks for 5000 URLs and cuts to `limit` itself. Otherwise `search` would sort a
-handful of URLs.
-
-The server's instructions and every tool description carry the same
-etiquette: every load leaves from one address that everyone using the service
-shares, so request a site once, never retry in a loop, and stop at a 429.
+The server's instructions and every tool description carry the same rules.
+All page loads leave from one shared IP address, so the model is told to
+request each site once, never retry in a loop, and stop at a 429.
 
 ## Browser sessions
 
 The `browser_*` tools drive a session on the service's session API.
+[Browser sessions](../docs/browser-sessions.md) explains how to enable
+sessions on the service and issue a token.
 
-The port speaks TLS 1.3 with a self-signed key, and the client checks one
-thing about it: its public key's SHA-256 against `RYNOCRAWL_SESSION_PIN`,
-before the request is sent. A pin error means the service has a new key (a
-new data volume makes one) or something on the path is answering for it. Read
-the new pin inside the service's container, never off the network:
+| Tool | Description |
+|---|---|
+| `browser_open` | Opens the session and optionally loads a `url`. `account` saves the session's cookies under a name |
+| `browser_navigate`, `browser_back` | Load a page in the current tab |
+| `browser_snapshot` | Returns the accessibility snapshot, with a ref on each element |
+| `browser_click`, `browser_type`, `browser_press`, `browser_select`, `browser_scroll` | Act on a ref, or on the page |
+| `browser_type_secret` | Types a field from a 1Password item without the model seeing it |
+| `browser_wait` | Waits for text to appear, or for a set time |
+| `browser_tabs` | Lists, selects or closes tabs |
+| `browser_screenshot` | Returns a JPEG of the current tab |
+| `browser_close` | Ends the session. `force` ends a session that another conversation opened |
+
+- Every action returns a snapshot of the page, which the client trims to
+  `maxChars`.
+- The server keeps the session ID in memory, so each conversation can drive
+  only the session it opened.
+- The service allows one session per token, so conversations that share a
+  token take turns.
+- The tool descriptions tell the model to submit a sign-up, post, purchase or
+  message only when the user has asked for it. The service cannot enforce
+  this.
+- URLs passed to `browser_open` and `browser_navigate` go through the same
+  guard as scrape URLs. The service checks again inside the browser, on every
+  connection the page makes.
+
+### The pin
+
+The session port uses TLS 1.3 with a self-signed key. Before every request,
+the client checks the key's SHA-256 hash against `RYNOCRAWL_SESSION_PIN`.
+
+A pin error means that either the service has a new key, for example after
+its data volume was replaced, or something between the client and the
+service is answering in its place. Read the new pin from inside the service's
+container, never over the network:
 
 ```bash
 docker exec <container> python -I /app/service.py --tls-pin
 ```
 
-| Tool | Does |
-|---|---|
-| `browser_open` | opens the session, optionally loading `url`; `account` keeps its cookies under a name |
-| `browser_navigate`, `browser_back` | load a page in the current tab |
-| `browser_snapshot` | the accessibility snapshot, with a ref on each element |
-| `browser_click`, `browser_type`, `browser_press`, `browser_select`, `browser_scroll` | act on a ref, or the page |
-| `browser_type_secret` | types a 1Password item's username, password, one-time code or other field, read with one `op`, never seen by the model |
-| `browser_wait` | for text to appear, or for a time |
-| `browser_tabs` | list, select or close tabs |
-| `browser_screenshot` | a JPEG of the current tab |
-| `browser_close` | ends it; `force` ends one another conversation opened |
+### The token
 
-Every action returns the page's snapshot, trimmed to `maxChars` by the client.
-The session id lives in the server's memory, so each conversation drives only
-the session it opened, and every conversation using one token shares one
-session at a time: the service allows one per caller. A sign-up, post,
-purchase or message is sent only when the user asked for it in the
-conversation. The tool descriptions and the server's instructions say so; the
-service cannot tell.
+The server reads its token from the macOS keychain, under the service named in
+`RYNOCRAWL_KEYCHAIN_SERVICE` and the account `claude-code`. It never calls
+`op` for the token.
 
-The server reads its token from the macOS keychain (service
-`RYNOCRAWL_KEYCHAIN_SERVICE`, account `claude-code`) and never runs `op` for
-it. To put it there, once per machine:
+To store the token, run this once on each machine. It makes one `op read`:
 
 ```bash
 RYNOCRAWL_SESSION_TOKEN_REF='op://<vault>/<item>/credential' \
-  python3 -I mcp/server.py --login    # one op read
+  python3 -I mcp/server.py --login
 ```
 
-`browser_type_secret` runs `op item get <uuid> --vault <RYNOCRAWL_SECRET_VAULT>
---reveal --format json`, one process per call, which may ask for Touch ID; a
-timeout says so. It sends the service the value and the hosts of the item's
-websites, and the service types it only into a page and frame that are https
-on one of those hosts. An item with no website cannot be typed anywhere. A
-one-time code comes from the field's `totp` key, current at the read. Every
-password or code typed in the session is masked as `[secret]` in every tool
-result, by the client as well as the service, until the session closes. The
-page snapshot prints field values, a password field's included, so a password
-must never go through `browser_type`. `--browser-only` does not offer the
-tool, and a browse token is refused it.
+### Typing a secret
 
-A URL given to `browser_open` or `browser_navigate` passes the same guard as a
-scrape's before it is sent. The service guards again, inside the browser, on
-every connection the page makes.
+`browser_type_secret` reads a 1Password item with one `op` process per call:
 
-## Another agent's browser: --browser-only
+```bash
+op item get <uuid> --vault <RYNOCRAWL_SECRET_VAULT> --reveal --format json
+```
 
-The same file is a browser client for another agent, such as one on a server
-with no keychain:
+This may prompt for Touch ID, and the tool reports a timeout if the prompt is
+not answered. The client sends the service the value and the hosts of the
+item's websites. The service types the value only into an https page and
+frame on one of those hosts.
+
+- An item with no website cannot be typed anywhere.
+- A one-time code is taken from the field's `totp` key at the time of the
+  read.
+- Every password or code typed in the session appears as `[secret]` in tool
+  results until the session closes. Both the client and the service mask it.
+- The page snapshot includes field values, password fields among them, so a
+  password must never be entered with `browser_type`.
+- The tool is not available in `--browser-only` mode or to a browse token.
+
+## Another agent's browser
+
+With `--browser-only`, the same file serves as a browser client for another
+agent, such as one running on a server without a keychain:
 
 ```bash
 RYNOCRAWL_SESSION_URL=https://rynocrawl.example:3010 RYNOCRAWL_SESSION_PIN='sha256//...' \
   python3 -I server.py --browser-only --token-file ~/.config/rynocrawl-session.token
 ```
 
-With `--browser-only` it offers 13 `browser_*` tools, all but
-`browser_type_secret`, and nothing else. It introduces itself as `camoufox`
-with instructions that name no scrape tool, and reads the token from the file
-at its first call, and again after a 401 (64 hex characters, 0600). A 401 points at the
-service's `SESSION_CALLERS` rather than `--login`. A browse token's
-`browser_open` tells the model that forms and script POSTs are refused.
+- It offers every `browser_*` tool except `browser_type_secret`, and no other
+  tools.
+- Its server name is `camoufox`, and its instructions mention no scrape tools.
+- It reads the token file on the first call and again after any 401.
+- The file holds the 64-character hex token and should have mode 0600.
+- A 401 tells the model to check the service's `SESSION_CALLERS`.
+- With a browse token, `browser_open` tells the model that forms and script
+  POST requests will be refused.
 
-An agent confined to loopback runs `--browser-only --relay
-http://127.0.0.1:<port>` instead, against a relay on its host that adds the
-token and holds the pin. Behind a relay the client needs no setting, sends no
-`Authorization` header and resolves no names, so a URL's host is checked by
-the service's guard alone; a literal private address is still refused here.
-`--relay` takes only a `http://127.0.0.1:<port>` URL.
+An agent restricted to loopback runs
+`--browser-only --relay http://127.0.0.1:<port>`, against a relay on its host
+that adds the token and checks the pin. `--relay` accepts only an
+`http://127.0.0.1:<port>` URL.
 
-The client answers calls concurrently, each on its own thread, and the browser
-lock serialises them in whatever order the threads reach it. A model sends one
-call at a time; a test that pipes `browser_open` and `browser_close` in one go
-can close before it opens.
+Behind a relay, the client needs no settings, sends no `Authorization` header
+and resolves no host names. The service's guard checks each URL's host, and
+the client still refuses a literal private address.
+
+Each call runs on its own thread, and the browser lock serves them in the
+order the threads reach it. A model sends one call at a time. A test that
+pipes `browser_open` and `browser_close` together can close the session
+before it opens.
 
 ## The internal-target guard
 
-A `url` whose host resolves, where the client runs, to anything not globally
-routable is refused, with no override: RFC 1918, loopback, link-local,
-100.64/10, IPv6 ULA, and IPv4 embedded in a mapped, 6to4 or NAT64 address, so
-an internal URL never leaves the client. The service refuses the same targets
-itself. Read internal pages with curl.
+The client resolves each `url`'s host locally and refuses the URL if the
+address is not globally routable. That includes:
 
-A URL that two parsers might read differently is refused before it is
-resolved: a backslash, whitespace, a username or password, a non-ASCII host,
-or a scheme other than http and https. So is a name that does not resolve
-where the client runs. The service resolves names itself, so DNS rebinding and
-a public page that redirects inward get past this check and are stopped by the
-service's guard.
+- RFC 1918 private ranges
+- loopback
+- link-local addresses
+- 100.64.0.0/10
+- IPv6 unique local addresses
+- IPv4 addresses embedded in a mapped, 6to4 or NAT64 address
+
+There is no override, and the service refuses the same targets. Use curl to
+read internal pages.
+
+The client also refuses:
+
+- a URL containing a backslash, whitespace, or a username or password, since
+  two parsers could read it differently
+- a non-ASCII host name
+- a scheme other than http or https
+- a host name that does not resolve on the client's machine
+
+The service performs its own DNS lookups. DNS rebinding and public pages that
+redirect to internal addresses can get past the client, and the service's
+guard stops them.
 
 ## After a change to the API
 
@@ -190,12 +228,13 @@ service's guard.
 RYNOCRAWL_API_URL=http://rynocrawl.example:3002 python3 -I mcp/server.py --self-test
 ```
 
-It sends each endpoint every field the client uses, together with one invalid
-value (`limit: 0`, `url: "http://invalid"`). Validation fails before any search
-runs or page loads, and the service reports every issue at once, so a field it
-no longer accepts appears as an unrecognised key. Each line reads `ok`, or
-`FAIL` with the field. On a failure, fix `ALLOW` and `SELF_TEST` in
-`server.py`.
+The self-test sends each endpoint every field the client uses, together with
+one invalid value such as `limit: 0` or `url: "http://invalid"`. The invalid
+value fails validation, so nothing is searched or loaded.
+
+The service reports every problem at once, so a field it no longer accepts
+appears as an unrecognised key. Each line reads `ok`, or `FAIL` with the
+field name. After a failure, update `ALLOW` and `SELF_TEST` in `server.py`.
 
 ## Tests
 
@@ -203,7 +242,13 @@ no longer accepts appears as an unrecognised key. Each line reads `ok`, or
 python3 -I mcp/test_server.py
 ```
 
-They run against a fake API on 127.0.0.1 and send nothing to the service or
-the internet. They cover the stdio handshake, the settings each mode needs,
-body shaping, the allowlist, error mapping, the internal-target guard, the TLS
-pin and the browser tools.
+The tests run against a fake API on 127.0.0.1 and send nothing to the service
+or the internet. They cover:
+
+- the stdio handshake
+- the settings each mode requires
+- request bodies and the allowlist
+- error handling
+- the internal-target guard
+- the TLS pin
+- the browser tools

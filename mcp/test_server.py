@@ -301,6 +301,18 @@ class BodyShaping(Base):
         self.assertIn("/a  | A", text)
         self.assertIn("/b", text)
 
+    def test_map_passes_on_the_service_warning(self):
+        # The service falls back to the start page's links, and says when the limiter stopped it.
+        self.fake.routes[("POST", "/v2/map")] = (
+            200,
+            {"success": True, "links": [], "warning": "rate limited"},
+        )
+        text, err = self.call("map", {"url": PUBLIC})
+        self.assertFalse(err)
+        self.assertIn("no sitemap, and its start page gave no links", text)
+        self.assertIn("Warning: rate limited", text)
+        self.assertNotIn("Scrape the page", text)
+
     def test_map_search_reads_the_whole_sitemap(self):
         self.fake.routes[("POST", "/v2/map")] = (
             200,
