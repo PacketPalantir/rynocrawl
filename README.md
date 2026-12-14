@@ -1,5 +1,8 @@
 <h1 align="center">
-  <img src="docs/logo/lockup-dark.svg" alt="rynocrawl" width="640">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/logo/lockup-dark.svg">
+    <img src="docs/logo/lockup-light.svg" alt="rynocrawl" width="640">
+  </picture>
 </h1>
 
 <p align="center">A self-hosted web reader for AI agents, with a Firecrawl-compatible API.</p>
