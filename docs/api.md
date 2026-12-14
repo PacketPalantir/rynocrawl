@@ -168,6 +168,21 @@ The first three come from the gate, which refuses a request before its body is
 read. A PDF cannot be read when it is encrypted, broken, or takes longer than
 `PDF_MAX_S` to read.
 
+Each refusal writes a warning line to the service's log:
+
+```
+api refused POST /v2/scrape from 192.0.2.10: 403 SCREENSHOT_REFUSED: the screenshot format is ...
+api refused POST /v2/crawl from 192.0.2.10: 400: Bad Request at includePaths.0 (custom)
+```
+
+- A 400's line names each problem by its field and code. It never quotes what
+  the caller sent.
+- A caller that repeats a refusal writes one line a minute, and the next line
+  counts the repeats. For the gate's three codes, that minute is shared by
+  every caller.
+- `SEARCH_RATE_LIMITED`, `SCRAPE_FAILED` and a crawl's first-page 429 write
+  lines of their own.
+
 A `TARGET_REFUSED` error, or a 502 for a host that does not resolve, names the
 host only when it is a plain DNS name that reads as no instruction. Otherwise
 it says "a site".

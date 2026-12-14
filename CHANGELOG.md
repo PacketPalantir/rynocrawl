@@ -3,6 +3,19 @@
 Each release is tagged `v<version>` on the commit that sets its version.
 [Releases](docs/development.md#releases) describes how a release is cut.
 
+## 0.1.1 - 2026-12-14
+
+### The service
+
+- Every refused API request writes a warning line: the method, the path, the
+  caller's address, the status, the code and the message. Before, a refusal
+  from a handler, such as `SCREENSHOT_REFUSED` or a 400 from validation, wrote
+  none. A 400's line names each problem's field and code, and never what the
+  caller sent. One caller's repeats of one refusal write one line a minute.
+- The session port logs each 401 and 403 the same way: a missing or unknown
+  token, an address outside `SESSION_SOURCES`, and a `browse` token asked to
+  type a secret.
+
 ## 0.1.0 - 2026-12-14
 
 The first tagged release.

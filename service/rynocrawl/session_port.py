@@ -17,6 +17,7 @@ from .api import unattended
 from .base import ApiError, first_line, log, network_list, remote_ip, span, whole, write_json
 from .body import url_shape
 from .browser import sessions
+from .gate import note
 from .loading import token
 from .session import (
     ACTION_TIMEOUT_MS,
@@ -257,6 +258,12 @@ async def api_errors(request, handler):
     try:
         return await handler(request)
     except ApiError as exc:
+        if exc.status in (401, 403):
+            # Who was refused: a missing or unknown token, a source outside
+            # SESSION_SOURCES, a browse token asked to type a secret. The rest are
+            # answers an agent reads and acts on. One line a minute for each
+            # refusal and caller, so "unknown token" is never held behind "no token".
+            note(request, exc, key=(str(exc), request.remote), face="session API")
         return web.json_response(exc.body, status=exc.status)
     except web.HTTPException:
         raise

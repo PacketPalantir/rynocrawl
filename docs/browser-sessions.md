@@ -46,6 +46,11 @@ Every request carries `Authorization: Bearer <token>` and comes from an
 address in `SESSION_SOURCES`. A request from another address answers 403, and
 a missing or unknown token answers 401.
 
+Each 401 and 403 writes a warning line to the service's log, such as
+`session API refused POST /session/open from 192.0.2.10: 401: unknown token`.
+The line never carries the token. An address that repeats a refusal writes one
+line a minute, and the next line counts the repeats.
+
 | Request | Body | Answer |
 |---|---|---|
 | `POST /session/open` | `url` and `account`, both optional | The new session's state, with its `id` |

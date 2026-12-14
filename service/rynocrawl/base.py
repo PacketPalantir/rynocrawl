@@ -116,11 +116,15 @@ def registrable_domain(url):
 
 
 class ApiError(Exception):
-    """An answer to the caller: an HTTP status and a JSON body."""
+    """An answer to the caller: an HTTP status and a JSON body.
 
-    def __init__(self, status, message, /, **extra):
+    The API logs each one it answers with. logged=True marks one whose raiser has
+    already written its own line, so it is not logged twice."""
+
+    def __init__(self, status, message, /, *, logged=False, **extra):
         super().__init__(message)
         self.status = status
+        self.logged = logged
         self.body = {"error": message, **extra}
 
 

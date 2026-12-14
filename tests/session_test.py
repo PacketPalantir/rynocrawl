@@ -41,7 +41,7 @@ harness.load_service(
     }
 )
 
-from rynocrawl import actions, base, browser, guard, loading, pacing, session, session_port, tls
+from rynocrawl import actions, base, browser, gate, guard, loading, pacing, session, session_port, tls
 
 from aiohttp import web
 
@@ -187,17 +187,44 @@ async def close(http, sid, token="agent-token"):
 
 
 async def t_auth(http, fx):
-    st, b = await call(http, "/session/open", {}, token=None)
-    expect(st == 401, "no token: %s %s" % (st, b))
-    st, b = await call(http, "/session/open", {}, token="wrong")
-    expect(st == 401, "wrong token: %s %s" % (st, b))
-    saved = session_port.SESSION_SOURCES
-    session_port.SESSION_SOURCES = guard.networks("10.0.0.0/8")
+    gate._logged.clear()
+    lines = []
+
+    class Catch(logging.Handler):
+        def emit(self, record):
+            if record.getMessage().startswith("session API refused"):
+                lines.append(record.getMessage())
+
+    log = harness.service_log()
+    catch = Catch()
+    log.addHandler(catch)
     try:
-        st, b = await call(http, "/session/open", {})
-        expect(st == 403, "a source outside SESSION_SOURCES: %s %s" % (st, b))
+        st, b = await call(http, "/session/open", {}, token=None)
+        expect(st == 401, "no token: %s %s" % (st, b))
+        st, b = await call(http, "/session/open", {}, token="wrong")
+        expect(st == 401, "wrong token: %s %s" % (st, b))
+        st, b = await call(http, "/session/open", {}, token="wrong")
+        expect(st == 401, "wrong token again: %s %s" % (st, b))
+        saved = session_port.SESSION_SOURCES
+        session_port.SESSION_SOURCES = guard.networks("10.0.0.0/8")
+        try:
+            st, b = await call(http, "/session/open", {})
+            expect(st == 403, "a source outside SESSION_SOURCES: %s %s" % (st, b))
+        finally:
+            session_port.SESSION_SOURCES = saved
     finally:
-        session_port.SESSION_SOURCES = saved
+        log.removeHandler(catch)
+    # One line for each refusal, the repeated wrong token held back, and never the token.
+    expect(
+        [line.split(": ", 1)[1] for line in lines]
+        == [
+            "401: a bearer token is required",
+            "401: unknown token",
+            "403: 127.0.0.1 may not use sessions; SESSION_SOURCES says who may",
+        ]
+        and not any("wrong" in line for line in lines),
+        "the refusal lines: %s" % lines,
+    )
     expect(not browser.sessions, "a refused open left a session")
     parsed = session_port.parse_callers(
         "claude-code:act:SESSION_HASH x:sudo:%s ok:browse:%s" % (sha("a"), sha("b"))

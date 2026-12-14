@@ -10,6 +10,7 @@ import gzip
 import base64
 import io
 import json
+import logging
 import os
 import struct
 import sys
@@ -34,7 +35,7 @@ harness.load_service(
 )
 
 import rynocrawl
-from rynocrawl import api, guard, injection, loading, pacing
+from rynocrawl import api, gate, guard, injection, loading, pacing
 
 import pypdf
 from aiohttp import web
@@ -731,6 +732,59 @@ async def t_screenshot_limits(http, fx):
     expect(limits.get("shotS") == loading.SHOT_S, "GET / limits lack shotS: %s" % limits)
 
 
+async def t_refusal_lines(http, fx):
+    gate._logged.clear()
+    lines = []
+
+    class Catch(logging.Handler):
+        def emit(self, record):
+            if record.getMessage().startswith("api refused"):
+                lines.append(record.getMessage())
+
+    log = harness.service_log()
+    catch = Catch()
+    log.addHandler(catch)
+    api.UNATTENDED_CALLERS = guard.networks("127.0.0.1/32")
+    try:
+        # Twice in a row from one caller: one line, so a caller in a loop cannot fill the log.
+        for _ in range(2):
+            b = await scrape(http, site("/article"), want=403, formats=["screenshot"])
+            expect(b.get("code") == "SCREENSHOT_REFUSED", "an unattended caller's screenshot: %s" % b)
+        api.UNATTENDED_CALLERS = []
+        # A body error whose reply quotes what the caller sent.
+        st, b = await post(http, "/v2/crawl", {"url": site("/article"), "includePaths": ["(s3cret"]})
+        expect(st == 400 and "s3cret" in json.dumps(b), "a bad crawl pattern: %s %s" % (st, b))
+        st, b = await post(http, "/v1/scrape", {"url": site("/article")})
+        expect(st == 404, "a path the API does not answer: %s %s" % (st, b))
+        # The search limiter's 429 writes its own line, and only that one.
+        SEARX["mode"] = "limited"
+        st, b = await post(http, "/v2/search", {"query": "x"})
+        expect(st == 429, "the limiter's 429: %s %s" % (st, b))
+    finally:
+        SEARX["mode"] = "ok"
+        api.UNATTENDED_CALLERS = []
+        log.removeHandler(catch)
+    shots = [line for line in lines if "SCREENSHOT_REFUSED" in line]
+    expect(
+        len(shots) == 1
+        and shots[0].startswith("api refused POST /v2/scrape from 127.0.0.1: 403 SCREENSHOT_REFUSED"),
+        "two refused screenshots wrote: %s" % shots,
+    )
+    crawls = [line for line in lines if line.startswith("api refused POST /v2/crawl")]
+    expect(
+        len(crawls) == 1 and "includePaths.0" in crawls[0] and "s3cret" not in crawls[0],
+        "a bad pattern's line names the field and never the pattern: %s" % crawls,
+    )
+    expect(
+        any(line.startswith("api refused POST /v1/scrape from 127.0.0.1: 404") for line in lines),
+        "no line for a 404: %s" % lines,
+    )
+    expect(
+        not [line for line in lines if "SEARCH_RATE_LIMITED" in line],
+        "the limiter's 429 logged twice: %s" % lines,
+    )
+
+
 async def t_pdf(http, fx):
     for path in ("/doc.pdf", "/noext", "/attach"):
         d = await scrape(http, site(path))
@@ -1082,6 +1136,7 @@ async def main():
         ("the screenshot format's schema", t_screenshot_schema),
         ("a screenshot of the window, the full page and a viewport", t_screenshot),
         ("a screenshot's quality, caps and refusals", t_screenshot_limits),
+        ("a log line for each refusal", t_refusal_lines),
         ("PDFs", t_pdf),
         ("chrome by class, footers, tab panels", t_chrome),
         ("prompt injection: flagged, and cut for the unattended", t_injection),

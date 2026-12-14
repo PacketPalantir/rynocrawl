@@ -23,7 +23,7 @@ from .document import CONVERT_MAX_S, PDF_MAX_S, Shape, crawl_skip, link_injectio
 from .body import Body, COMMON_KEYS, MISSING, SCRAPE_ELSEWHERE, SCRAPE_KEYS, common, scrape_options
 from .fetch import check_target, fetch_file, scrape_doc
 from . import sitemap, worker
-from .gate import gate
+from .gate import gate, note
 
 
 # The API's callers no human watches, such as an agent on a schedule: what reads
@@ -187,21 +187,22 @@ async def api_failures(request, handler):
     try:
         return await handler(request)
     except ApiError as exc:
-        return web.json_response({"success": False, **exc.body}, status=exc.status)
+        refused = exc
     except web.HTTPException as exc:
-        if exc.status in (404, 405):
-            return web.json_response(
-                {
-                    "success": False,
-                    "error": "%s %s: this service answers POST "
-                    "/v2/scrape, /v2/search, /v2/map and /v2/crawl" % (request.method, request.path),
-                },
-                status=exc.status,
-            )
-        return web.json_response({"success": False, "error": exc.reason}, status=exc.status)
+        if exc.status not in (404, 405):
+            return web.json_response({"success": False, "error": exc.reason}, status=exc.status)
+        refused = ApiError(
+            exc.status,
+            "%s %s: this service answers POST /v2/scrape, /v2/search, /v2/map and /v2/crawl"
+            % (request.method, request.path),
+        )
     except Exception as exc:
         log.warning("api %s failed: %s", request.path, first_line(exc))
         return web.json_response({"success": False, "error": first_line(exc)}, status=500)
+    if not refused.logged:
+        # Once a minute per caller and code, so a caller in a loop cannot fill the log.
+        note(request, refused, key=(refused.body.get("code") or refused.status, request.remote))
+    return web.json_response({"success": False, **refused.body}, status=refused.status)
 
 
 async def api_body(request):
@@ -305,6 +306,7 @@ async def searx(request, params, timeout, origin):
                     429,
                     "SearXNG's limiter refused it: %s" % (detail or "no reason given"),
                     code="SEARCH_RATE_LIMITED",
+                    logged=True,
                 )
             if r.status != 200:
                 raise ApiError(502, "SearXNG answered HTTP %d" % r.status)
@@ -631,7 +633,8 @@ async def crawl(scope, how, shape, caller, notes):
         meta = doc["metadata"]
         if meta.get("statusCode") == 429:
             if not docs:
-                raise ApiError(429, meta.get("error") or "rate limited", code="RATE_LIMITED")
+                # scrape_doc logged the Pacer's refusal.
+                raise ApiError(429, meta.get("error") or "rate limited", code="RATE_LIMITED", logged=True)
             notes.append(stop_note(link, meta))
             break
         found = doc.get("links") or []

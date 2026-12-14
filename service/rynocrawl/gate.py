@@ -90,24 +90,41 @@ def check(request):
             )
 
 
-_logged: dict[str, tuple[float, int]] = {}  # code -> (when its last line was written, refusals since)
+_logged: dict[object, tuple[float, int]] = {}  # key -> (when its last line was written, refusals since)
 
 
-def note(request, exc):
-    """Log a refusal, at most once per code in LOG_EVERY_S."""
-    code = exc.body["code"]
+def refusal(exc):
+    """A refusal as its log line words it: the status, the code and the message. A
+    body's issues are named by field and code alone, since their messages can quote
+    what the caller sent."""
+    code = exc.body.get("code")
+    text = str(exc)
+    issues = exc.body.get("details") or []
+    if issues:
+        text += " at " + ", ".join(
+            "%s (%s)" % (".".join(str(p) for p in i.get("path") or []) or "the body", i.get("code") or "-")
+            for i in issues[:5]
+        )
+    return "%d%s: %s" % (exc.status, " " + code if code else "", text[:300])
+
+
+def note(request, exc, key=None, face="api"):
+    """Log a refusal, at most once per key in LOG_EVERY_S. The key is the refusal's
+    code unless the caller names another."""
+    key = exc.body["code"] if key is None else key
     now = time.monotonic()
-    last, held = _logged.get(code, (now - LOG_EVERY_S, 0))
+    last, held = _logged.get(key, (now - LOG_EVERY_S, 0))
     if now - last < LOG_EVERY_S:
-        _logged[code] = (last, held + 1)
+        _logged[key] = (last, held + 1)
         return
-    _logged[code] = (now, 0)
+    _logged[key] = (now, 0)
     log.warning(
-        "api refused %s %s from %s: %s%s",
+        "%s refused %s %s from %s: %s%s",
+        face,
         request.method,
         request.path[:100],
         request.remote,
-        exc,
+        refusal(exc),
         " (%d more since the last line like this)" % held if held else "",
     )
 

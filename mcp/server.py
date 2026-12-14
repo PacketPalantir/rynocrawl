@@ -68,7 +68,7 @@ from urllib.parse import urlsplit
 # rynocrawl's version, as service/rynocrawl/__init__.py sets it. The client is
 # copied alone onto other hosts, so it carries the number itself, and
 # test_server.py fails when the two differ.
-VERSION = "0.1.0"
+VERSION = "0.1.1"
 # Every setting that names a deployment, from the environment. main() checks the
 # ones its mode needs before anything runs (NEEDS); an unset one is empty here.
 API = os.environ.get("RYNOCRAWL_API_URL", "").rstrip("/")

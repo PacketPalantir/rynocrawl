@@ -246,7 +246,9 @@ async def scrape_doc(url, how, shape, caller="-", need_links=False):
         if UNREACHABLE.search(first):
             status = 504 if "imeout" in first or "TIMEOUT" in first else 502
             return failed_document(url, shape.formats, status, "%s: %s" % (REASONS[status], cause(exc)))
-        raise ApiError(500, "the page could not be loaded: %s" % cause(exc), code="SCRAPE_FAILED") from None
+        raise ApiError(
+            500, "the page could not be loaded: %s" % cause(exc), code="SCRAPE_FAILED", logged=True
+        ) from None
     doc = await documented(result, url, shape)
     log.info(
         "api scraped %s for %s status=%s chars=%d %dms",
