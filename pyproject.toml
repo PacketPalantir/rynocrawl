@@ -3,6 +3,8 @@
 # uv.lock, and their settings. `uv sync --locked --group dev` installs them.
 [project]
 name = "rynocrawl"
+# uv needs a version, and this one never changes, so a release leaves uv.lock
+# alone. rynocrawl's version is __version__ in service/rynocrawl/__init__.py.
 version = "0"
 requires-python = ">=3.13"
 dependencies = []
@@ -64,6 +66,8 @@ max-complexity = 12
 # of routes, as branched as the routes it serves (C901, PLR0911, PLR0912); no
 # other function in them is exempt from the limits.
 "tests/**" = ["S105", "S106", "S107", "S108", "S607", "E402", "PLW0603", "C901", "PLR0911", "PLR0912"]
+# The egress test starts containers with docker, an argv list and no shell (S603).
+"tests/egress_test.py" = ["S603"]
 # The client's tests pass fake tokens (S105, S106), fall back to /tmp when
 # TMPDIR is unset (S108), run the client with sys.executable, and make a
 # throwaway key and read its pin with openssl from PATH (S603, S607).

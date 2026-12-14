@@ -1,24 +1,12 @@
 """Tests for rynocrawl's session API, run inside its image against servers on 127.0.0.1.
 
-Never against a real site. Run it in a throwaway container with no network, where
-four names resolve to 127.0.0.1 (README.md has the command):
-
-  site.test, other.test   the fixture site, which the test lets sessions reach
-  inside.test             a stand-in for the private network, which must see no request
-  denied.test             the fixture site under a name on the deny list
-
-It runs /app/service.py and tests the rynocrawl package beside it, so it tests
-exactly the code the image carries; SERVICE_FILE names another copy's entry, as
-CI's service job does. It replaces only guard.address_allowed: the fixture's
-port on 127.0.0.1 is let through, the real check decides the rest, and an
-address that check would let through fails the run, so a test cannot reach a
-real site even where the network is up.
+Never against a real site: tests/harness.py says how the tests are kept off
+them, and tests/run.sh runs this file.
 """
 
 import asyncio
 import base64
 import hashlib
-import importlib.util
 import json
 import logging
 import os
@@ -26,16 +14,18 @@ import re
 import ssl
 import subprocess
 import sys
-import time
-import traceback
 from urllib.parse import quote_plus
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import harness
+from harness import Fail, Fixture, Outcomes, expect, expect_outcomes, inside, site
 
 
 def sha(text):
     return hashlib.sha256(text.encode()).hexdigest()
 
 
-os.environ.update(
+harness.load_service(
     {
         "DATA_DIR": "/tmp/session-test",
         "SESSION_PORT": "0",
@@ -50,87 +40,19 @@ os.environ.update(
         "SETTLE_MS": "500",
     }
 )
-os.makedirs("/tmp/session-test/sites", exist_ok=True)
 
-spec = importlib.util.spec_from_file_location("service", os.environ.get("SERVICE_FILE", "/app/service.py"))
-if spec is None or spec.loader is None or spec.origin is None:
-    sys.exit("SERVICE_FILE does not name a Python file the service can be loaded from")
-service = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(service)
+from rynocrawl import actions, base, browser, gate, guard, loading, pacing, session, session_port, tls
 
-# The entry put the package beside it first on sys.path. Test that copy, no other.
-from rynocrawl import actions, base, browser, guard, loading, pacing, session, session_port, tls
-
-beside = os.path.join(os.path.dirname(os.path.abspath(spec.origin)), "rynocrawl")
-if os.path.dirname(os.path.abspath(base.__file__)) != beside:
-    sys.exit("the rynocrawl package imported is %s, not the one beside %s" % (base.__file__, spec.origin))
-
-from aiohttp import ClientSession, web  # after the service, which pins it
-
-SITE_PORT = INSIDE_PORT = 0  # main() sets them, and API, before any test
-API = ""
-real_allowed = guard.address_allowed
-PUBLIC: list[str] = []
+from aiohttp import web
 
 
-def allowed(addr, port):
-    if str(addr) == "127.0.0.1" and port == SITE_PORT:
-        return True
-    if real_allowed(addr, port):
-        # A public address the service would have connected to. The tests
-        # never reach a real site, and CI's job has the internet, so refuse
-        # it here and fail the run in main().
-        PUBLIC.append("%s:%s" % (addr, port))
-        return False
-    return False
-
-
-guard.address_allowed = allowed
-
-
-def bound_port(tcp):
-    """The port a started aiohttp site listens on."""
-    server = tcp._server
-    if not isinstance(server, asyncio.Server):
-        raise RuntimeError("the site did not start")
-    return server.sockets[0].getsockname()[1]
-
-
-def site(path, host="site.test"):
-    return "http://%s:%d%s" % (host, SITE_PORT, path)
-
-
-def inside(path, host="inside.test"):
-    return "http://%s:%d%s" % (host, INSIDE_PORT, path)
-
-
-class Fixture:
-    """An aiohttp server on 127.0.0.1 that records every request it is sent."""
+class Site(Fixture):
+    """The fixture site, which also keeps what its forms and its pages' scripts POST."""
 
     def __init__(self, handler):
-        self.handler = handler
-        self.seen = []  # (monotonic time, method, host, path)
+        super().__init__(handler)
         self.posts = []
         self.script_posts = []  # paths a page's script POSTed to
-        self.runner = None
-        self.port = 0
-
-    async def start(self):
-        async def record(request):
-            self.seen.append((time.monotonic(), request.method, request.host.split(":")[0], request.path))
-            return await self.handler(self, request)
-
-        app = web.Application()
-        app.router.add_route("*", "/{tail:.*}", record)
-        self.runner = web.AppRunner(app, access_log=None)
-        await self.runner.setup()
-        tcp = web.TCPSite(self.runner, "127.0.0.1", 0)
-        await tcp.start()
-        self.port = bound_port(tcp)
-
-    def last(self, path, host="site.test"):
-        times = [t for t, m, h, p in self.seen if p == path and h == host and m == "GET"]
-        return times[-1] if times else None
 
 
 PAGES = {
@@ -147,6 +69,7 @@ PAGES = {
     "<input name='user' aria-label='User'> "
     "<input name='pass' type='password' aria-label='Password'> "
     "<input name='code' aria-label='Code'> "
+    "<textarea name='note' aria-label='Comment'></textarea> "
     "<button type='submit'>Sign in</button></form>",
     # A form that sends by GET, so the password lands in the next page's URL.
     "/getlogin": "<title>Get login</title><form method='get' action='/next'>"
@@ -230,49 +153,6 @@ async def inside_handler(fx, request):
     return web.Response(text="secret")
 
 
-class Fail(Exception):
-    pass
-
-
-def expect(cond, what):
-    if not cond:
-        raise Fail(what)
-
-
-class Outcomes(logging.Handler):
-    """The service's outcome lines while a with block runs, each as a dict of its fields."""
-
-    def __init__(self):
-        super().__init__()
-        self.lines = []
-
-    def emit(self, record):
-        message = record.getMessage()
-        if message.startswith("outcome "):
-            self.lines.append(dict(kv.split("=", 1) for kv in message.split()[1:]))
-
-    def __enter__(self):
-        self.was = base.log.level, base.log.propagate
-        base.log.addHandler(self)
-        base.log.setLevel(logging.INFO)
-        base.log.propagate = False
-        return self
-
-    def __exit__(self, *exc):
-        base.log.removeHandler(self)
-        base.log.setLevel(self.was[0])
-        base.log.propagate = self.was[1]
-
-
-def expect_outcomes(lines, want):
-    """Each line has the fields its want names, an ms, and no path or query."""
-    expect(len(lines) == len(want), "outcome lines %s, wanted %s" % (lines, want))
-    for line, w in zip(lines, want, strict=True):
-        expect(all(line.get(k) == v for k, v in w.items()), "outcome line %s, wanted %s" % (line, w))
-        expect(line.get("ms", "").isdigit(), "outcome line has no ms: %s" % line)
-        expect("/" not in line.get("site", "/"), "outcome line carries a path: %s" % line)
-
-
 def ref(snapshot, role, name):
     m = re.search(r'%s "%s"[^\n]*?\[ref=([A-Za-z0-9_-]+)\]' % (role, re.escape(name)), snapshot or "")
     if m is None:
@@ -282,7 +162,7 @@ def ref(snapshot, role, name):
 
 async def call(http, path, body=None, token="agent-token", method="POST"):
     headers = {"Authorization": "Bearer " + token} if token else {}
-    async with http.request(method, API + path, json=body, headers=headers) as r:
+    async with http.request(method, harness.API + path, json=body, headers=headers) as r:
         return r.status, await r.json()
 
 
@@ -307,17 +187,44 @@ async def close(http, sid, token="agent-token"):
 
 
 async def t_auth(http, fx):
-    st, b = await call(http, "/session/open", {}, token=None)
-    expect(st == 401, "no token: %s %s" % (st, b))
-    st, b = await call(http, "/session/open", {}, token="wrong")
-    expect(st == 401, "wrong token: %s %s" % (st, b))
-    saved = session_port.SESSION_SOURCES
-    session_port.SESSION_SOURCES = guard.networks("10.0.0.0/8")
+    gate._logged.clear()
+    lines = []
+
+    class Catch(logging.Handler):
+        def emit(self, record):
+            if record.getMessage().startswith("session API refused"):
+                lines.append(record.getMessage())
+
+    log = harness.service_log()
+    catch = Catch()
+    log.addHandler(catch)
     try:
-        st, b = await call(http, "/session/open", {})
-        expect(st == 403, "a source outside SESSION_SOURCES: %s %s" % (st, b))
+        st, b = await call(http, "/session/open", {}, token=None)
+        expect(st == 401, "no token: %s %s" % (st, b))
+        st, b = await call(http, "/session/open", {}, token="wrong")
+        expect(st == 401, "wrong token: %s %s" % (st, b))
+        st, b = await call(http, "/session/open", {}, token="wrong")
+        expect(st == 401, "wrong token again: %s %s" % (st, b))
+        saved = session_port.SESSION_SOURCES
+        session_port.SESSION_SOURCES = guard.networks("10.0.0.0/8")
+        try:
+            st, b = await call(http, "/session/open", {})
+            expect(st == 403, "a source outside SESSION_SOURCES: %s %s" % (st, b))
+        finally:
+            session_port.SESSION_SOURCES = saved
     finally:
-        session_port.SESSION_SOURCES = saved
+        log.removeHandler(catch)
+    # One line for each refusal, the repeated wrong token held back, and never the token.
+    expect(
+        [line.split(": ", 1)[1] for line in lines]
+        == [
+            "401: a bearer token is required",
+            "401: unknown token",
+            "403: 127.0.0.1 may not use sessions; SESSION_SOURCES says who may",
+        ]
+        and not any("wrong" in line for line in lines),
+        "the refusal lines: %s" % lines,
+    )
     expect(not browser.sessions, "a refused open left a session")
     parsed = session_port.parse_callers(
         "claude-code:act:SESSION_HASH x:sudo:%s ok:browse:%s" % (sha("a"), sha("b"))
@@ -333,8 +240,6 @@ async def t_open_click_back(http, fx):
         expect(b["title"] == "Home" and b["status"] == 200, b)
         expect("[ref=" in b["snapshot"], "the snapshot carries no refs:\n" + b["snapshot"])
         expect(browser.pages._value == browser.MAX_PAGES, "a session took a scrape page")
-        st, again = await call(http, "/session/open", {"url": site("/")})
-        expect(st == 409 and again.get("id") == sid, "a second open: %s %s" % (st, again))
         scraped = await loading.render(site("/next"), loading.Load(timeout=15000))
         expect("Second page" in scraped["content"], "a scrape alongside a session failed")
         loads = len(pacing.pacer.recent)
@@ -458,7 +363,7 @@ async def t_actions(http, fx):
     sid = b["id"]
     try:
         await act(http, "scroll", sid, dy=1500)
-        scrolled = await browser.sessions["agent"].page().evaluate("window.scrollY")
+        scrolled = await browser.sessions[sid].page().evaluate("window.scrollY")
         expect(scrolled > 0, "scroll left scrollY at %s" % scrolled)
         await act(http, "press", sid, key="Home")
         await act(http, "navigate", sid, url=site("/late"))
@@ -485,11 +390,18 @@ async def t_guard(http, fx, inner):
             inside("/"),
             inside("/", "127.0.0.1"),
             site("/", "denied.test"),
-            site("/", "localhost"),
             inside("/", "[::1]"),
         ):
             b = await act(http, "navigate", sid, url=url)
             expect(any(n.startswith("refused") for n in b["notes"]), "%s was not refused: %s" % (url, b))
+            # The refusal is the whole story: no second note of a failed navigation.
+            expect(not any("navigation failed" in n for n in b["notes"]), "%s: %s" % (url, b["notes"]))
+        # A host the API would not take is not taken here either: a single label,
+        # and a name written with an escape, which would be a site of its own.
+        for url in (site("/", "localhost"), site("/", "site%2etest"), "http://ex%61mple.com/"):
+            await act(http, "navigate", sid, want=400, url=url)
+            st, b = await call(http, "/session/open", {"url": url})
+            expect(st == 400, "open took %s: %s %s" % (url, st, b))
         # A refused redirect leaves Firefox's error page at the target's URL, so
         # what counts is that nothing arrived there, and that a note says so.
         for path in ("/to-inside", "/to-literal", "/to-denied"):
@@ -555,8 +467,11 @@ async def t_cooldown(http, fx):
 SECRET = "p@ss w0rd!"  # a space, an @ and a ! so its URL-encoded forms differ
 
 
-async def field_value(name):
-    page = browser.sessions["agent"].page()
+CODE = "804213"  # a one-time code
+
+
+async def field_value(sid, name):
+    page = browser.sessions[sid].page()
     return await page.evaluate("n => document.querySelector('[name=' + n + ']').value", name)
 
 
@@ -579,7 +494,44 @@ async def secret_refused(http, sid, snap, pw):
         sites=["site.test"],
     )
     await act(http, "type_secret", sid, want=400, ref=pw, text="abc", sites=["site.test"])
-    expect(await field_value("pass") == "", "a refused secret was typed")
+    expect(await field_value(sid, "pass") == "", "a refused secret was typed")
+    # A password goes only into a password field: a text field or a textarea on
+    # the item's own site may be a comment box. A value sent with no kind is one.
+    for name in ("Code", "Comment"):
+        for kind in ({}, {"kind": "password"}):
+            b = await act(
+                http,
+                "type_secret",
+                sid,
+                want=400,
+                ref=ref(snap, "textbox", name),
+                text=SECRET,
+                sites=["site.test"],
+                **kind,
+            )
+            expect("only into a password field" in b["error"], b)
+    # A one-time code goes into a text field too, and never into a textarea. Only
+    # digits are a code, so a password is not typed under a code's rule.
+    code, comment = ref(snap, "textbox", "Code"), ref(snap, "textbox", "Comment")
+    await act(http, "type_secret", sid, want=400, ref=comment, text=CODE, sites=["site.test"], kind="code")
+    await act(http, "type_secret", sid, want=400, ref=code, text=SECRET, sites=["site.test"], kind="code")
+    # Any other concealed field of the item goes into a text field, and no textarea.
+    await act(
+        http, "type_secret", sid, want=400, ref=comment, text="M-4242", sites=["site.test"], kind="text"
+    )
+    await act(
+        http,
+        "type_secret",
+        sid,
+        want=400,
+        ref=pw,
+        text=SECRET,
+        sites=["site.test"],
+        kind="code",
+        concealed=False,
+    )
+    for name in ("code", "note"):
+        expect(await field_value(sid, name) == "", "a refused value was typed into %s" % name)
 
 
 async def secret_typed(http, fx, sid, snap, pw):
@@ -595,9 +547,9 @@ async def secret_typed(http, fx, sid, snap, pw):
     )
     # www. on the item's URL still means the site.
     b = await act(http, "type_secret", sid, ref=pw, text=SECRET, sites=["www.site.test"])
-    expect(await field_value("pass") == SECRET, "the secret was not typed")
+    expect(await field_value(sid, "pass") == SECRET, "the secret was not typed")
     expect(SECRET not in json.dumps(b), "the reply carries the secret: %s" % b["snapshot"])
-    raw = await browser.sessions["agent"].snapshot(browser.sessions["agent"].current)
+    raw = await browser.sessions[sid].snapshot(browser.sessions[sid].current)
     print(
         "info  the aria snapshot %s a password field's value"
         % ("shows" if SECRET in raw else "does not show"),
@@ -606,13 +558,21 @@ async def secret_typed(http, fx, sid, snap, pw):
     await act(http, "screenshot", sid)  # a password field shows dots
 
     b = await act(
-        http, "type_secret", sid, ref=ref(snap, "textbox", "Code"), text=SECRET, sites=["site.test"]
+        http,
+        "type_secret",
+        sid,
+        ref=ref(snap, "textbox", "Code"),
+        text=CODE,
+        sites=["site.test"],
+        kind="code",
     )
-    expect(SECRET not in json.dumps(b), "the reply carries the secret: %s" % b["snapshot"])
+    expect(CODE not in json.dumps(b), "the reply carries the code: %s" % b["snapshot"])
     expect("[secret]" in b["snapshot"], "a text field's value is not masked:\n" + b["snapshot"])
     await act(http, "screenshot", sid, want=409)
     b = await act(http, "type_secret", sid, ref=pw, text=SECRET, sites=["site.test"], submit=True)
-    expect(fx.posts[-1] == {"user": "ada", "pass": SECRET, "code": SECRET}, "posted %s" % fx.posts[-1:])
+    expect(
+        fx.posts[-1] == {"user": "ada", "pass": SECRET, "code": CODE, "note": ""}, "posted %s" % fx.posts[-1:]
+    )
     expect(b["title"] == "Thanks", b)
     await act(http, "screenshot", sid)  # gone from the page with the navigation
 
@@ -723,7 +683,7 @@ async def t_tls(http, fx):
     await runner.setup()
     tcp = web.TCPSite(runner, "127.0.0.1", 0, ssl_context=ctx)
     await tcp.start()
-    port = bound_port(tcp)
+    port = harness.bound_port(tcp)
     try:
         client = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
         client.check_hostname = False
@@ -773,19 +733,10 @@ async def t_reaper(http, fx):
 
 
 async def main():
-    global SITE_PORT, INSIDE_PORT, API
-    fx = Fixture(site_handler)
-    inner = Fixture(inside_handler)
-    await fx.start()
-    await inner.start()
-    SITE_PORT, INSIDE_PORT = fx.port, inner.port
-    runner = web.AppRunner(session_port.session_app(), access_log=None)
-    await runner.setup()
-    tcp = web.TCPSite(runner, "127.0.0.1", 0)
-    await tcp.start()
-    API = "http://127.0.0.1:%d" % bound_port(tcp)
-    await browser.holder.ensure()
-    reaper = asyncio.create_task(session_port.reap())
+    fx, inner = Site(site_handler), Fixture(inside_handler)
+    for f in (fx, inner):
+        await f.start()
+    harness.SITE_PORT, harness.INSIDE_PORT = fx.port, inner.port
     tests = [
         ("auth", t_auth),
         ("open, click, back", t_open_click_back),
@@ -802,38 +753,15 @@ async def main():
         ("a bot wall's cooldown", t_cooldown),
         ("the idle reaper", t_reaper),
     ]
-    failed = 0
-    only = os.environ.get("ONLY")
-    tests = [t for t in tests if not only or only in t[0]]
-    async with ClientSession() as http:
-        for name, test in tests:
-            try:
-                await test(http, fx)
-                print("ok    %s" % name, flush=True)
-            except Exception as exc:
-                failed += 1
-                print("FAIL  %s: %s" % (name, exc), flush=True)
-                if not isinstance(exc, Fail):
-                    traceback.print_exc()
-            for s in list(browser.sessions.values()):
-                await session_port.close_session(s, "test cleanup")
-    reaper.cancel()
-    await runner.cleanup()
-    await browser.holder.close()
-    if PUBLIC:
-        failed += 1
-        print(
-            "FAIL  a test asked for a public address, refused: %s" % ", ".join(sorted(set(PUBLIC))),
-            flush=True,
-        )
-    print("%d of %d failed" % (failed, len(tests)) if failed else "all %d passed" % len(tests))
-    return 1 if failed else 0
+
+    async def cleanup():
+        for s in list(browser.sessions.values()):
+            await session_port.close_session(s, "test cleanup")
+
+    return await harness.run(
+        tests, session_port.session_app(), fx, during=[session_port.reap], after_each=cleanup
+    )
 
 
 if __name__ == "__main__":
-    import logging
-
-    logging.basicConfig(
-        level=os.environ.get("LOG", "WARNING"), format="%(levelname)s %(message)s", stream=sys.stdout
-    )
-    sys.exit(asyncio.run(main()))
+    harness.main(main)

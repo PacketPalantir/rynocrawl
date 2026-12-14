@@ -1,3 +1,7 @@
 # Read by quality.yml's hadolint step, from the repo root. The apt installs
 # are in service/install.sh, which says why their versions are not pinned.
 failure-threshold: warning
+ignored:
+  # The last USER is root. The entrypoint needs root to load the egress rules,
+  # and drops to uid 10001 with an empty bounding set before it runs a command.
+  - DL3002

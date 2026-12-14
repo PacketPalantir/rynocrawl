@@ -2,19 +2,23 @@
 markdown, and a PDF's text.
 """
 
+import base64
 import contextlib
-import io
+import os
 import re
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from urllib.parse import urljoin, urlsplit
 
-import pypdf
 from bs4 import BeautifulSoup, Comment
 from markdownify import MarkdownConverter
 
-from .base import first_line
+from . import pdf, worker
+from .base import log, number
+from .browser import MAX_PAGES
 from .loading import FileProblem, REASONS, is_raw
 from .injection import (
+    CUT_MARK,
+    INJ_ATTRS,
     cut_injections,
     cut_lines,
     element_rules,
@@ -23,7 +27,10 @@ from .injection import (
     injection_report,
     injection_rules,
     meta_injections,
+    safe_host,
+    spelled,
 )
+from .visible import MARK, unmarked
 
 
 RESERVED_META = {"url", "sourceURL", "statusCode", "contentType", "error", "numPages", "injection"}
@@ -51,6 +58,26 @@ CHROME = (
     "nav, aside, dialog, [role=navigation], [role=complementary], [role=search], "
     "[role=dialog], [role=alertdialog]"
 )
+
+
+# How long a PDF may take to read, in seconds. Past it the read is killed and
+# the answer is a 422.
+PDF_MAX_S = number("PDF_MAX_S", 20.0, 0.1, 3600)
+
+
+# How long a load may take to become a document, in seconds: the parse, the scan
+# and the markdown. Past it the conversion is killed and the answer is a 422.
+CONVERT_MAX_S = number("CONVERT_MAX_S", 30.0, 0.1, 3600)
+
+
+# How many conversions run at once, each in a worker process of its own: one for
+# each page that can load at once, within the processors there are. Two at
+# least, so one page that runs to its deadline does not hold up the next.
+CONVERT_LANES = max(2, min(MAX_PAGES, os.cpu_count() or 1))
+
+
+# What is repeated of a Content-Type header.
+TYPE_TOKEN = re.compile(r"[\w.+/-]{1,60}", re.ASCII)
 
 
 HIDDEN_STYLE = re.compile(r"display\s*:\s*none|visibility\s*:\s*hidden", re.I)
@@ -201,10 +228,6 @@ def wraps_content(el):
     return el.find(["main", "article", "h1"]) is not None
 
 
-def tab_panel(el):
-    return (el.get("role") or "").strip().lower() == "tabpanel"
-
-
 def banner(el):
     marks = " ".join(el.get("class") or []) + " " + (el.get("id") or "")
     return (
@@ -284,50 +307,119 @@ def to_markdown(container):
     return re.sub(r"\n{3,}", "\n\n", md).strip()
 
 
-def convert(raw_html, url, shape):
-    """(markdown, cleaned html, links, metadata, injection report) for a rendered page.
+def link_injections(links, cut):
+    """The rules the links trip; with cut, a link that trips one is left out.
+    (rules, links, how many cut)"""
+    if not injection_rules("\n".join(spelled(link) for link in links)):
+        return set(), links, 0
+    rules, kept = set(), []
+    for link in links:
+        hit = injection_rules(spelled(link))
+        rules.update(hit)
+        if not (cut and hit):
+            kept.append(link)
+    return rules, kept, len(links) - len(kept)
 
-    Everything is scanned for prompt injection: the page as a reader sees it, its
-    metadata, and the hidden text and comments that are dropped, where text aimed at
-    an AI is an attempt by definition. With shape.cut, for a caller no human watches, what
-    trips a rule is removed (cut_injections); should the markdown still trip one, its
-    lines go and the html is withheld (None).
 
-    Hidden elements go always, not only under onlyMainContent: text a reader
-    cannot see is the easiest place to hide instructions for a model. Hidden
-    means the hidden attribute or an inline display:none or visibility:hidden,
-    never on html or body (anti-flicker snippets hide the body until scripts
-    run). aria-hidden is not hidden: consent dialogs set it on the whole page.
-    A tab panel is not hidden either: a reader opens it with one click, and
-    docs keep every platform but the first in one (sphinx-tabs, Docusaurus).
-    Hidden elements inside a panel still go.
+def key_injections(meta, cut):
+    """The rules the metadata's names trip, which are the page's own words as its
+    values are; with cut, an entry whose name trips one goes. (rules, how many cut)"""
+    rules, n = set(), 0
+    for key in list(meta):
+        hit = injection_rules(spelled(key))
+        if hit:
+            rules.update(hit)
+            if cut:
+                del meta[key]
+                n += 1
+    return rules, n
+
+
+def attr_values(el):
+    """Each attribute of an element as (name, text); a multi-valued one (class, rel) joined."""
+    return [(name, " ".join(v) if isinstance(v, list) else str(v)) for name, v in el.attrs.items()]
+
+
+def attr_injections(container, cut):
+    """The rules the attribute values in what is kept trip, every attribute: the html
+    carries them all, and the markdown a link's address. With cut, one a reader is shown
+    (alt, title, aria-label) becomes the marker and any other is removed.
+    (rules, how many cut)"""
+    els = [container, *container.find_all(True)]
+    if not injection_rules("\n".join(spelled(v) for el in els for _, v in attr_values(el))):
+        return set(), 0
+    rules, n = set(), 0
+    for el in els:
+        for name, value in attr_values(el):
+            hit = injection_rules(spelled(value))
+            if not hit:
+                continue
+            rules.update(hit)
+            if cut:
+                if name in INJ_ATTRS:
+                    el[name] = CUT_MARK % ", ".join(hit)
+                else:
+                    del el[name]
+                n += 1
+    return rules, n
+
+
+def marks(el):
+    """The marks the browser left on an element (visible.py)."""
+    return attr(el, MARK).split()
+
+
+def closed(el):
+    """True for an element that is hidden now and that a reader may open: marked closed
+    by the browser, or carrying the hidden attribute or an inline display:none or
+    visibility:hidden, which is how a page with no browser's marks is read. Never html
+    or body: anti-flicker snippets hide the body until scripts run. aria-hidden is not
+    hidden: consent dialogs set it on the whole page."""
+    if el.name in ("html", "body"):
+        return False
+    return "closed" in marks(el) or el.has_attr("hidden") or bool(HIDDEN_STYLE.search(attr(el, "style")))
+
+
+def drop_unseen(soup):
+    """Drop what no reader sees, and return the rules it trips.
+
+    Comments go. An element the browser marked never goes, and so does the own
+    text of one marked text (visible.py).
+
+    Hidden content is one rule, however it was hidden: the hidden attribute, an
+    inline style or a stylesheet. A reader may open it, as an FAQ's answer or a
+    tab panel, so it stays, unless it trips a rule, and then it goes whole. Text
+    aimed at an AI where no reader sees it is an attempt by definition.
     """
-    cut = shape.cut
-    soup = BeautifulSoup(raw_html, "html.parser")
-    base = url
-    tag = soup.find("base", href=True)
-    if tag is not None:
-        with contextlib.suppress(ValueError):
-            base = urljoin(url, attr(tag, "href").strip())
-    meta = head_meta(soup, base)
-    meta_rules, ncut = meta_injections(meta, cut)
-    links = page_links(soup, base)
-    drop(soup.select(DROP_ALWAYS))
     comments = soup.find_all(string=lambda s: isinstance(s, Comment))
-    hidden_rules = set(injection_rules("\n".join(str(c) for c in comments)))
+    rules = set(injection_rules("\n".join(str(c) for c in comments)))
     for node in comments:
         node.extract()
-    shown = ("html", "body")
-    hidden = [el for el in soup.select("[hidden]") if el.name not in shown and not tab_panel(el)]
-    hidden += [
-        el
-        for el in soup.find_all(style=True)
-        if el.name not in shown and not tab_panel(el) and HIDDEN_STYLE.search(attr(el, "style"))
-    ]
-    for el in hidden:
-        hidden_rules.update(element_rules(el))
-    drop(hidden)
-    drop([img for img in soup.find_all("img") if attr(img, "src").strip().lower().startswith("data:")])
+    never = [el for el in soup.find_all(attrs={MARK: True}) if "never" in marks(el)]
+    for el in never:
+        rules.update(element_rules(el))
+    drop(never)
+    for el in soup.find_all(True):
+        if el.decomposed:
+            continue
+        if "text" in marks(el):
+            own = el.find_all(string=True, recursive=False)
+            rules.update(injection_rules("\n".join(str(s) for s in own)))
+            for node in own:
+                node.extract()
+        if closed(el):
+            hit = element_rules(el)
+            if hit:
+                rules.update(hit)
+                el.decompose()
+                continue
+        if el.has_attr(MARK):
+            del el[MARK]
+    return rules
+
+
+def kept_part(soup, shape):
+    """The part of the page the shape asks for: the tags named, the main content, or the body."""
     if shape.exclude:
         drop(soup.select(", ".join(shape.exclude)))
     root = soup.body or soup
@@ -339,13 +431,48 @@ def convert(raw_html, url, shape):
             container.append(el.extract())
         if shape.only_main:
             strip_chrome(container, whole=False)
-    elif shape.only_main:
+        return container
+    if shape.only_main:
         container = main_of(root)
         strip_chrome(container, whole=container is root)
-    else:
-        container = root
+        return container
+    return root
+
+
+def convert(raw_html, url, shape):
+    """(markdown, cleaned html, links, metadata, injection report) for a rendered page.
+
+    Everything is scanned for prompt injection: the page as a reader sees it, every
+    attribute value in what is kept, the links, the metadata's names and values, and
+    the hidden text and comments that are dropped. With shape.cut, for a caller no
+    human watches, what trips a rule is removed (cut_injections, and the same for a
+    link, an attribute and a metadata entry); should the markdown still trip one, its
+    lines go and the html is withheld (None).
+
+    What no reader sees goes always, not only under onlyMainContent: it is the
+    easiest place to hide instructions for a model. drop_unseen() says what that is.
+    """
+    cut = shape.cut
+    soup = BeautifulSoup(raw_html, "html.parser")
+    base = url
+    tag = soup.find("base", href=True)
+    if tag is not None:
+        with contextlib.suppress(ValueError):
+            base = urljoin(url, attr(tag, "href").strip())
+    meta = head_meta(soup, base)
+    meta_rules, ncut = key_injections(meta, cut)
+    value_rules, n = meta_injections(meta, cut)
+    meta_rules |= value_rules
+    link_rules, links, nlinks = link_injections(page_links(soup, base), cut)
+    ncut += n + nlinks
+    drop(soup.select(DROP_ALWAYS))
+    hidden_rules = drop_unseen(soup)
+    drop([img for img in soup.find_all("img") if attr(img, "src").strip().lower().startswith("data:")])
+    container = kept_part(soup, shape)
     absolutize(container, base)
-    page_rules = element_rules(container)
+    page_rules, n = attr_injections(container, cut)
+    ncut += n
+    page_rules |= element_rules(container)
     if cut and page_rules:
         ncut += cut_injections(container)
     md = to_markdown(container)
@@ -356,34 +483,47 @@ def convert(raw_html, url, shape):
         md, n = cut_lines(md)
         ncut += n
         html_out = None
-    return md, html_out, links, meta, injection_report(page_rules, hidden_rules, meta_rules, ncut)
+    return md, html_out, links, meta, injection_report(page_rules, hidden_rules, meta_rules, ncut, link_rules)
+
+
+def pdf_result(found):
+    """(text, metadata) from what pdf.read() found; FileProblem, in the service's own
+    words, for a PDF it could not read."""
+    problem = found.get("problem")
+    if problem == "password":
+        raise FileProblem("the PDF is encrypted with a password")
+    if problem is not None:
+        name = re.sub(r"[^A-Za-z]", "", str(found.get("error") or ""))[:40]
+        raise FileProblem("the PDF could not be read (%s)" % (name or "no reason given"))
+    return found["text"], found["meta"]
 
 
 def pdf_text(data):
-    """(text, metadata) of a PDF, page by page."""
-    try:
-        reader = pypdf.PdfReader(io.BytesIO(data))
-        if reader.is_encrypted and not reader.decrypt(""):
-            raise FileProblem("the PDF is encrypted with a password")
-        texts = []
-        for page in reader.pages:
-            try:
-                text = (page.extract_text() or "").strip()
-            except Exception:  # one bad page should not lose the rest
-                text = ""
-            if text:
-                texts.append(text)
-        meta: dict[str, int | str] = {"numPages": len(reader.pages)}
-        info = reader.metadata
-        for attr, name in (("title", "title"), ("author", "author"), ("subject", "description")):
-            v = getattr(info, attr, None) if info is not None else None
-            if isinstance(v, str) and v.strip():
-                meta[name] = " ".join(v.split())
-    except FileProblem:
-        raise
-    except Exception as exc:  # pypdf's errors are many and all mean unreadable
-        raise FileProblem("the PDF could not be read: %s" % first_line(exc)) from None
-    return "\n\n".join(texts), meta
+    """(text, metadata) of a PDF, read in this process."""
+    return pdf_result(pdf.read(data))
+
+
+def download_kind(ctype):
+    """A response's content type as one token that is safe to repeat: the site wrote the
+    header, and the error it goes into is the service's voice."""
+    found = TYPE_TOKEN.search(ctype)
+    if found is None or injection_rules(spelled(found.group(0))):
+        return "no content type the service can name"
+    return found.group(0)
+
+
+def is_pdf(result):
+    """True for a load that brought a PDF's bytes; FileProblem for any other download."""
+    body = result.get("body")
+    if body is None:
+        return False
+    ctype = result.get("contentType") or ""
+    if body[:5] != b"%PDF-" and "pdf" not in ctype.lower():
+        raise FileProblem(
+            "the address answered with a download (%s), which is not a page; "
+            "PDFs are read, other files are not" % download_kind(ctype)
+        )
+    return True
 
 
 @dataclass
@@ -402,17 +542,12 @@ class Content:
     warnings: list[str]
 
 
-def content_of(result, final, shape):
-    """A load's Content, by what came back: a PDF, a raw text file, or a page."""
+def content_of(result, final, shape, pdf_read=None):
+    """A load's Content, by what came back: a PDF, a raw text file, or a page.
+    pdf_read is the PDF's (text, metadata) when it has been read already."""
     ctype = result.get("contentType") or ""
-    body = result.get("body")
-    if body is not None:
-        if body[:5] != b"%PDF-" and "pdf" not in ctype.lower():
-            raise FileProblem(
-                "%s is a download (%s), not a page; PDFs are read, other files are not"
-                % (final, ctype or "no content type")
-            )
-        text, meta = pdf_text(body)
+    if is_pdf(result):
+        text, meta = pdf_read or pdf_text(result["body"])
         warnings = (
             [] if text else ["the PDF has no text layer; it may be a scan, which this service does not read"]
         )
@@ -438,7 +573,7 @@ def formatted(content, result, shape):
                 withheld.append("html withheld: what was left after the cut still read as one")
             out["html"] = content.html or ""
         elif f == "rawHtml":
-            raw = "" if is_file else result["content"]
+            raw = "" if is_file else unmarked(result["content"])
             if raw and shape.cut and content.report:
                 withheld.append("rawHtml withheld: the raw page cannot be cut")
                 raw = ""
@@ -448,23 +583,65 @@ def formatted(content, result, shape):
     return out, withheld
 
 
-def document(result, source, shape):
+def said_type(ctype, cut):
+    """(a Content-Type header as the metadata repeats it, the rules it trips). The site
+    wrote the header. With cut, one that trips a rule is cut to its first token, as
+    download_kind() cuts it, or to the marker when the token trips one too."""
+    rules = set(injection_rules(spelled(ctype)))
+    if not (cut and rules):
+        return ctype, rules
+    found = TYPE_TOKEN.search(ctype)
+    if found is None or injection_rules(spelled(found.group(0))):
+        return CUT_MARK % ", ".join(sorted(rules)), rules
+    return found.group(0), rules
+
+
+def said_address(url, cut):
+    """(the address a load ended at as the metadata repeats it, the rules it trips). A
+    redirect's address is the site's choice, so it is read as a link is, by what it
+    spells. With cut, one that trips a rule becomes the marker."""
+    rules = set(injection_rules(spelled(url)))
+    if not (cut and rules):
+        return url, rules
+    return CUT_MARK % ", ".join(sorted(rules)), rules
+
+
+def with_metadata(report, rules, ncut):
+    """report with rules added to its metadata's and ncut to its count of cuts."""
+    if not rules:
+        return report
+    return injection_report(
+        report.get("page", ()),
+        report.get("hidden", ()),
+        rules | set(report.get("metadata", ())),
+        report.get("cut", 0) + ncut,
+        report.get("links", ()),
+    )
+
+
+def document(result, source, shape, pdf_read=None):
     """Firecrawl's document for one load: the formats asked for, metadata, and a warning if any.
 
     A page that trips a prompt-injection rule says so in metadata.injection and the
     warning. With shape.cut (a caller no human watches) the tripping passages are
-    removed, and the raw page, which cannot be cut, is withheld."""
-    status, ctype = result["status"], result.get("contentType") or ""
+    removed, and the raw page, which cannot be cut, is withheld. The address the load
+    ended at and its Content-Type header are the site's words too, and are scanned
+    and cut as the page's own metadata is."""
+    status = result["status"]
     final = result.get("url") or source
-    content = content_of(result, final, shape)
+    content = content_of(result, final, shape, pdf_read)
     out, withheld = formatted(content, result, shape)
     meta, warnings = content.meta, content.warnings
-    meta.update({"url": final, "sourceURL": source, "statusCode": status, "contentType": ctype})
+    ctype, type_rules = said_type(result.get("contentType") or "", shape.cut)
+    address, address_rules = said_address(final, shape.cut)
+    ncut = (ctype != (result.get("contentType") or "")) + (address != final)
+    report = with_metadata(content.report, type_rules | address_rules, ncut)
+    meta.update({"url": address, "sourceURL": source, "statusCode": status, "contentType": ctype})
     if status != 200:
         meta["error"] = REASONS.get(status, "No response" if status is None else "HTTP error")
-    if content.report:
-        meta["injection"] = content.report
-        warnings.append(injection_note(content.report))
+    if report:
+        meta["injection"] = report
+        warnings.append(injection_note(report))
     warnings += withheld
     out["metadata"] = meta
     if warnings:
@@ -472,8 +649,67 @@ def document(result, source, shape):
     return out
 
 
+async def read_pdf(data):
+    """(text, metadata) of a PDF, read in the worker process: pypdf is Python and a
+    hostile file can keep it busy without end, which a thread could not be stopped
+    from. Past PDF_MAX_S the worker is killed and the PDF is a FileProblem."""
+    payload = {"data": base64.b64encode(data).decode("ascii")}
+    try:
+        found = await worker.run("pdf", payload, PDF_MAX_S)
+    except worker.Timeout:
+        raise FileProblem("the PDF took longer than %g s to read" % PDF_MAX_S) from None
+    except worker.Failed as exc:
+        log.warning("pdf: the worker failed (%s)", exc.kind or "it exited")
+        raise FileProblem("the PDF could not be read (the reader stopped)") from None
+    return pdf_result(found)
+
+
+async def make_document(result, source, shape):
+    """document() in a worker process, after a PDF's text has been read in another.
+
+    Parsing a page and writing its markdown are Python, and a page nested deep
+    enough keeps them busy for minutes, which a thread could not be stopped from.
+    Past CONVERT_MAX_S the worker is killed and the load is a FileProblem. The
+    next conversion starts a new worker."""
+    is_file = is_pdf(result)
+    pdf_read = await read_pdf(result["body"]) if is_file else None
+    sent = {k: result.get(k) for k in ("content", "url", "status", "contentType")}
+    if is_file:
+        # document() reads a file's first bytes only, to tell what it is.
+        sent["body"] = base64.b64encode(result["body"][:5]).decode("ascii")
+    what = "PDF" if is_file else "response" if is_raw(result.get("contentType")) else "page"
+    payload = {"result": sent, "source": source, "shape": asdict(shape), "pdf": pdf_read}
+    try:
+        return await worker.run("document", payload, CONVERT_MAX_S, CONVERT_LANES)
+    except worker.Timeout:
+        raise FileProblem("the %s took longer than %g s to convert" % (what, CONVERT_MAX_S)) from None
+    except worker.Failed as exc:
+        log.warning("document: the worker failed (%s)", exc.kind or "it exited")
+        if exc.kind == "RecursionError":
+            raise FileProblem("the %s is nested too deeply to convert" % what) from None
+        raise FileProblem("the %s could not be converted (the converter stopped)" % what) from None
+
+
 def failed_document(url, formats, status, error):
     """A load the service did not make or the site did not answer, as Firecrawl reported one."""
     out: dict[str, object] = {f: ([] if f == "links" else "") for f in formats}
     out["metadata"] = {"url": url, "sourceURL": url, "statusCode": status, "error": error}
     return out
+
+
+CRAWL_SKIPS = {
+    "TARGET_REFUSED": "it is not a public address",
+    "FILE_UNREADABLE": "it is a file this service does not read",
+    "SCRAPE_FAILED": "it could not be loaded",
+}
+
+
+def crawl_skip(link, code):
+    """A crawl's note for a page it left out: the page's host and a fixed reason by
+    the error's code. The link and the error's own words stay out of it, since both
+    can carry the site's text, and a crawl's warning is read as the service's."""
+    try:
+        host = safe_host(urlsplit(link).hostname) or "the site"
+    except ValueError:
+        host = "the site"
+    return "a page on %s was left out: %s" % (host, CRAWL_SKIPS.get(code, "it could not be read"))

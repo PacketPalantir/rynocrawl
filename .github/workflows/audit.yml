@@ -1,13 +1,16 @@
-# Every known vulnerability in service/requirements.txt on main, weekly.
+# Every known vulnerability in service/requirements.txt and uv.lock on main,
+# weekly.
 #
 # quality.yml judges only what a change adds. An advisory published against a
-# wheel already pinned arrives without a commit, so this run reads the whole
-# file against osv.dev every Monday. It fails while any advisory applies.
+# wheel already pinned arrives without a commit, so this run reads both lock
+# files against osv.dev every Monday: the service's wheels and the CI tools.
+# It fails while any advisory applies.
 # An advisory accepted for now goes in osv-scanner.toml with its reason and an
 # ignoreUntil date, so it comes back.
 #
-# The GitHub Actions copy of .forgejo/workflows/audit.yml; keep the two in
-# step. Same image and rules as quality.yml's gate: no `uses:`, the clone from
+# The GitHub Actions copy of .forgejo/workflows/audit.yml. The two differ only
+# as .github/workflow-diffs/audit.yml.diff records, which quality.yml's gate
+# checks. Same image and rules as quality.yml's gate: no `uses:`, the clone from
 # github.server_url, the scanner pinned by sha256, and a token that can only
 # read the repository.
 
@@ -60,6 +63,6 @@ jobs:
             "https://github.com/google/osv-scanner/releases/download/${OSV_VERSION}/osv-scanner_linux_amd64" /tmp/osv
           echo "${OSV_SHA256}  /tmp/osv" | sha256sum -c --quiet -
           chmod +x /tmp/osv
-          args=(scan source --lockfile requirements.txt:service/requirements.txt)
+          args=(scan source --lockfile requirements.txt:service/requirements.txt --lockfile uv.lock)
           [[ -f osv-scanner.toml ]] && args+=(--config osv-scanner.toml)
           /tmp/osv "${args[@]}"

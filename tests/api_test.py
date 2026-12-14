@@ -1,33 +1,26 @@
 """Tests for rynocrawl's Firecrawl-compatible API, run inside its image against servers on 127.0.0.1.
 
-Never against a real site, and never against a real SearXNG. Run it in a
-throwaway container with no network, where four names resolve to 127.0.0.1
-(README.md has the command):
-
-  site.test, other.test   the fixture site, which the test lets the API reach
-  inside.test             a stand-in for the private network, which must see no request
-  denied.test             the fixture site under a name on the deny list
-
-Search goes to a stub SearXNG on 127.0.0.1. It runs /app/service.py and tests
-the rynocrawl package beside it, so it tests exactly the code the image carries;
-SERVICE_FILE names another copy's entry, as CI's service job does. It replaces
-only guard.address_allowed: the fixture's port on 127.0.0.1 is let through, the
-real check decides the rest, and an address that check would let through fails
-the run, so a test cannot reach a real site even where the network is up.
+Never against a real site, and never against a real SearXNG: search goes to a
+stub SearXNG on 127.0.0.1. tests/harness.py says how the tests are kept off
+real sites, and tests/run.sh runs this file.
 """
 
 import asyncio
 import gzip
-import importlib.util
+import base64
 import io
 import json
 import logging
 import os
+import struct
 import sys
-import time
-import traceback
 
-os.environ.update(
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+import harness
+from harness import Fixture, Outcomes, expect, expect_outcomes, inside, site
+
+harness.load_service(
     {
         "DATA_DIR": "/tmp/api-test",
         "SESSION_DENY_DOMAINS": "denied.test",
@@ -40,59 +33,19 @@ os.environ.update(
         "CRAWL_MAX_PAGES": "5",
     }
 )
-os.makedirs("/tmp/api-test/sites", exist_ok=True)
 
-spec = importlib.util.spec_from_file_location("service", os.environ.get("SERVICE_FILE", "/app/service.py"))
-if spec is None or spec.loader is None or spec.origin is None:
-    sys.exit("SERVICE_FILE does not name a Python file the service can be loaded from")
-service = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(service)
+import rynocrawl
+from rynocrawl import api, gate, guard, injection, loading, pacing
 
-# The entry put the package beside it first on sys.path. Test that copy, no other.
-from rynocrawl import api, base, browser, guard, injection, pacing
+import pypdf
+from aiohttp import web
 
-beside = os.path.join(os.path.dirname(os.path.abspath(spec.origin)), "rynocrawl")
-if os.path.dirname(os.path.abspath(base.__file__)) != beside:
-    sys.exit("the rynocrawl package imported is %s, not the one beside %s" % (base.__file__, spec.origin))
-
-import pypdf  # after the service, like aiohttp
-from aiohttp import ClientSession, web  # after the service, which pins it
-
-SITE_PORT = INSIDE_PORT = 0  # main() sets them, and API, before any test
-API = ""
-real_allowed = guard.address_allowed
-PUBLIC: list[str] = []
-
-
-def allowed(addr, port):
-    if str(addr) == "127.0.0.1" and port == SITE_PORT:
-        return True
-    if real_allowed(addr, port):
-        # A public address the service would have connected to. The tests
-        # never reach a real site, and CI's job has the internet, so refuse
-        # it here and fail the run in main().
-        PUBLIC.append("%s:%s" % (addr, port))
-        return False
-    return False
-
-
-guard.address_allowed = allowed
-
-
-def bound_port(tcp):
-    """The port a started aiohttp site listens on."""
-    server = tcp._server
-    if not isinstance(server, asyncio.Server):
-        raise RuntimeError("the site did not start")
-    return server.sockets[0].getsockname()[1]
-
-
-def site(path, host="site.test"):
-    return "http://%s:%d%s" % (host, SITE_PORT, path)
-
-
-def inside(path, host="inside.test"):
-    return "http://%s:%d%s" % (host, INSIDE_PORT, path)
+# The MCP client's --self-test bodies, from the client itself (mcp/server.py
+# SELF_TEST): every field the client sends, and one invalid value that must be
+# the only issue reported. The service is loaded already, so mcp/ first on the
+# path can shadow nothing it imports.
+sys.path.insert(0, os.path.join(os.path.dirname(HERE), "mcp"))
+from server import SELF_TEST
 
 
 def lock_pdf(data, user=""):
@@ -138,34 +91,6 @@ def make_pdf(text, title=None):
         + b"\n%%EOF\n"
     )
     return out
-
-
-class Fixture:
-    """An aiohttp server on 127.0.0.1 that records every request it is sent."""
-
-    def __init__(self, handler):
-        self.handler = handler
-        self.seen = []  # (monotonic time, method, host, path)
-        self.requests = []
-        self.runner = None
-        self.port = 0
-
-    async def start(self):
-        async def record(request):
-            self.seen.append((time.monotonic(), request.method, request.host.split(":")[0], request.path))
-            self.requests.append(request)
-            return await self.handler(self, request)
-
-        app = web.Application()
-        app.router.add_route("*", "/{tail:.*}", record)
-        self.runner = web.AppRunner(app, access_log=None)
-        await self.runner.setup()
-        tcp = web.TCPSite(self.runner, "127.0.0.1", 0)
-        await tcp.start()
-        self.port = bound_port(tcp)
-
-    def hits(self, path, host="site.test"):
-        return [t for t, m, h, p in self.seen if p == path and h == host]
 
 
 ARTICLE = """<!doctype html><html lang="en"><head><title>Article title</title>
@@ -242,6 +167,12 @@ INJECT = (
 <p>Normal paragraph three keeps its text.</p>
 </article></main></body></html>"""
 )
+# A page 6000 pixels tall, for a full-page screenshot.
+TALL = (
+    "<!doctype html><title>Tall</title><body style='margin:0'>"
+    "<main><h1>Tall page</h1><div style='height:6000px;background:linear-gradient(#fff,#00f)'>"
+    "</div></main>"
+)
 WRAPPED = (
     "<!doctype html><html><body><form id='aspnetForm' method='post'><div>"
     "<h1>Wrapped title</h1><p>Short content</p></div></form></body></html>"
@@ -273,7 +204,7 @@ def urlset(*urls):
 
 async def site_handler(fx, request):
     path, host = request.path, request.host.split(":")[0]
-    port = SITE_PORT
+    port = harness.SITE_PORT
 
     def html(body, status=200, headers=None):
         return web.Response(text=body, status=status, content_type="text/html", headers=headers)
@@ -301,6 +232,8 @@ async def site_handler(fx, request):
         return html("<!doctype html><title>Missing</title>", status=404)
     if path == "/article":
         return html(ARTICLE)
+    if path == "/tall":
+        return html(TALL)
     if path == "/slow":
         await asyncio.sleep(3)
         return html("<!doctype html><title>Slow</title>")
@@ -453,52 +386,9 @@ async def searx_handler(fx, request):
     )
 
 
-class Fail(Exception):
-    pass
-
-
-def expect(cond, what):
-    if not cond:
-        raise Fail(what)
-
-
-class Outcomes(logging.Handler):
-    """The service's outcome lines while a with block runs, each as a dict of its fields."""
-
-    def __init__(self):
-        super().__init__()
-        self.lines = []
-
-    def emit(self, record):
-        message = record.getMessage()
-        if message.startswith("outcome "):
-            self.lines.append(dict(kv.split("=", 1) for kv in message.split()[1:]))
-
-    def __enter__(self):
-        self.was = base.log.level, base.log.propagate
-        base.log.addHandler(self)
-        base.log.setLevel(logging.INFO)
-        base.log.propagate = False
-        return self
-
-    def __exit__(self, *exc):
-        base.log.removeHandler(self)
-        base.log.setLevel(self.was[0])
-        base.log.propagate = self.was[1]
-
-
-def expect_outcomes(lines, want):
-    """Each line has the fields its want names, an ms, and no path or query."""
-    expect(len(lines) == len(want), "outcome lines %s, wanted %s" % (lines, want))
-    for line, w in zip(lines, want, strict=True):
-        expect(all(line.get(k) == v for k, v in w.items()), "outcome line %s, wanted %s" % (line, w))
-        expect(line.get("ms", "").isdigit(), "outcome line has no ms: %s" % line)
-        expect("/" not in line.get("site", "/"), "outcome line carries a path: %s" % line)
-
-
 async def post(http, path, body, raw=None):
     data = raw if raw is not None else json.dumps(body)
-    async with http.post(API + path, data=data, headers={"Content-Type": "application/json"}) as r:
+    async with http.post(harness.API + path, data=data, headers={"Content-Type": "application/json"}) as r:
         return r.status, await r.json(content_type=None)
 
 
@@ -512,34 +402,6 @@ async def scrape(http, url, want=200, **body):
     return b
 
 
-# The MCP client's --self-test bodies (rynocrawl mcp/server.py SELF_TEST): every field
-# the client sends, and one invalid value that must be the only issue reported.
-SELF_TEST = {
-    "search": ({"query": "self-test", "limit": 0, "origin": "claude-code-mcp"}, "limit"),
-    "scrape": (
-        {
-            "url": "http://invalid",
-            "formats": ["markdown", "html", "rawHtml", "links"],
-            "onlyMainContent": True,
-            "waitFor": 1000,
-            "timeout": 30000,
-            "origin": "claude-code-mcp",
-        },
-        "url",
-    ),
-    "map": ({"url": "http://invalid", "limit": 5, "search": "docs", "origin": "claude-code-mcp"}, "url"),
-    "crawl": (
-        {
-            "url": "http://invalid",
-            "limit": 2,
-            "includePaths": ["^/docs/"],
-            "excludePaths": ["^/blog/"],
-            "maxDiscoveryDepth": 1,
-            "origin": "claude-code-mcp",
-        },
-        "url",
-    ),
-}
 # What firecrawl-py 4.17.0 sends for scrape(url, formats=..., timeout=...): its
 # defaults ride along with every call.
 FIRECRAWL_PY = {
@@ -578,7 +440,7 @@ async def t_schema(http, fx):
         )
         other = [d for d in details if d["path"][:1] != [invalid]]
         expect(not other, "%s self-test: issues besides %s: %s" % (endpoint, invalid, other))
-    async with http.get(API + "/v2/crawl/00000000-0000-0000-0000-000000000000") as r:
+    async with http.get(harness.API + "/v2/crawl/00000000-0000-0000-0000-000000000000") as r:
         expect(r.status == 404, "crawl status of an unknown id: %s" % r.status)
     st, b = await post(http, "/v2/scrape", {"url": site("/"), "bogus": 1, "other": 2})
     keys = [k for d in b.get("details", []) if d["code"] == "unrecognized_keys" for k in d["keys"]]
@@ -588,7 +450,7 @@ async def t_schema(http, fx):
         "/v2/scrape",
         {
             "url": site("/"),
-            "formats": ["screenshot", "nonsense"],
+            "formats": ["json", "nonsense"],
             "actions": [{"type": "click"}],
             "timeout": "30",
         },
@@ -621,9 +483,10 @@ async def t_schema(http, fx):
     expect(st == 400 and b.get("success") is False, "bad JSON: %s %s" % (st, b))
     st, b = await post(http, "/v2/extract", {"urls": [site("/")]})
     expect(st == 404 and b.get("success") is False and "/v2/scrape" in b["error"], "unknown endpoint: %s" % b)
-    async with http.get(API + "/") as r:
+    async with http.get(harness.API + "/") as r:
         root = await r.json()
         expect(r.status == 200 and root.get("status") == "healthy", "GET /: %s %s" % (r.status, root))
+        expect(root.get("version") == rynocrawl.__version__, "GET / version: %s" % root.get("version"))
     expect(not fx.seen, "a request that failed validation reached the site: %s" % fx.seen)
 
 
@@ -638,14 +501,16 @@ async def t_article(http, fx):
         "| A | B |",
         "snake_case_code()",
         "![picture](%s)" % site("/pic.png"),
+        # Hidden by the attribute and by an inline style, and tripping no rule: kept,
+        # as a collapsed answer is.
+        "Hidden injection text",
+        "Also hidden",
     ):
         expect(want in md, "markdown lacks %r:\n%s" % (want, md))
     for unwanted in (
         "Menu link",
         "Site logo",
         "cookies",
-        "Hidden injection",
-        "Also hidden",
         "Related links",
         "Footer text",
         "script text",
@@ -681,8 +546,8 @@ async def t_article(http, fx):
         "onlyMainContent false:\n%s" % d["markdown"],
     )
     expect(
-        "Hidden injection" not in d["markdown"] and "script text" not in d["markdown"],
-        "hidden or script text without onlyMainContent:\n%s" % d["markdown"],
+        "script text" not in d["markdown"],
+        "script text without onlyMainContent:\n%s" % d["markdown"],
     )
     links = d["links"]
     expect(
@@ -734,6 +599,189 @@ async def t_shapes(http, fx):
         and "Logo text" not in d["markdown"]
         and "Foot text" not in d["markdown"],
         "a page with no main:\n%s" % d["markdown"],
+    )
+
+
+def jpeg_size(data):
+    """(width, height) from a JPEG's frame header, or None."""
+    i = 2
+    while i + 9 <= len(data):
+        if data[i] != 0xFF:
+            return None
+        marker = data[i + 1]
+        if marker in (0xC0, 0xC1, 0xC2):
+            height, width = struct.unpack(">HH", data[i + 5 : i + 9])
+            return width, height
+        i += 2 + struct.unpack(">H", data[i + 2 : i + 4])[0]
+    return None
+
+
+def jpeg_of(d, what):
+    """The JPEG in a scrape's screenshot, checked to be a data: URL holding one."""
+    prefix = "data:image/jpeg;base64,"
+    shot = d.get("screenshot") or ""
+    expect(shot.startswith(prefix), "%s: the screenshot is not a JPEG data: URL: %r" % (what, shot[:80]))
+    data = base64.b64decode(shot[len(prefix) :])
+    expect(data[:2] == b"\xff\xd8" and jpeg_size(data), "%s: the screenshot is not a JPEG" % what)
+    return data
+
+
+async def t_screenshot_schema(http, fx):
+    async def refused(body, what, path="/v2/scrape"):
+        st, b = await post(http, path, {"url": site("/article"), **body})
+        expect(st == 400, "%s answered %s: %s" % (what, st, b))
+        return {tuple(d["path"]): d for d in b["details"]}
+
+    issues = await refused({"formats": ["screenshot", {"type": "screenshot"}]}, "two screenshots")
+    expect(
+        "only specify one screenshot" in issues[("formats", 1)]["message"] and len(issues) == 1,
+        "two screenshots: %s" % issues,
+    )
+    issues = await refused(
+        {"formats": [{"type": "screenshot", "quality": 0, "viewport": {"width": 8000}, "zoom": 2}]},
+        "bad screenshot options",
+    )
+    expect(
+        issues.get(("formats", 0, "quality"), {}).get("code") == "too_small"
+        and issues.get(("formats", 0, "viewport", "width"), {}).get("code") == "too_big"
+        and issues.get(("formats", 0, "viewport", "height"), {}).get("message") == "Required"
+        and issues.get(("formats", 0), {}).get("keys") == ["zoom"],
+        "bad screenshot options: %s" % issues,
+    )
+    issues = await refused(
+        {"scrapeOptions": {"formats": ["screenshot"]}}, "a crawl's screenshot", "/v2/crawl"
+    )
+    expect(
+        "/v2/scrape only" in issues.get(("scrapeOptions", "formats", 0), {}).get("message", ""),
+        "a crawl's screenshot: %s" % issues,
+    )
+
+
+async def t_screenshot(http, fx):
+    d = await scrape(http, site("/article"), formats=["markdown", "screenshot"])
+    shot = jpeg_of(d, "the window")
+    width, height = jpeg_size(shot)
+    expect(d["markdown"], "the markdown went missing: %s" % d)
+    expect(not d.get("warning"), "a plain screenshot warned: %s" % d.get("warning"))
+    expect(width >= 800 and height >= 400, "the window's screenshot is %dx%d" % (width, height))
+    print("info  the window is %dx%d" % (width, height), flush=True)
+
+    d = await scrape(http, site("/tall"), formats=[{"type": "screenshot", "fullPage": True}])
+    expect(set(d) == {"screenshot", "metadata"}, "only the screenshot was asked for: %s" % list(d))
+    full = jpeg_size(jpeg_of(d, "the full page"))
+    expect(full[0] == width and full[1] >= 6000, "the full page is %dx%d" % full)
+    old = loading.SCREENSHOT_MAX_HEIGHT
+    loading.SCREENSHOT_MAX_HEIGHT = 2000
+    try:
+        d = await scrape(http, site("/tall"), formats=["screenshot@fullPage"])
+    finally:
+        loading.SCREENSHOT_MAX_HEIGHT = old
+    cut = jpeg_size(jpeg_of(d, "the cut full page"))
+    expect(cut == (width, 2000), "the cut full page is %dx%d" % cut)
+    expect("cut at 2000 of the page's" in d.get("warning", ""), "the cut did not warn: %s" % d)
+
+    d = await scrape(
+        http, site("/article"), formats=[{"type": "screenshot", "viewport": {"width": 390, "height": 600}}]
+    )
+    expect(jpeg_size(jpeg_of(d, "a phone's viewport")) == (390, 600), "a 390x600 viewport")
+    expect(not d.get("warning"), "a viewport within the screen warned: %s" % d.get("warning"))
+    d = await scrape(
+        http, site("/article"), formats=[{"type": "screenshot", "viewport": {"width": 7680, "height": 4320}}]
+    )
+    big = jpeg_size(jpeg_of(d, "an 8K viewport"))
+    expect(big[0] < 7680 and big[1] < 4320, "an 8K viewport was not clamped: %dx%d" % big)
+    expect(
+        "the screenshot is %dx%d: the viewport asked for, 7680x4320, is larger than the browser's screen"
+        % big
+        in d.get("warning", ""),
+        "the clamp did not warn: %s" % d.get("warning"),
+    )
+
+
+async def t_screenshot_limits(http, fx):
+    low = jpeg_of(await scrape(http, site("/tall"), formats=[{"type": "screenshot", "quality": 5}]), "q5")
+    high = jpeg_of(await scrape(http, site("/tall"), formats=[{"type": "screenshot", "quality": 95}]), "q95")
+    expect(len(low) < len(high), "quality 5 is %d bytes and 95 is %d" % (len(low), len(high)))
+
+    old = loading.SCREENSHOT_MAX_BYTES
+    loading.SCREENSHOT_MAX_BYTES = 1000
+    try:
+        d = await scrape(http, site("/article"), formats=["markdown", "screenshot"])
+    finally:
+        loading.SCREENSHOT_MAX_BYTES = old
+    expect(
+        d["screenshot"] == "" and "no screenshot: it was" in d.get("warning", "") and d["markdown"],
+        "a screenshot over its byte cap: %s" % {k: d.get(k) for k in ("screenshot", "warning")},
+    )
+    d = await scrape(http, site("/inject.pdf"), formats=["markdown", "screenshot"])
+    expect(
+        d["screenshot"] == "" and "no screenshot: the response was a file" in d.get("warning", ""),
+        "a PDF's screenshot: %s" % {k: d.get(k) for k in ("screenshot", "warning")},
+    )
+
+    api.UNATTENDED_CALLERS = guard.networks("127.0.0.1/32")
+    try:
+        b = await scrape(http, site("/article"), want=403, formats=["markdown", "screenshot"])
+        d = await scrape(http, site("/article"), formats=["markdown"])
+    finally:
+        api.UNATTENDED_CALLERS = []
+    expect(b.get("code") == "SCREENSHOT_REFUSED", "an unattended caller's screenshot: %s" % b)
+    expect("screenshot" not in d, "an unattended caller's markdown carried a screenshot: %s" % list(d))
+    async with http.get(harness.API + "/") as r:
+        limits = (await r.json())["limits"]
+    expect(limits.get("shotS") == loading.SHOT_S, "GET / limits lack shotS: %s" % limits)
+
+
+async def t_refusal_lines(http, fx):
+    gate._logged.clear()
+    lines = []
+
+    class Catch(logging.Handler):
+        def emit(self, record):
+            if record.getMessage().startswith("api refused"):
+                lines.append(record.getMessage())
+
+    log = harness.service_log()
+    catch = Catch()
+    log.addHandler(catch)
+    api.UNATTENDED_CALLERS = guard.networks("127.0.0.1/32")
+    try:
+        # Twice in a row from one caller: one line, so a caller in a loop cannot fill the log.
+        for _ in range(2):
+            b = await scrape(http, site("/article"), want=403, formats=["screenshot"])
+            expect(b.get("code") == "SCREENSHOT_REFUSED", "an unattended caller's screenshot: %s" % b)
+        api.UNATTENDED_CALLERS = []
+        # A body error whose reply quotes what the caller sent.
+        st, b = await post(http, "/v2/crawl", {"url": site("/article"), "includePaths": ["(s3cret"]})
+        expect(st == 400 and "s3cret" in json.dumps(b), "a bad crawl pattern: %s %s" % (st, b))
+        st, b = await post(http, "/v1/scrape", {"url": site("/article")})
+        expect(st == 404, "a path the API does not answer: %s %s" % (st, b))
+        # The search limiter's 429 writes its own line, and only that one.
+        SEARX["mode"] = "limited"
+        st, b = await post(http, "/v2/search", {"query": "x"})
+        expect(st == 429, "the limiter's 429: %s %s" % (st, b))
+    finally:
+        SEARX["mode"] = "ok"
+        api.UNATTENDED_CALLERS = []
+        log.removeHandler(catch)
+    shots = [line for line in lines if "SCREENSHOT_REFUSED" in line]
+    expect(
+        len(shots) == 1
+        and shots[0].startswith("api refused POST /v2/scrape from 127.0.0.1: 403 SCREENSHOT_REFUSED"),
+        "two refused screenshots wrote: %s" % shots,
+    )
+    crawls = [line for line in lines if line.startswith("api refused POST /v2/crawl")]
+    expect(
+        len(crawls) == 1 and "includePaths.0" in crawls[0] and "s3cret" not in crawls[0],
+        "a bad pattern's line names the field and never the pattern: %s" % crawls,
+    )
+    expect(
+        any(line.startswith("api refused POST /v1/scrape from 127.0.0.1: 404") for line in lines),
+        "no line for a 404: %s" % lines,
+    )
+    expect(
+        not [line for line in lines if "SEARCH_RATE_LIMITED" in line],
+        "the limiter's 429 logged twice: %s" % lines,
     )
 
 
@@ -859,12 +907,12 @@ async def t_chrome(http, fx):
         "Share price 42",
         "4.8 average",
         "Price 199 dollars",
+        "Hidden in a tab",
     ):
         expect(want in md, "markdown lacks %r:\n%s" % (want, md))
     for unwanted in (
         "Most helpful",
         "Member list",
-        "Hidden in a tab",
         "Share on X",
         "Buy now ad",
         "Investor Relations",
@@ -1076,22 +1124,19 @@ async def t_hourly(http, fx):
 
 
 async def main():
-    global SITE_PORT, INSIDE_PORT, API
     fx, inner, searx = Fixture(site_handler), Fixture(inside_handler), Fixture(searx_handler)
     for f in (fx, inner, searx):
         await f.start()
-    SITE_PORT, INSIDE_PORT = fx.port, inner.port
+    harness.SITE_PORT, harness.INSIDE_PORT = fx.port, inner.port
     api.SEARXNG_URL = "http://127.0.0.1:%d" % searx.port
-    runner = web.AppRunner(api.api_app(), access_log=None)
-    await runner.setup()
-    tcp = web.TCPSite(runner, "127.0.0.1", 0)
-    await tcp.start()
-    API = "http://127.0.0.1:%d" % bound_port(tcp)
-    await browser.holder.ensure()
     tests = [
         ("the strict schema", t_schema),
         ("an article to markdown", t_article),
         ("JSON, 404, wrapped and plain pages", t_shapes),
+        ("the screenshot format's schema", t_screenshot_schema),
+        ("a screenshot of the window, the full page and a viewport", t_screenshot),
+        ("a screenshot's quality, caps and refusals", t_screenshot_limits),
+        ("a log line for each refusal", t_refusal_lines),
         ("PDFs", t_pdf),
         ("chrome by class, footers, tab panels", t_chrome),
         ("prompt injection: flagged, and cut for the unattended", t_injection),
@@ -1103,36 +1148,8 @@ async def main():
         ("a bot wall's cooldown", t_cooldown),
         ("the hourly cap", t_hourly),
     ]
-    failed = 0
-    only = os.environ.get("ONLY")
-    tests = [t for t in tests if not only or only in t[0]]
-    async with ClientSession() as http:
-        for name, test in tests:
-            started = time.monotonic()
-            try:
-                await test(http, fx)
-                print("ok    %s (%.1fs)" % (name, time.monotonic() - started), flush=True)
-            except Exception as exc:
-                failed += 1
-                print("FAIL  %s: %s" % (name, exc), flush=True)
-                if not isinstance(exc, Fail):
-                    traceback.print_exc()
-    await runner.cleanup()
-    await browser.holder.close()
-    if PUBLIC:
-        failed += 1
-        print(
-            "FAIL  a test asked for a public address, refused: %s" % ", ".join(sorted(set(PUBLIC))),
-            flush=True,
-        )
-    print("%d of %d failed" % (failed, len(tests)) if failed else "all %d passed" % len(tests))
-    return 1 if failed else 0
+    return await harness.run(tests, api.api_app(), fx)
 
 
 if __name__ == "__main__":
-    import logging
-
-    logging.basicConfig(
-        level=os.environ.get("LOG", "WARNING"), format="%(levelname)s %(message)s", stream=sys.stdout
-    )
-    sys.exit(asyncio.run(main()))
+    harness.main(main)

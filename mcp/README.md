@@ -16,11 +16,18 @@ allowlist.
 
 | Mode | Command | Requires |
 |---|---|---|
-| All tools | `server.py` | `RYNOCRAWL_API_URL`, `RYNOCRAWL_SESSION_URL`, `RYNOCRAWL_SESSION_PIN` |
+| All tools, token in the macOS keychain | `server.py` | `RYNOCRAWL_API_URL` |
+| All tools, token in a file | `server.py --token-file <path>` | `RYNOCRAWL_API_URL` |
 | Check the API after a change | `server.py --self-test` | `RYNOCRAWL_API_URL` |
 | Store the session token | `server.py --login` | `RYNOCRAWL_SESSION_TOKEN_REF` |
 | Browser only, token in a file | `server.py --browser-only --token-file <path>` | `RYNOCRAWL_SESSION_URL`, `RYNOCRAWL_SESSION_PIN` |
 | Browser only, behind a relay | `server.py --browser-only --relay http://127.0.0.1:<port>` | Nothing |
+
+The two all-tools modes offer the `browser_*` tools when
+`RYNOCRAWL_SESSION_URL` and `RYNOCRAWL_SESSION_PIN` are set, and only search,
+scrape, map and crawl when neither is. One without the other is refused at
+start. The keychain is macOS's. On any other system, give the token in a file
+with `--token-file`.
 
 ## Settings
 
@@ -29,23 +36,40 @@ setting exits with an error that names it. No addresses are built in.
 
 | Setting | Description |
 |---|---|
-| `RYNOCRAWL_API_URL` | The `/v2` API, for example `http://rynocrawl.example:3002` |
+| `RYNOCRAWL_API_URL` | The `/v2` API, for example `http://192.0.2.10:3002` |
 | `RYNOCRAWL_SESSION_URL` | The session API, for example `https://rynocrawl.example:3010` |
 | `RYNOCRAWL_SESSION_PIN` | The session key's pin: `sha256//` followed by 44 base64 characters |
 | `RYNOCRAWL_SESSION_TOKEN_REF` | The `op://` reference that `--login` reads the token from |
 | `RYNOCRAWL_KEYCHAIN_SERVICE` | The keychain service that holds the token. Defaults to `rynocrawl-session` |
 | `RYNOCRAWL_SECRET_VAULT` | The only 1Password vault that `browser_type_secret` may read |
+| `RYNOCRAWL_ORIGIN` | The name the client gives the service in each `/v2` request's `origin` field, for the service's logs. Defaults to `rynocrawl-mcp` |
 
-The session URL must use https, except for `127.0.0.1`, where plain http is
-allowed. The service's `--tls-pin` option prints the pin. If
-`RYNOCRAWL_SECRET_VAULT` is not set, `browser_type_secret` is not offered and
-the server notes this on stderr.
+- Name the API by its IP address. The service refuses a host name that is
+  not listed in its `API_HOSTS`.
+- The session URL must use https, except for `127.0.0.1`, where plain http is
+  allowed. The service's `--tls-pin` option prints the pin.
+- If `RYNOCRAWL_SECRET_VAULT` is not set, `browser_type_secret` is not offered
+  and the server notes this on stderr.
+- `RYNOCRAWL_ORIGIN` is up to 64 letters, digits, dots, hyphens and
+  underscores. The server and `--self-test` modes check it.
+
+## How long a call waits
+
+No wait in the client copies a service setting. The first scrape, map or crawl
+reads the service's limits from `GET /` ([API](../docs/api.md#get-)), and
+every later call waits by them: a scrape for its turn, twice its `timeout`, its
+`waitFor` and the rest of a load, a crawl for `CRAWL_MAX_S` and a map for
+`MAP_MAX_S`, each with 30 seconds to spare. A service that answers `GET /`
+without limits gets the defaults' waits, and is asked again on the next call.
+A session call waits for the service's `SESSION_ACTION_MAX_S` and 10 seconds,
+which every session reply carries. The first call of a process, before any
+reply, waits 150 seconds, enough at the service's default of 140.
 
 ## Adding it to Claude Code
 
 ```bash
 claude mcp add rynocrawl -s user \
-  -e RYNOCRAWL_API_URL=http://rynocrawl.example:3002 \
+  -e RYNOCRAWL_API_URL=http://192.0.2.10:3002 \
   -e RYNOCRAWL_SESSION_URL=https://rynocrawl.example:3010 \
   -e RYNOCRAWL_SESSION_PIN='sha256//...' \
   -e RYNOCRAWL_SECRET_VAULT=Private \
@@ -62,21 +86,37 @@ with `/mcp`.
 | Tool | Endpoint | Arguments |
 |---|---|---|
 | `search` | `POST /v2/search` | `query`, `limit` (5, at most 10) |
-| `scrape` | `POST /v2/scrape` | `url`, `formats` (`markdown`, `links`, `html`, `rawHtml`), `onlyMainContent`, `waitFor`, `timeout`, `maxChars` |
+| `scrape` | `POST /v2/scrape` | `url`, `formats` (`markdown`, `links`, `html`, `rawHtml`, `screenshot`), `onlyMainContent`, `waitFor`, `timeout`, `maxChars` |
 | `map` | `POST /v2/map` | `url`, `limit` (200), `search` |
-| `crawl` | `POST /v2/crawl` | `url`, `limit` (10, at most 10), `includePaths`, `excludePaths`, `maxDiscoveryDepth`, `maxChars` |
+| `crawl` | `POST /v2/crawl` | `url`, `limit` (10, at most 1000), `includePaths`, `excludePaths`, `maxDiscoveryDepth`, `maxChars` |
 
 - The client applies `maxChars` itself and never sends it to the service.
-- Every request includes `origin: "claude-code-mcp"`, which identifies it in
-  the service's logs.
+- Every request includes `origin`, set from `RYNOCRAWL_ORIGIN`, which
+  identifies it in the service's logs.
+- The client refuses a scrape whose `waitFor` is more than half its
+  `timeout`, before sending it. Without a `timeout`, it takes the API's
+  default, 30000.
 - An argument the tool does not list is refused by name. Dropping it silently
   could lead the model to trust a filter that was never applied.
 - Search operators such as `site:` and `filetype:pdf` go in the query.
-- Map reads the site's sitemaps with plain HTTP requests. If the site has no
-  sitemap, the service loads its start page in the browser and returns that
-  page's links.
+- Scrape's `screenshot` returns an image block, a JPEG of the top of the page
+  in the browser's window. The client offers the window only. A full page can
+  be many thousands of pixels tall, and a model's image input shrinks such an
+  image past reading or refuses it.
+- Map reads the site's `robots.txt` and sitemaps. If they give no URLs, the
+  service loads its start page and returns that page's links. Each of these
+  is a paced browser load from the shared address, as a scrape is: up to the
+  service's `MAP_MAX_LOADS`, 6 by default, on `robots.txt` and sitemaps, plus
+  the start page. The reply says how many loads the map spent.
 - When `search` is set, the client requests every URL and trims the list to
   `limit` itself, so the reply can report how many URLs matched.
+- The service loads at most its `CRAWL_MAX_PAGES` pages in a crawl, 10 by
+  default, and says so when it cuts `limit`. It stops a crawl at its
+  `CRAWL_MAX_S`, 5 minutes by default, and answers with the pages it has. The
+  crawl tool's description names both settings and their defaults.
+- `browser_wait` takes `ms` from 100 to 30000 with `text`, and up to 10000
+  without, as the service does. `browser_tabs` leaves the highest tab index to
+  the service, whose `SESSION_MAX_TABS` sets it.
 
 The server's instructions and every tool description carry the same rules.
 All page loads leave from one shared IP address, so the model is told to
@@ -98,14 +138,27 @@ sessions on the service and issue a token.
 | `browser_wait` | Waits for text to appear, or for a set time |
 | `browser_tabs` | Lists, selects or closes tabs |
 | `browser_screenshot` | Returns a JPEG of the current tab |
-| `browser_close` | Ends the session. `force` ends a session that another conversation opened |
+| `browser_close` | Ends this conversation's session. `force` ends a session this conversation opened and lost |
 
 - Every action returns a snapshot of the page, which the client trims to
   `maxChars`.
 - The server keeps the session ID in memory, so each conversation can drive
   only the session it opened.
-- The service allows one session per token, so conversations that share a
-  token take turns.
+- A token may have several sessions open at once, the service's
+  `SESSION_MAX_PER_CALLER`, 3 by default. Conversations that share a token
+  each have their own. An `account` is open in one session at a time.
+- When the token is at its limit, `browser_open` relays the service's list of
+  open sessions, with their ages and idle times. They belong to other
+  conversations, and each closes itself once idle for the service's
+  `SESSION_IDLE_S`.
+- The service's session replies carry its limits. The client words each idle
+  and lifetime message from the last limits it saw. Before the service has
+  answered, and in the tool descriptions, it names the service's defaults as
+  defaults: 5 minutes idle and 30 in all.
+- `browser_close` with `force` ends a session only when this conversation's
+  `browser_open` got no answer, the session started while that open was in
+  flight, and it is the token's only open session. A session another
+  conversation opened is never ended here.
 - The tool descriptions tell the model to submit a sign-up, post, purchase or
   message only when the user has asked for it. The service cannot enforce
   this.
@@ -124,16 +177,18 @@ service is answering in its place. Read the new pin from inside the service's
 container, never over the network:
 
 ```bash
-docker exec <container> python -I /app/service.py --tls-pin
+docker exec -u 10001 <container> python -I /app/service.py --tls-pin
 ```
 
 ### The token
 
 The server reads its token from the macOS keychain, under the service named in
 `RYNOCRAWL_KEYCHAIN_SERVICE` and the account `claude-code`. It never calls
-`op` for the token.
+`op` for the token. With `--token-file <path>`, it reads the token from that
+file at each call, so a rotation needs no restart. Keep the file 0600.
 
-To store the token, run this once on each machine. It makes one `op read`:
+To store the token in the keychain, run this once on each Mac. It makes one
+`op read`:
 
 ```bash
 RYNOCRAWL_SESSION_TOKEN_REF='op://<vault>/<item>/credential' \
@@ -149,15 +204,26 @@ op item get <uuid> --vault <RYNOCRAWL_SECRET_VAULT> --reveal --format json
 ```
 
 This may prompt for Touch ID, and the tool reports a timeout if the prompt is
-not answered. The client sends the service the value and the hosts of the
-item's websites. The service types the value only into an https page and
-frame on one of those hosts.
+not answered. The client sends the service the value, its kind and the hosts
+of the item's websites. The kind is `password` for a password or concealed
+field, `code` for a one-time code, and `text` for anything else. The service
+types the value only into an https page and frame on one of those hosts, and
+a password only into a password field
+([Browser sessions](../docs/browser-sessions.md#secrets) has the rules).
 
 - An item with no website cannot be typed anywhere.
 - A one-time code is taken from the field's `totp` key at the time of the
   read.
-- Every password or code typed in the session appears as `[secret]` in tool
-  results until the session closes. Both the client and the service mask it.
+- Every field but a username is typed concealed, and so is a username field
+  of the concealed type. A concealed value appears as `[secret]` in tool
+  results until the session closes. Both the client and the service mask it,
+  in every form a reply can carry it in: as typed, JSON and YAML escaped, form
+  encoded, and percent-encoded with each of the browser's safe sets, in upper
+  and lower case.
+- An item's notes, and any value of more than one line, are never typed.
+- The service types a secret at a person's pace and never pastes it. It
+  refuses a value longer than one action has time to type, and types
+  nothing. At the default `SESSION_ACTION_MAX_S` that is 333 characters.
 - The page snapshot includes field values, password fields among them, so a
   password must never be entered with `browser_type`.
 - The tool is not available in `--browser-only` mode or to a browse token.
@@ -222,10 +288,20 @@ The service performs its own DNS lookups. DNS rebinding and public pages that
 redirect to internal addresses can get past the client, and the service's
 guard stops them.
 
+## The service's front door
+
+The client sends `Content-Type: application/json` on every request, and never
+an `Origin` header. The service's gate refuses a request that names it by a
+host name it does not list (403 `HOST_REFUSED`), carries an `Origin` header
+(403 `ORIGIN_REFUSED`), or has another content type (415). The client reports
+each of these as a fault in the configuration between it and the service. It
+tells the model that the site is fine and not to retry. `--self-test` stops at
+the first such refusal, since every endpoint would be refused the same way.
+
 ## After a change to the API
 
 ```bash
-RYNOCRAWL_API_URL=http://rynocrawl.example:3002 python3 -I mcp/server.py --self-test
+RYNOCRAWL_API_URL=http://192.0.2.10:3002 python3 -I mcp/server.py --self-test
 ```
 
 The self-test sends each endpoint every field the client uses, together with
@@ -251,4 +327,6 @@ or the internet. They cover:
 - error handling
 - the internal-target guard
 - the TLS pin
-- the browser tools
+- the browser tools, with two client processes on one token
+- the masks, against every form of a typed secret
+- the service's front-door refusals

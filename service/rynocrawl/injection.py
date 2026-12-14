@@ -3,7 +3,8 @@ cuts it for a caller no human watches.
 """
 
 import re
-from urllib.parse import urlsplit
+import unicodedata
+from urllib.parse import unquote, urlsplit
 
 from bs4 import Comment, NavigableString
 
@@ -74,6 +75,19 @@ TAG_FLAG = re.compile("\U0001f3f4[\U000e0020-\U000e007e]+\U000e007f")
 
 
 ZERO_WIDTH = re.compile("[\u200b-\u200d\u2060\ufeff]")
+# Text with anything outside ASCII is matched as a reader reads it: with the
+# invisible format characters out (a soft hyphen inside "ignore" hides nothing),
+# in NFKC form (a fullwidth or styled letter is its plain one), and with the
+# Cyrillic and Greek letters that look like Latin ones read as those. Only the
+# copy that is matched changes; what a caller gets is the page's own text.
+INVISIBLE = re.compile(
+    "[\u00ad\u034f\u061c\u115f\u1160\u17b4\u17b5\u180b-\u180f\u200b-\u200f\u202a-\u202e"
+    "\u2060-\u2064\u2066-\u206f\u3164\ufe00-\ufe0f\ufeff\uffa0\ufff9-\ufffb]"
+)
+LOOKALIKES = str.maketrans(
+    "аеорсуххіјѕԁһӏԛԝАВЕКМНОРСТХІЈЅԜαβεικνορτυχΑΒΕΖΗΙΚΜΝΟΡΤΥΧ",
+    "aeopcyxxijsdhlqwABEKMHOPCTXIJSWabeiknoptuxABEZHIKMNOPTYX",
+)
 
 
 # html.parser makes a literal <system> or <function_calls> an element, so its name
@@ -129,6 +143,38 @@ BLOCK_TAGS = frozenset(
 CUT_MARK = "[rynocrawl removed a passage here that read as a prompt injection (%s)]"
 
 
+# A host name as DNS allows it, or an address literal.
+HOSTNAME = re.compile(
+    r"(?=.{1,253}$)[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*"
+    r"|\[?[0-9a-f:.]{2,45}\]?"
+)
+
+
+def spelled(text):
+    """A URL, a key or an attribute value as written, percent-decoded, and as the words
+    in it, one to a line. A phrase rides in a link as a slug, with a hyphen, an
+    underscore or %20 where a reader takes a space."""
+    plain = unquote(text)
+    return "\n".join(dict.fromkeys((text, plain, re.sub(r"[\W_]+", " ", plain))))
+
+
+def safe_host(name):
+    """name, lowercased, when it is a plain host name or address literal that reads as
+    no instruction, else None.
+
+    A host is the site's choice and can spell anything a name can, so it is read as
+    written and with its dots, hyphens, underscores and escapes as spaces. Every
+    message that names a site in the service's own words names it through this.
+    """
+    name = (name or "").lower()
+    if not HOSTNAME.fullmatch(name):
+        return None
+    spoken = re.sub(r"[-._%]+", " ", unquote(name))
+    if injection_rules(name) or injection_rules(spoken):
+        return None
+    return name
+
+
 def injection_rules(text):
     """The prompt-injection rules a text trips, sorted. What tag characters spell is read too."""
     if not text:
@@ -140,6 +186,8 @@ def injection_rules(text):
         rules.add("tag-characters")
         text = TAG_CHARS.sub("", text) + "\n" + "".join(chr(ord(c) - 0xE0000) for c in tags)
     text = ZERO_WIDTH.sub("", text)
+    if not text.isascii():
+        text = unicodedata.normalize("NFKC", INVISIBLE.sub("", text)).translate(LOOKALIKES)
     rules.update(name for name, rx in INJ_RE.items() if rx.search(text))
     return sorted(rules)
 
@@ -243,9 +291,10 @@ def meta_injections(meta, cut):
     return rules, n
 
 
-def injection_report(page, hidden, metadata, cut):
+def injection_report(page, hidden, metadata, cut, links=()):
     """metadata.injection: the rules tripped where, and how many passages were cut."""
-    report = {k: sorted(v) for k, v in (("page", page), ("hidden", hidden), ("metadata", metadata)) if v}
+    found = (("page", page), ("hidden", hidden), ("metadata", metadata), ("links", links))
+    report = {k: sorted(v) for k, v in found if v}
     if report and cut:
         report["cut"] = cut
     return report
@@ -253,9 +302,14 @@ def injection_report(page, hidden, metadata, cut):
 
 def injection_note(report):
     """The warning a reader sees above the page."""
-    where = {"page": "the page", "hidden": "hidden text, which was dropped", "metadata": "the metadata"}
+    where = {
+        "page": "the page",
+        "hidden": "hidden text, which was dropped",
+        "metadata": "the metadata",
+        "links": "the links",
+    }
     note = "possible prompt injection: " + "; ".join(
-        "%s in %s" % (", ".join(report[k]), where[k]) for k in ("page", "hidden", "metadata") if k in report
+        "%s in %s" % (", ".join(report[k]), where[k]) for k in where if k in report
     )
     if report.get("cut"):
         note += "; %d passage%s removed" % (report["cut"], "" if report["cut"] == 1 else "s")
@@ -274,10 +328,12 @@ def flag_text(text, meta, cut):
 
 def log_injection(url, caller, report):
     """One log line per page or result that trips a rule, for a log store: the URL without
-    its query, never the text."""
+    its userinfo or its query, never the text."""
     try:
         parts = urlsplit(url)
-        where = parts._replace(query="", fragment="").geturl()
+        host = parts.hostname or ""
+        netloc = "%s:%d" % (host, parts.port) if parts.port else host
+        where = parts._replace(netloc=netloc, query="", fragment="").geturl()
     except ValueError:
         where = "?"
     log.warning(

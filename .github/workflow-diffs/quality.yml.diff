@@ -1,0 +1,54 @@
+# How .github/workflows/quality.yml differs from .forgejo/workflows/quality.yml: the lines
+# a zero-context diff shows, without its @@ lines. The gate compares the two copies
+# with this. After a deliberate change to one copy, regenerate it:
+#   python3 .github/workflow-diffs/check.py --write
+-# Runs on any Forgejo runner that offers the docker label, its default: Docker
+-# per job, no Docker socket, and the internet. No step needs anything else.
+-# Each job names its image by digest, so the runner's own image is never used.
++# The GitHub Actions copy of .forgejo/workflows/quality.yml, which Forgejo runs.
++# The two differ only as .github/workflow-diffs/quality.yml.diff records: the
++# runner, the token's permissions and username, git's safe.directory, the
++# service job's source download, and the job token handed to install.sh for
++# `camoufox fetch`. The gate's copies check fails on any other difference.
++#
++# Runs on a GitHub-hosted Ubuntu runner, each job in a container named by
++# digest, so the runner's own image is never used. The workflow token can read
++# the repository and nothing else, and no step uses a secret.
++permissions:
++  contents: read
++
+-    runs-on: docker
++    runs-on: ubuntu-24.04
+-          auth="Authorization: Basic $(printf 'x:%s' "$TOKEN" | base64 -w0)"
++          auth="Authorization: Basic $(printf 'x-access-token:%s' "$TOKEN" | base64 -w0)"
++          # The runner owns the workspace and the job runs as the image's root,
++          # so git would refuse the checkout as another user's.
++          git config --global --add safe.directory "$PWD"
+-    runs-on: docker
++    runs-on: ubuntu-24.04
+-          auth="Authorization: Basic $(printf 'x:%s' "$TOKEN" | base64 -w0)"
++          auth="Authorization: Basic $(printf 'x-access-token:%s' "$TOKEN" | base64 -w0)"
++          # The runner owns the workspace and the job runs as the image's root,
++          # so git would refuse the checkout as another user's.
++          git config --global --add safe.directory "$PWD"
+-    runs-on: docker
++    runs-on: ubuntu-24.04
+-      # The image has no git, so the commit comes as Forgejo's archive of it,
++      # The image has no git, so the commit comes as GitHub's tarball of it,
+-          SERVER: ${{ github.server_url }}
++          API: ${{ github.api_url }}
+-          python3 -I - "${SERVER%/}/api/v1/repos/${REPO}/archive/${SHA}.tar.gz" /tmp/src.tgz <<'EOF'
++          python3 -I - "${API%/}/repos/${REPO}/tarball/${SHA}" /tmp/src.tgz <<'EOF'
+-          req = urllib.request.Request(sys.argv[1], headers={"Authorization": "token " + os.environ["TOKEN"]})
++          req = urllib.request.Request(sys.argv[1], headers={"Authorization": "Bearer " + os.environ["TOKEN"],
++                                                             "Accept": "application/vnd.github+json"})
+-      # install.sh is the change's code, run as root: the job's tokens are scrubbed.
++      # install.sh is the change's code, run as root: the job's tokens are
++      # scrubbed, all but one. Its `camoufox fetch` asks GitHub's API where the
++      # browser is, and GitHub-hosted runners share addresses, so an anonymous
++      # request often meets the API's rate limit. Camoufox reads GITHUB_TOKEN,
++      # so install.sh gets the job token, which can only read this public
++      # repository and expires with the job. The Forgejo copy needs none.
++        env:
++          FETCH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
++              -u FETCH_TOKEN GITHUB_TOKEN="$FETCH_TOKEN" \

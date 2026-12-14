@@ -1,10 +1,10 @@
 # Code quality and security checks on every push to main and every PR into it.
 #
 # The GitHub Actions copy of .forgejo/workflows/quality.yml, which Forgejo runs.
-# Keep the two in step: they differ only in the runner, the token's
-# permissions and username, git's safe.directory, the service job's source
-# download, and the job token handed to install.sh for `camoufox fetch`.
-# The image check below fails if their service jobs' images part.
+# The two differ only as .github/workflow-diffs/quality.yml.diff records: the
+# runner, the token's permissions and username, git's safe.directory, the
+# service job's source download, and the job token handed to install.sh for
+# `camoufox fetch`. The gate's copies check fails on any other difference.
 #
 # Runs on a GitHub-hosted Ubuntu runner, each job in a container named by
 # digest, so the runner's own image is never used. The workflow token can read
@@ -21,8 +21,11 @@
 #   mypy      no type error, against the service's own libraries
 #   hadolint  the Dockerfile passes at warning level
 #   osv       no known vulnerability the change adds to service/requirements.txt
+#             or uv.lock
 #   image     the service job runs on service/Dockerfile's base, digest and all,
-#             here and in .forgejo/workflows/quality.yml
+#             in both copies of this workflow
+#   copies    the two copies of each workflow, Forgejo's and GitHub's, differ
+#             only as .github/workflow-diffs/ records
 #   tests     the MCP client's tests pass
 # The weekly audit.yml reports every known vulnerability on main, new or not.
 #
@@ -301,10 +304,11 @@ jobs:
           (( rc == 0 )) && echo 0 > "$GATE/install.rc"
           exit 0
 
-      # No step before Type check runs code from the change's tree. Semgrep is
-      # Python, though, and so runs the .pth files of the packages uv.lock pins,
-      # which the change chooses: it runs with the job's tokens scrubbed. Every
-      # check records its own exit; the verdict reads them.
+      # Two checks here run code the change chooses, each with the job's tokens
+      # scrubbed: Semgrep, which is Python and so runs the .pth files of the
+      # packages uv.lock pins, and the copies check, a script in the tree. No
+      # other step before Type check does. Every check records its own exit;
+      # the verdict reads them.
       - name: Static checks
         env:
           # The open rules at a fixed commit, rather than the registry on every run.
@@ -322,7 +326,8 @@ jobs:
           skip() { echo "skipped: the change touches nothing it checks" > "$GATE/$1.txt"
                    touch "$GATE/$1.skipped"; echo "$1" >> "$GATE/skipped"; }
 
-          echo 2 | tee "$GATE/ruff.rc" "$GATE/format.rc" "$GATE/semgrep.rc" "$GATE/hadolint.rc" > "$GATE/image.rc"
+          echo 2 | tee "$GATE/ruff.rc" "$GATE/format.rc" "$GATE/semgrep.rc" "$GATE/hadolint.rc" "$GATE/image.rc" \
+            > "$GATE/copies.rc"
 
           # Each tool checks a file named to it even when the change's config
           # excludes it (exclude, extend-exclude, .semgrepignore). Named
@@ -372,6 +377,9 @@ jobs:
           #   dangerous-subprocess-use-audit  an audit rule, marking every
           #     subprocess call for review. Each is an argv list with no shell,
           #     and ruff's S603 and S607 accept them in pyproject.toml, with reasons
+          #   last-user-is-root  the image ends as root on purpose: its entrypoint
+          #     loads the egress rules, then drops to uid 10001 with no
+          #     capabilities before anything else runs (service/entrypoint.sh)
           #   raw-html-format  a Django rule: any name `request` is its source and
           #     only Django's escape clears it. The service answers only JSON,
           #     and what it found were the tests' fixture sites
@@ -389,6 +397,7 @@ jobs:
               --exclude-rule "$r.lang.maintainability.return-not-in-function" \
               --exclude-rule "$r.lang.security.audit.dangerous-subprocess-use-audit" \
               --exclude-rule "$r.django.security.injection.raw-html-format" \
+              --exclude-rule "tmp.rules.dockerfile.security.last-user-is-root" \
               --config /tmp/rules/python --config /tmp/rules/dockerfile "${all[@]}" \
               > "$GATE/semgrep.txt" 2>&1 || rc=$?
           else
@@ -436,11 +445,25 @@ jobs:
           done
           if (( ok && seen )); then echo 0; else echo 1; fi > "$GATE/image.rc"
 
-          cat "$GATE/ruff.txt" "$GATE/format.txt" "$GATE/semgrep.txt" "$GATE/hadolint.txt" "$GATE/image.txt"
+          # Every line where the two copies of a workflow differ is recorded in
+          # .github/workflow-diffs/, so a change made to one copy and not the
+          # other fails here. The script exits 1 for a difference and says so
+          # on its last line; any other end is a check that did not run.
+          rc=0
+          scrub python3 -I .github/workflow-diffs/check.py > "$GATE/copies.txt" 2>&1 || rc=$?
+          last="$(tail -n 1 "$GATE/copies.txt")"
+          if (( rc == 0 )) && [[ "$last" =~ ^the\ two\ copies\ of\ [0-9]+\ workflows\ differ\ only\ as\ recorded$ ]]; then rc=0
+          elif (( rc == 1 )) && [[ "$last" == "the workflow copies differ other than as recorded" ]]; then rc=1
+          else rc=2; fi
+          echo "$rc" > "$GATE/copies.rc"
+
+          cat "$GATE/ruff.txt" "$GATE/format.txt" "$GATE/semgrep.txt" "$GATE/hadolint.txt" "$GATE/image.txt" \
+            "$GATE/copies.txt"
           exit 0
 
-      # Only when the change touches the wheels: what it adds is judged here,
-      # what was already known is audit.yml's.
+      # Only when the change touches a lock file: what it adds is judged here,
+      # what was already known is audit.yml's. service/requirements.txt holds
+      # the service's wheels and uv.lock the CI tools.
       - name: Dependency audit
         env:
           OSV_VERSION: v2.7.1
@@ -448,35 +471,61 @@ jobs:
         run: |
           base="$(cat "$GATE/base")"
           : > "$GATE/osv.txt"; echo 2 > "$GATE/osv.rc"
-          if git diff --quiet "$base" HEAD -- service/requirements.txt; then
-            echo "service/requirements.txt unchanged" | tee "$GATE/osv.txt"; echo 0 > "$GATE/osv.rc"; exit 0
+          locks=()
+          git diff --quiet "$base" HEAD -- service/requirements.txt || locks+=(service/requirements.txt)
+          git diff --quiet "$base" HEAD -- uv.lock || locks+=(uv.lock)
+          if (( ${#locks[@]} == 0 )); then
+            echo "service/requirements.txt and uv.lock unchanged" | tee "$GATE/osv.txt"; echo 0 > "$GATE/osv.rc"; exit 0
           fi
           python3 -c 'import sys, urllib.request; urllib.request.urlretrieve(sys.argv[1], sys.argv[2])' \
             "https://github.com/google/osv-scanner/releases/download/${OSV_VERSION}/osv-scanner_linux_amd64" /tmp/osv \
             && echo "${OSV_SHA256}  /tmp/osv" | sha256sum -c --quiet - \
             || { echo "osv-scanner did not download or did not match its sha256" > "$GATE/osv.txt"; exit 0; }
           chmod +x /tmp/osv
-          git show "$base:service/requirements.txt" > /tmp/req-base.txt 2>/dev/null || : > /tmp/req-base.txt
+          # osv-scanner reads an osv-scanner.toml it finds beside the lock file it
+          # scans, so a change could add one there that accepts its own advisories.
+          # Both sides are scanned as copies under /tmp, with --config naming
+          # BASE's osv-scanner.toml. An advisory a change accepts counts from the
+          # next change on, once the acceptance is on main.
+          git show "$base:osv-scanner.toml" > /tmp/osv-config.toml 2>/dev/null || : > /tmp/osv-config.toml
           for side in base head; do
-            f=/tmp/req-base.txt; [[ $side == head ]] && f=service/requirements.txt
-            rc=0; /tmp/osv scan source --format json --lockfile "requirements.txt:$f" > "/tmp/osv-$side.json" 2>/dev/null || rc=$?
+            mkdir -p "/tmp/osv-$side"
+            echo '{"results": []}' > "/tmp/osv-$side.json"
+            args=()
+            for lock in "${locks[@]}"; do
+              copy="/tmp/osv-$side/${lock##*/}"
+              if [[ $side == base ]]; then
+                git show "$base:$lock" > "$copy" 2>/dev/null || { rm -f "$copy"; continue; }
+              else
+                cp "$lock" "$copy"
+              fi
+              case "$lock" in
+                *requirements.txt) args+=(--lockfile "requirements.txt:$copy") ;;
+                *) args+=(--lockfile "$copy") ;;
+              esac
+            done
+            (( ${#args[@]} )) || continue
+            rc=0; /tmp/osv scan source --format json --config /tmp/osv-config.toml "${args[@]}" \
+              > "/tmp/osv-$side.json" 2>/dev/null || rc=$?
             # 0 is clean, 1 is findings; anything else is the scanner failing.
             if (( rc > 1 )); then echo "osv-scanner failed on the $side side (exit $rc)" > "$GATE/osv.txt"; exit 0; fi
           done
           python3 -I - /tmp/osv-base.json /tmp/osv-head.json > "$GATE/osv.txt" <<'EOF'
-          import json, sys
+          import json, os, sys
           def found(path):
               out = {}
               for result in json.load(open(path)).get("results") or []:
+                  lock = os.path.basename((result.get("source") or {}).get("path") or "")
                   for pkg in result.get("packages") or []:
                       p = pkg["package"]
                       for v in pkg.get("vulnerabilities") or []:
-                          out[(p["name"], p["version"], v["id"])] = v.get("summary", "")
+                          out[(lock, p["name"], p["version"], v["id"])] = v.get("summary", "")
               return out
           base, head = found(sys.argv[1]), found(sys.argv[2])
-          for (name, version, vid), summary in sorted(head.items()):
-              if (name, vid) not in {(n, i) for n, _, i in base}:
-                  print(f"{name} {version} {vid} https://osv.dev/{vid} {summary}")
+          known = {(lock, name, vid) for lock, name, _, vid in base}
+          for (lock, name, version, vid), summary in sorted(head.items()):
+              if (lock, name, vid) not in known:
+                  print(f"{lock}: {name} {version} {vid} https://osv.dev/{vid} {summary}")
           EOF
           if [[ -s "$GATE/osv.txt" ]]; then echo 1 > "$GATE/osv.rc"; else echo 0 > "$GATE/osv.rc"; fi
           cat "$GATE/osv.txt"
@@ -513,10 +562,12 @@ jobs:
           scrub uv run --no-sync mypy --cache-dir /tmp/mypy-cache --python-executable /tmp/svc/bin/python \
             "${py[@]}" > "$GATE/mypy.txt" 2>&1 || rc=$?
           # mypy exits 1 for type errors and 2 for its own failures (a crash, a
-          # plugin it cannot load, a file it cannot parse), but 0 after an
+          # plugin it cannot load, a file it cannot parse). It exits 0 after an
           # option in its config it does not know or cannot read, which it
-          # reports and drops.
-          if grep -q '^pyproject\.toml: \[mypy' "$GATE/mypy.txt"; then rc=2
+          # reports and drops. It also exits 0, saying Success, when
+          # pyproject.toml is not TOML at all, and then checks with no config.
+          # Each of these is reported on a line that starts with pyproject.toml:.
+          if grep -q '^pyproject\.toml:' "$GATE/mypy.txt"; then rc=2
           elif (( rc == 0 )) && grep -qE '^Success: no issues found in [0-9]+ source files?$' "$GATE/mypy.txt"; then rc=0
           elif (( rc == 1 )) && grep -qE '^Found [0-9]+ errors? in [0-9]+ files? \(checked [0-9]+ source files?\)$' \
                  "$GATE/mypy.txt"; then rc=1
@@ -576,8 +627,9 @@ jobs:
           check semgrep  "semgrep: findings"
           check mypy     "mypy: type errors"
           check hadolint "hadolint: service/Dockerfile"
-          check osv      "osv: known vulnerabilities this change adds to service/requirements.txt"
+          check osv      "osv: known vulnerabilities this change adds to service/requirements.txt or uv.lock"
           check image    "image: the service job's container is not service/Dockerfile's base"
+          check copies   "copies: the workflow copies differ other than as .github/workflow-diffs/ records"
           check tests    "tests: mcp/test_server.py failed"
           if [[ -s "$GATE/skipped" ]]; then
             printf '### skipped\n\nThe change touches nothing these check: %s\n\n' \
@@ -596,8 +648,8 @@ jobs:
   #
   # A job cannot build an image (no Docker socket) and cannot drop its own
   # network (Docker's seccomp refuses unshare, user namespace or not). So the
-  # tests' rule, never a real site, is held by two things where the README's
-  # test command uses --network none:
+  # tests' rule, never a real site, is held by two things where tests/run.sh
+  # uses --network none:
   #   - once installed, nothing resolves but the four fixture names, which
   #     /etc/hosts puts on 127.0.0.1, and the step proves it before any test;
   #   - every page load goes through the service's Guard, and the tests refuse,
@@ -609,11 +661,20 @@ jobs:
     # Skipped unless the change touches the service, its tests or a workflow.
     if: ${{ !cancelled() && needs.changes.outputs.service != 'false' }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    # Install takes about a minute, and a test file from half a minute to five.
+    # Smoke, api_test.py and session_test.py take about 6 on GitHub's x86
+    # runners, little less than under Rosetta on a Mac: the time is the tests'
+    # own waits, which a faster runner does not shorten. 40 minutes leaves
+    # room for about ten files. Each file has 10 of its own, so a hung one is
+    # reported and the rest still run. The files run in one job: a matrix
+    # would rename the `service` check that main's branch rules require, and
+    # install once per part.
+    timeout-minutes: 40
     container:
       # service/Dockerfile's FROM; the gate's image check fails if they differ.
       image: python:3.13-slim-bookworm@sha256:a5a7017efc5969e00ae2b91c8eb0631049a569652aa4ffc4501769049ae45c72
-      # As camoufox-test.sh runs the tests, and as the Forgejo copy sets them.
+      # As tests/run.sh runs the tests. Forgejo's runner drops --shm-size from
+      # a workflow but keeps --tmpfs and --memory.
       options: --tmpfs /dev/shm:rw,nosuid,nodev,exec,size=1g --memory 2g
     defaults:
       run:
@@ -624,6 +685,15 @@ jobs:
       PIP_DISABLE_PIP_VERSION_CHECK: "1"
       PYTHONDONTWRITEBYTECODE: "1"
       PYTHONUNBUFFERED: "1"
+      # The image's entrypoint loads the egress rules before the service
+      # starts. This job runs the service without the entrypoint and cannot
+      # load rules (no NET_ADMIN), so the service's check that they hold is off.
+      EGRESS_RULES: "off"
+      # Test files this job does not run, by name. egress_test.py loads the
+      # egress rules into a container on an --internal Docker network, and a
+      # job has neither NET_ADMIN nor Docker. The Egress rules step parses the
+      # rules instead.
+      NOT_IN_CI: egress
     steps:
       # The image has no git, so the commit comes as GitHub's tarball of it,
       # the job token in a header only.
@@ -691,17 +761,83 @@ jobs:
           (( rc == 0 )) && echo 0 > "$GATE/seal.rc"
           exit 0
 
+      # service/entrypoint.sh builds the egress rules the image runs under.
+      # `entrypoint.sh --print-rules` prints them, changes nothing and exits 0,
+      # so it runs here as camoufox, twice: with SESSION_DENY_ADDRS empty, and
+      # with a v4 and a v6 entry, so an empty set is checked too. Every address
+      # is from a documentation range.
+      #
+      # A job has no NET_ADMIN, and Forgejo's runner drops --cap-add. Without
+      # it `nft -c` parses the rules, then fails at its first call to the
+      # kernel with "cache initialization failed: Operation not permitted".
+      # A syntax error is reported before that line and fails this check. A
+      # value only the kernel refuses, such as a /33 prefix, passes here:
+      # tests/egress_test.py loads the rules for real.
+      - name: Egress rules
+        run: |
+          echo 2 > "$GATE/nft.rc"
+          : > "$GATE/nft.txt"
+          if [[ ! -e service/entrypoint.sh ]]; then
+            echo "skipped: the commit has no service/entrypoint.sh" | tee "$GATE/nft.txt"
+            echo "nft: the commit has no service/entrypoint.sh" >> "$GATE/skipped"
+            echo 0 > "$GATE/nft.rc"; exit 0
+          fi
+          why=""
+          command -v nft > /dev/null || why="nft is not installed"
+          [[ "$(cat "$GATE/seal.rc")" == 0 ]] || why="the network is not sealed, and the change's code never runs with it open"
+          [[ "$(cat "$GATE/install.rc")" == 0 ]] || why="service/install.sh failed"
+          if [[ -n "$why" ]]; then echo "not run: $why" | tee "$GATE/nft.txt"; exit 0; fi
+          mkdir -p /tmp/nft-data && chown camoufox: /tmp/nft-data
+          rc=0
+          for deny in "" "198.51.100.7 2001:db8:7::/48"; do
+            say="SESSION_DENY_ADDRS=\"$deny\""
+            n=0
+            runuser -u camoufox -- env -u ACTIONS_RUNTIME_TOKEN -u ACTIONS_ID_TOKEN_REQUEST_TOKEN -u GITHUB_TOKEN -u GITEA_TOKEN -u FORGEJO_TOKEN \
+              HOME=/home/camoufox DATA_DIR=/tmp/nft-data SEARXNG_URL=http://192.0.2.10:8080 SESSION_DENY_ADDRS="$deny" \
+              service/entrypoint.sh --print-rules > "$GATE/rules.nft" 2> "$GATE/rules.err" || n=$?
+            if (( n != 0 )); then
+              { echo "$say: service/entrypoint.sh --print-rules exited $n"; cat "$GATE/rules.err"; } >> "$GATE/nft.txt"
+              rc=1; continue
+            fi
+            if ! grep -q '[^[:space:]]' "$GATE/rules.nft"; then
+              echo "$say: service/entrypoint.sh --print-rules printed nothing" >> "$GATE/nft.txt"
+              rc=1; continue
+            fi
+            echo "== the rules with $say"; cat -n "$GATE/rules.nft"
+            n=0; out="$(nft -c -f "$GATE/rules.nft" 2>&1)" || n=$?
+            if (( n == 0 )); then
+              echo "$say: nft -c accepted the rules, the kernel's check included" >> "$GATE/nft.txt"
+            elif [[ -n "$out" ]] && ! grep -qv '^netlink: Error: .*Operation not permitted$' <<< "$out"; then
+              echo "$say: nft parsed the rules; the kernel's check needs NET_ADMIN, which this job lacks" >> "$GATE/nft.txt"
+            else
+              { echo "$say: nft -c refused the rules"; echo "$out"; } >> "$GATE/nft.txt"
+              rc=1
+            fi
+          done
+          echo "$rc" > "$GATE/nft.rc"
+          cat "$GATE/nft.txt"
+          exit 0
+
       # As the image runs them: user camoufox, the code from the checkout.
-      # Each suite prints "all N passed" or "N of M failed" when it finishes;
-      # without either it did not finish.
+      # Every tests/*_test.py runs but those NOT_IN_CI names, each writing
+      # tests-<name>.rc and .txt. Each prints "all N passed" or "N of M
+      # failed" when it finishes; without either it did not finish. timeout
+      # stops one that runs past 10 minutes, and says so in its output.
       - name: Tests
         run: |
-          for t in smoke session api; do echo 2 > "$GATE/$t.rc"; done
+          shopt -s nullglob
+          suites=(smoke)
+          for f in tests/*_test.py; do
+            t="${f#tests/}"; t="${t%_test.py}"
+            if [[ " ${NOT_IN_CI:-} " == *" $t "* ]]; then echo "$f: named in NOT_IN_CI" >> "$GATE/skipped"; continue; fi
+            suites+=("tests-$t")
+          done
+          for t in "${suites[@]}"; do echo 2 > "$GATE/$t.rc"; done
           why=""
           [[ "$(cat "$GATE/install.rc")" == 0 ]] || why="service/install.sh failed"
           [[ "$(cat "$GATE/seal.rc")" == 0 ]] || why="the network is not sealed, and the tests never run with it open"
           if [[ -n "$why" ]]; then
-            for t in smoke session api; do echo "not run: $why" > "$GATE/$t.txt"; done
+            for t in "${suites[@]}"; do echo "not run: $why" > "$GATE/$t.txt"; done
             echo "not run: $why"; exit 0
           fi
           # runuser keeps the environment, so the job's tokens are scrubbed here.
@@ -719,18 +855,19 @@ jobs:
           sampler=$!
           # However the step ends: a child left holding its output open would hang it.
           trap 'kill "$sampler" 2>/dev/null' EXIT
-          rc=0; as_camoufox env DATA_DIR=/tmp/smoke python -I service/service.py --smoke \
+          rc=0; as_camoufox env DATA_DIR=/tmp/smoke timeout --verbose -k 30 600 python -I service/service.py --smoke \
             > "$GATE/smoke.txt" 2>&1 || rc=$?
           (( rc == 0 )) || rc=1
           echo "$rc" > "$GATE/smoke.rc"
           cat "$GATE/smoke.txt"
-          for t in session api; do
-            rc=0; as_camoufox python -I "tests/${t}_test.py" > "$GATE/$t.txt" 2>&1 || rc=$?
+          for t in "${suites[@]:1}"; do
+            f="tests/${t#tests-}_test.py"
+            rc=0; as_camoufox timeout --verbose -k 30 600 python -I "$f" > "$GATE/$t.txt" 2>&1 || rc=$?
             if (( rc != 0 )); then
               if grep -qE '^(all [0-9]+ passed|[0-9]+ of [0-9]+ failed)$' "$GATE/$t.txt"; then rc=1; else rc=2; fi
             fi
             echo "$rc" > "$GATE/$t.rc"
-            echo "== tests/${t}_test.py"; tail -n 40 "$GATE/$t.txt"
+            echo "== $f"; tail -n 40 "$GATE/$t.txt"
           done
           exit 0
 
@@ -756,9 +893,22 @@ jobs:
           }
           check install "install: service/install.sh failed on the image's base"
           check seal    "seal"
+          check nft     "nft: service/entrypoint.sh --print-rules failed, or nft refused the rules it printed"
           check smoke   "smoke: service.py --smoke failed"
-          check session "tests: tests/session_test.py failed"
-          check api     "tests: tests/api_test.py failed"
+          # The same files the Tests step ran.
+          shopt -s nullglob
+          suites=(tests/*_test.py)
+          if (( ${#suites[@]} == 0 )); then
+            echo "no tests/*_test.py in the checkout" > "$GATE/none.txt"
+            fail=1; section "tests: none found" "$GATE/none.txt"
+          fi
+          for f in "${suites[@]}"; do
+            t="${f#tests/}"; t="${t%_test.py}"
+            [[ " ${NOT_IN_CI:-} " == *" $t "* ]] || check "tests-$t" "tests: $f failed"
+          done
+          if [[ -s "$GATE/skipped" ]]; then
+            { printf '### skipped\n\n'; sort -u "$GATE/skipped" | sed 's/^/- /'; echo; } >> "$report"
+          fi
           # For sizing the runner, which runs this job beside its others.
           peak="$(cat "$GATE/anon.peak" 2>/dev/null)"
           if [[ "$peak" =~ ^[0-9]+$ ]]; then peak="$(( peak / 1048576 )) MiB"; else peak=unknown; fi
