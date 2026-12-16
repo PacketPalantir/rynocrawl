@@ -861,7 +861,9 @@ async def t_refund(http, fx):
         await browser.pages.acquire()
     try:
         pacer.expire(time.monotonic())
-        minute, hour = len(pacer.recent), len(pacer.hour)
+        # The slots taken before, by time. A count would not do: a load from the tests
+        # before can leave the minute while this one runs, and a count then falls.
+        minute, hour = set(pacer.recent), set(pacer.hour)
         with Outcomes() as seen, Queue(500):
             d = await within(30, scrape(http, site("/refund/refused")), "the page-slot refusal")
         expect(
@@ -869,8 +871,7 @@ async def t_refund(http, fx):
             "a load with no page slot: %s" % d["metadata"],
         )
         expect_outcomes(seen.lines, [{"site": "site.test", "result": "busy", "ms": "0", "via": "api"}])
-        pacer.expire(time.monotonic())
-        took = (len(pacer.recent) - minute, len(pacer.hour) - hour)
+        took = (len(set(pacer.recent) - minute), len(set(pacer.hour) - hour))
         expect(took == (0, 0), "a load that was never made kept %d minute and %d hour slots" % took)
         gap = pacer.site_next.get("site.test", 0) - time.monotonic()
         expect(gap <= 0, "a load that was never made left its site a gap of %.2fs" % gap)
