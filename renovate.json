@@ -6,6 +6,24 @@
   "pip_requirements": {
     "enabled": false
   },
+  "customManagers": [
+    {
+      "customType": "regex",
+      "description": "The Camoufox browser build in service/browser.lock, read against the releases of daijro/camoucat, where camoufox fetch downloads it. The camoufox package's browser-pin.json names daijro/camoufox, which GitHub redirects there. Its tags read v<Firefox version>-beta.<build>. Alpha builds are left out.",
+      "managerFilePatterns": [
+        "/^service/browser\\.lock$/"
+      ],
+      "matchStrings": [
+        "version=(?<version>\\S+)\\nbuild=(?<build>\\S+)"
+      ],
+      "depNameTemplate": "camoufox-browser",
+      "packageNameTemplate": "daijro/camoucat",
+      "datasourceTemplate": "github-releases",
+      "currentValueTemplate": "v{{{version}}}-{{{build}}}",
+      "versioningTemplate": "regex:^v(?<major>\\d+)\\.(?<minor>\\d+)(\\.(?<patch>\\d+))?-beta\\.(?<build>\\d+)$",
+      "autoReplaceStringTemplate": "version={{{replace '^v([^-]+)-.*$' '$1' newValue}}}\nbuild={{{replace '^v[^-]+-' '' newValue}}}"
+    }
+  ],
   "packageRules": [
     {
       "description": "The base image takes digest refreshes only, in service/Dockerfile and in quality.yml's service job, which runs on it. service/requirements.txt is locked to cp313 x86_64 wheels by hand, so a new CPython minor is a re-lock, not a PR.",
@@ -36,6 +54,21 @@
         "patch"
       ],
       "enabled": false
+    },
+    {
+      "description": "Every new beta build, whether or not its GitHub release is marked a prerelease. The PR moves version and build and leaves sha256, so install.sh's check fails on it by design. That red PR is the signal that a new build is out, and its title names the build.",
+      "matchManagers": [
+        "custom.regex"
+      ],
+      "matchDepNames": [
+        "camoufox-browser"
+      ],
+      "ignoreUnstable": false,
+      "commitMessageTopic": "the Camoufox browser build",
+      "commitMessageExtra": "to {{{newValue}}}",
+      "prBodyNotes": [
+        "This PR fails CI by design. `install.sh` installs the build that the camoufox package pins, and checks it against `browser.lock`. To take the build, move camoufox in `service/requirements.txt` to the release that pins it, re-lock, build the image, and write the sha256 `install.sh` prints into `browser.lock`, as `docs/development.md` describes under The browser build."
+      ]
     }
   ]
 }

@@ -1,5 +1,11 @@
-# Advisories accepted for service/requirements.txt, read by audit.yml.
-# Each expires: on its effectiveUntil date the audit fails again and it is
+# Advisories accepted for now. Every osv-scanner run in this repository reads
+# this file:
+#   quality.yml's gate     what a change adds to service/requirements.txt or
+#                          uv.lock, with this file as the change's base has it
+#   audit.yml              service/requirements.txt and uv.lock on main, weekly
+#   tests/image-check.sh   the built image's Debian and Python packages, in
+#                          image.yml and with --scan-only at a deployment
+# Each expires: on its effectiveUntil date the scans fail again and it is
 # looked at afresh. A new advisory is never covered by an old entry.
 
 # orjson 3.13.0, no fixed release when accepted (2026-12-11). It is

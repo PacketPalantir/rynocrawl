@@ -2,8 +2,12 @@ FROM python:3.13-slim-bookworm@sha256:f0fa218d5b06f9b9235024fa061cde2cb141f726de
 ENV PIP_DISABLE_PIP_VERSION_CHECK=1 PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
 # install.sh is also what CI's service job runs on this same base, so a change
 # to the runtime goes through the tests before it reaches an image.
+# `camoufox fetch` reads GITHUB_TOKEN. A build given the secret GITHUB_TOKEN
+# (docker build --secret id=GITHUB_TOKEN,env=...) passes it to this step
+# alone, and it is kept in no layer. Without the secret the variable is empty,
+# and the fetch goes unauthenticated.
 COPY requirements.txt install.sh browser.lock /app/
-RUN sh /app/install.sh /app/requirements.txt
+RUN --mount=type=secret,id=GITHUB_TOKEN,env=GITHUB_TOKEN sh /app/install.sh /app/requirements.txt
 COPY --chmod=0755 entrypoint.sh /app/entrypoint.sh
 COPY service.py worker_main.py /app/
 COPY rynocrawl /app/rynocrawl
