@@ -10,6 +10,7 @@ import os
 import random
 import re
 import string
+import threading
 import time
 from urllib.parse import quote, quote_plus, urlsplit
 
@@ -157,6 +158,34 @@ def one_line(text):
     return CONTROL.sub(" ", str(text))[:300]
 
 
+# How many snapshot lines are read for fields between two looks at whether the
+# reply still wants them.
+FIELD_LINES_STEP = 256
+
+
+def field_lines(text, stop):
+    """(a snapshot's lines, [(index, field_line)] for each that has one). Run in a thread:
+    it reads every line, and raises session_scan.Stopped once stop, an event, is set."""
+    lines = text.split("\n")
+    found = []
+    for i, raw in enumerate(lines):
+        if not i % FIELD_LINES_STEP and stop.is_set():
+            raise session_scan.Stopped
+        field = field_line(raw)
+        if field is not None:
+            found.append((i, field))
+    return lines, found
+
+
+def fields_masked(lines, wanted, hits):
+    """The snapshot with the value of each wanted line that is a hit as [secret]. Run in a
+    thread: wanted can be most of a long snapshot's lines."""
+    for (i, f), hit in zip(wanted, hits, strict=True):
+        if hit:
+            lines[i] = lines[i][: f[2]] + " [secret]"
+    return "\n".join(lines)
+
+
 def field_line(raw):
     """(role, ref, where the value starts) of a snapshot line that has a ref and a value, else None."""
     item = session_scan.ITEM.match(raw)
@@ -286,6 +315,29 @@ def account_path(caller, account):
     return os.path.join(DATA_DIR, "accounts", caller, account + ".json")
 
 
+# Contexts being closed that no session holds, each task kept until it is done.
+discarding: set[asyncio.Task] = set()
+
+
+async def discard(context):
+    """Close a context no session holds. One whose browser died is already gone."""
+    with contextlib.suppress(Exception):
+        await asyncio.wait_for(context.close(), ACTION_TIMEOUT_MS / 1000)
+
+
+def unwanted(making):
+    """A context was asked for by a session that no longer wants it: close it once it is made."""
+    if making.cancelled() or making.exception() is not None:
+        return
+    task = asyncio.ensure_future(discard(making.result()))
+    discarding.add(task)
+    task.add_done_callback(discarding.discard)
+
+
+class Halted(Exception):
+    """The navigation's action was stopped while it waited for its turn."""
+
+
 class Session:
     """One caller's browser context, its tabs, its Guard and what happened since the last reply."""
 
@@ -320,6 +372,7 @@ class Session:
         self.closing = set()  # tasks closing a tab over the limit, held until done
         self.flagged = None  # the last injection report logged, so a reread logs once
         self.until = None  # when the waits inside the action in hand must be over
+        self.halts = 0  # times halt() stopped the tabs' loading
 
     @property
     def tag(self):
@@ -396,20 +449,22 @@ class Session:
         held = await self.concealed_fields(page) if self.fields else []
         if not held:
             return text
-        lines = text.split("\n")
-        found = [(i, field_line(raw)) for i, raw in enumerate(lines)]
-        found = [(i, f) for i, f in found if f is not None]
-        # A field's line has a field's role, unless the page gave the field another.
-        wanted = [(i, f) for i, f in found if f[0] in FIELD_ROLES]
-        if any(own for _, _, _, own in held):
-            wanted += [(i, f) for i, f in found if f[0] not in FIELD_ROLES]
-        asked = wanted[:FIELD_LINES_MAX]
-        hits = await asyncio.gather(*(self.is_field(page, f[1], held) for _, f in asked))
-        hits = [*hits, *(f[0] in FIELD_ROLES for _, f in wanted[FIELD_LINES_MAX:])]
-        for (i, f), hit in zip(wanted, hits, strict=True):
-            if hit:
-                lines[i] = lines[i][: f[2]] + " [secret]"
-        return "\n".join(lines)
+        # Every line of the snapshot is read, which for a long one takes long
+        # enough to hold up every other caller: off the event loop, and stopped
+        # with the reply as the scan is. Only the questions to the page stay here.
+        stop = threading.Event()
+        try:
+            lines, found = await asyncio.to_thread(field_lines, text, stop)
+            # A field's line has a field's role, unless the page gave the field another.
+            wanted = [(i, f) for i, f in found if f[0] in FIELD_ROLES]
+            if any(own for _, _, _, own in held):
+                wanted += [(i, f) for i, f in found if f[0] not in FIELD_ROLES]
+            asked = wanted[:FIELD_LINES_MAX]
+            hits = await asyncio.gather(*(self.is_field(page, f[1], held) for _, f in asked))
+            hits = [*hits, *(f[0] in FIELD_ROLES for _, f in wanted[FIELD_LINES_MAX:])]
+            return await asyncio.to_thread(fields_masked, lines, wanted, hits)
+        finally:
+            stop.set()
 
     async def shows_secret(self, page):
         """Whether a secret typed in this session can be seen on page, in any frame."""
@@ -581,23 +636,8 @@ class Session:
                 )
                 await route.abort("blockedbyclient")
                 return
-            if main:
-                try:
-                    # The Pacer refuses at SESSION_QUEUE_MS itself; this is the backstop.
-                    await asyncio.wait_for(self.turn(request.url), SESSION_QUEUE_MS / 1000 + 2)
-                except TimeoutError:
-                    site = registrable_domain(request.url)
-                    log_outcome(site, "session", self.caller, SESSION_QUEUE_MS, "busy")
-                    busy_s = SESSION_QUEUE_MS // 1000
-                    self.refuse("%s was busy with other loads for %ds" % (named(site), busy_s))
-                    await route.abort("blockedbyclient")
-                    return
-                except Refused as exc:
-                    if isinstance(exc, Cooling):
-                        log_outcome(registrable_domain(request.url), "session", self.caller, 0, "cooling")
-                    self.refuse(str(exc))
-                    await route.abort("blockedbyclient")
-                    return
+            if main and not await self.in_turn(route, request):
+                return
             await route.continue_()
         except Exception as exc:
             # Never leave a request hanging, and never let one through unchecked.
@@ -613,21 +653,58 @@ class Session:
 
     # -- pacing and loading ----------------------------------------------------
 
+    async def in_turn(self, route, request):
+        """Wait for a main-frame navigation's turn at the Pacer. False when it gets none,
+        with the request aborted: the site was busy, cooling or rate limited, or the
+        navigation's action was stopped meanwhile."""
+        try:
+            # The Pacer refuses at SESSION_QUEUE_MS itself; this is the backstop.
+            await asyncio.wait_for(self.turn(request.url), SESSION_QUEUE_MS / 1000 + 2)
+        except TimeoutError:
+            site = registrable_domain(request.url)
+            log_outcome(site, "session", self.caller, SESSION_QUEUE_MS, "busy")
+            busy_s = SESSION_QUEUE_MS // 1000
+            self.refuse("%s was busy with other loads for %ds" % (named(site), busy_s))
+            await route.abort("blockedbyclient")
+            return False
+        except Refused as exc:
+            if isinstance(exc, Cooling):
+                log_outcome(registrable_domain(request.url), "session", self.caller, 0, "cooling")
+            self.refuse(str(exc))
+            await route.abort("blockedbyclient")
+            return False
+        except Halted:
+            # Its action was stopped and has been answered, so there is no
+            # one to tell. The page has mostly given the request up already.
+            host = token(urlsplit(request.url).hostname)
+            log.info("session %s: a load of %s was stopped before its turn", self.tag, host)
+            with contextlib.suppress(Exception):
+                await route.abort("aborted")
+            return False
+        return True
+
     async def turn(self, url):
         """A main-frame navigation waits its turn through the same Pacer as a scrape.
 
         The site's lock is held for the wait alone: the page loads after it. A
         refusal's outcome line is written here, but for a cooling site's, which
         on_route writes.
+
+        A navigation whose action was stopped while it waited is never sent. It
+        gives back what its turn took, as an API load that was never made does,
+        and raises Halted: no load is counted or logged.
         """
         site = registrable_domain(url)
+        halts = self.halts
         # A session waits SESSION_QUEUE_MS for its turn, so the Pacer refuses at
         # once a wait that would run past it, naming the reason.
         deadline = time.monotonic() + SESSION_QUEUE_MS / 1000
         self.waiting += 1
         try:
-            async with pacer.hold(site, deadline):
-                pass
+            async with pacer.hold(site, deadline) as took:
+                if self.halts != halts:
+                    pacer.refund(took)
+                    raise Halted
         except Refused as exc:
             if exc.kind != "cooling":
                 log_outcome(site, "session", self.caller, 0, exc.kind)
@@ -635,6 +712,7 @@ class Session:
         finally:
             self.waiting -= 1
         self.let_through = time.monotonic()
+        holder.session_loaded()
         log.info("session %s loads %s", self.tag, token(urlsplit(url).hostname))
 
     def mark(self):
@@ -733,6 +811,24 @@ class Session:
             return
         await self.after_load(page, paced=self.requested != before[0])
 
+    async def halt(self):
+        """Stop every tab's loading, as a person presses Stop: a navigation that has not
+        committed is given up, and so is whatever a page was still fetching. It raises
+        when a tab cannot be told. A navigation still waiting for its turn learns of it
+        from the count, in turn()."""
+        self.halts += 1
+        for page in list(self.tabs):
+            for attempt in (1, 2):
+                if page.is_closed():
+                    break
+                try:
+                    await page.evaluate("window.stop()")
+                    break
+                except Exception:  # the document went with a commit: stop the one that came
+                    if attempt == 2:
+                        raise
+                    await asyncio.sleep(0.2)
+
     def since_let_through(self):
         return (time.monotonic() - self.let_through) * 1000 if self.let_through else 0
 
@@ -758,12 +854,26 @@ class Session:
         elif url and not urls.refusal(url):
             jar = jar_path(registrable_domain(url))
             state = jar if os.path.exists(jar) else None
-        self.context = await browser.new_context(
-            proxy={"server": "socks5://127.0.0.1:%d" % self.guard.port},
-            service_workers="block",
-            accept_downloads=False,
-            storage_state=state,
+        making = asyncio.ensure_future(
+            browser.new_context(
+                proxy={"server": "socks5://127.0.0.1:%d" % self.guard.port},
+                service_workers="block",
+                accept_downloads=False,
+                storage_state=state,
+            )
         )
+        try:
+            context = await asyncio.shield(making)
+        except asyncio.CancelledError:
+            # The open was stopped. The browser makes the context all the same,
+            # and nothing else would ever close it.
+            making.add_done_callback(unwanted)
+            raise
+        if self.closed:
+            # Closed while the browser made it, when there was no context to close.
+            await discard(context)
+            raise ApiError(410, "the session was closed while it opened; open another")
+        self.context = context
         self.context.set_default_timeout(ACTION_TIMEOUT_MS)
         self.context.on("page", self.on_page)
         self.context.on("requestfailed", self.on_failed)
@@ -806,11 +916,28 @@ class Session:
         """What every reply carries. Every string the page controls goes through scrub.
         cut is set for a caller no human watches, and is this call's alone: two
         callers may read one session at once."""
+        # Taken before the first await: a note the page earns while the reply is
+        # put together is kept for the next one. A reply that is never finished
+        # gives its notes back.
+        if drain:
+            notes, self.notes = self.notes, []
+            unsaid, self.unsaid = self.unsaid, 0
+        else:
+            notes, unsaid = self.notes, self.unsaid
+        try:
+            return await self.reply(snapshot, list(notes), unsaid, cut)
+        except BaseException:
+            if drain:
+                self.notes[:0] = notes
+                self.unsaid += unsaid
+            raise
+
+    async def reply(self, snapshot, notes, unsaid, cut):
+        """state()'s reply, with the notes state() took for it."""
         page = self.current
         doc = self.docs.get(page) if page is not None else None
-        notes = list(self.notes)
-        if self.unsaid:
-            notes.append("%d more notes were left out" % self.unsaid)
+        if unsaid:
+            notes.append("%d more notes were left out" % unsaid)
         out = {
             "id": self.id,
             "mode": self.mode,
@@ -821,9 +948,6 @@ class Session:
             "tabs": len(self.tabs),
             "notes": notes,
         }
-        if drain:
-            self.notes = []
-            self.unsaid = 0
         if snapshot and page is not None:
             text = await self.snapshot(page)
             if len(text) > SNAPSHOT_MAX:
@@ -836,20 +960,28 @@ class Session:
                 text = kept
             out["snapshot"] = await self.mask_fields(page, text)
         # Masking and scanning a long snapshot take long enough to hold up every
-        # other caller, so they run off the event loop.
-        url, report = await asyncio.to_thread(self.cleaned, out, cut)
+        # other caller, so they run off the event loop. A thread cannot be
+        # cancelled: when this call is stopped, at its action's bound, the
+        # scan is told and ends at its next look at the rules.
+        stop = threading.Event()
+        try:
+            url, report = await asyncio.to_thread(self.cleaned, out, cut, stop)
+        finally:
+            stop.set()
         seen = (url, report) if report else None
         if seen and seen != self.flagged:
             session_scan.log_injection(self.tag, url, report)
         self.flagged = seen
         return out
 
-    def cleaned(self, out, cut):
+    def cleaned(self, out, cut, stop=None):
         """Mask the secrets in a reply, then flag what reads as a prompt injection in it and,
-        with cut, remove it. The page's address as masked, and the report or None."""
+        with cut, remove it. The page's address as masked, and the report or None.
+        The scan raises session_scan.Stopped once stop, an event, is set."""
         for key in ("url", "title", "snapshot"):
             if key in out:
                 out[key] = self.scrub(out[key])
         out["notes"] = [self.scrub(n) for n in out["notes"]]
         url = out["url"]
-        return url, session_scan.scan(out, cut)
+        with session_scan.stoppable(stop):
+            return url, session_scan.scan(out, cut)

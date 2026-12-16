@@ -17,7 +17,7 @@ from . import session_scan
 from .api import unattended
 from .base import ApiError, first_line, log, log_line, network_list, remote_ip, span, whole, write_json
 from .body import url_shape
-from .browser import sessions
+from .browser import holder, sessions
 from .gate import note
 from .loading import token
 from .session import (
@@ -215,6 +215,8 @@ async def close_session(s, why):
             await asyncio.wait_for(s.context.close(), STEP_S)
     await s.guard.close()
     log.info("session %s closed after %ds: %s", s.tag, time.monotonic() - s.opened, why)
+    # Its loads aged the browser, which could not be relaunched while it was open.
+    holder.session_closed()
     return saved
 
 
@@ -429,10 +431,17 @@ async def acted(s, name, body, caller, cut):
 
 async def stopped(s, name, limit, cut):
     """Answer for an action that ran past its bound. The session stays if its page still
-    answers; one that does not is closed, since nothing more can be done with it."""
+    answers; one that does not is closed, since nothing more can be done with it.
+
+    Stopping the action stops only this side of it: the browser goes on with a
+    load the action started. So the session's tabs are told to stop loading
+    before the session's lock is let go, or the page would move under the next
+    action, or under no action at all."""
     log.warning("session %s: %s was stopped after %ds", s.tag, name, limit)
     try:
-        state = await asyncio.wait_for(s.state(snapshot=False, cut=cut), STOPPED_S)
+        async with asyncio.timeout(STOPPED_S):
+            await s.halt()
+            state = await s.state(snapshot=False, cut=cut)
     except Exception:
         close_after(s, "its page stopped answering")
         raise ApiError(

@@ -497,7 +497,7 @@ async def t_kinds(http, fx):
 
             # A session's navigation is refused the same way, and counted the same way.
             pacer.site_next["site.test"] = time.monotonic() + 5
-            tab = types.SimpleNamespace(waiting=0, caller="agent", tag="agent/test", let_through=0.0)
+            tab = types.SimpleNamespace(waiting=0, caller="agent", tag="agent/test", let_through=0.0, halts=0)
             try:
                 await session.Session.turn(tab, site("/kinds/session"))  # type: ignore[arg-type]
                 raise harness.Fail("a session's navigation inside the gap was let through")

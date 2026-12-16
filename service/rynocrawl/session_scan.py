@@ -3,8 +3,12 @@ are the site's text, flagged like a scraped page and cut for a caller no human
 watches.
 """
 
+import bisect
+import contextlib
+import itertools
 import json
 import re
+import threading
 from urllib.parse import urlsplit
 
 from .base import log
@@ -39,6 +43,34 @@ WHERE = {
     "url": "the page's address",
     "notes": "a note from the page",
 }
+
+
+class Stopped(Exception):
+    """The scan's caller stopped waiting for it, so it stopped too."""
+
+
+# The scan runs in a thread, which nothing can cancel. Its caller sets the
+# event it gave stoppable() when it stops waiting, and the scan ends at its next
+# look at the rules.
+scanning = threading.local()
+
+
+@contextlib.contextmanager
+def stoppable(stop):
+    """While the block runs, a scan in this thread raises Stopped once stop is set."""
+    scanning.stop = stop
+    try:
+        yield
+    finally:
+        scanning.stop = None
+
+
+def rules_of(text):
+    """injection_rules, unless the scan's caller has gone."""
+    stop = getattr(scanning, "stop", None)
+    if stop is not None and stop.is_set():
+        raise Stopped
+    return injection_rules(text)
 
 
 def unquoted(text):
@@ -96,36 +128,101 @@ class Line:
         return self.head + kept + (":" if self.parent else "")
 
 
+def smallest(trips, a, b):
+    """The smallest run of two lines or more inside a..b-1 that still trips, as (a, b): the run
+    shortened from its end as far as it trips, then from its start. The run a..b-1 trips.
+
+    Each end is looked for from the short side, in steps that double, and then
+    by halving, so a phrase of three lines in a window of two hundred is found
+    by reading a few lines a few times."""
+    low, end = a + 2, a + 2
+    while end < b and not trips(a, end):
+        low, end = end + 1, min(b, a + 2 * (end - a))
+    while low < end:
+        mid = (low + end) // 2
+        if trips(a, mid):
+            end = mid
+        else:
+            low = mid + 1
+    high, start = end - 2, end - 2
+    while start > a and not trips(start, end):
+        high, start = start - 1, max(a, end - 2 * (end - start))
+    while start < high:
+        mid = (start + high + 1) // 2
+        if trips(mid, end):
+            start = mid
+        else:
+            high = mid - 1
+    return start, end
+
+
+def first_window(trips, end, lo, hi):
+    """The first of the lines lo..hi-1 whose window trips, or None. end(a) is where line a's
+    window ends, and the lines' windows trip when read together."""
+    if hi - lo == 1:
+        return lo
+    mid = (lo + hi) // 2
+    for part, stop in ((lo, mid), (mid, hi)):
+        found = first_window(trips, end, part, stop) if trips(part, end(stop - 1)) else None
+        if found is not None:
+            return found
+    return None
+
+
 def split_phrases(lines, hits):
     """Add to hits the lines a phrase is split across: one rule's match that no line holds alone,
-    as when a page breaks a sentence into elements."""
+    as when a page breaks a sentence into elements.
+
+    Each line starts a window: itself and the lines after it, at least one of
+    them, until they come to WINDOW characters. The first window that trips a
+    rule is shortened from each end to the smallest run that still trips, those
+    lines are hits, and the search goes on after them. Lines left that trip
+    only together, further apart than a window, are all hits.
+
+    No window is read alone until a run of lines that holds it has tripped. A
+    run that trips nothing holds no window that does: a rule that matches a
+    text matches it with more lines around it, which the first look at all the
+    lines together takes for granted too. So the windows are read a run at a
+    time, the run twice as long after each that trips nothing, and a run that
+    trips is halved down to its first window that does. A snapshot is read a few
+    times over. Reading every window alone, as 0.1.1 did, read it once for each
+    line in a window: 45 s for the longest snapshot of short lines, where this
+    takes 2.
+    """
     rest = [i for i, line in enumerate(lines) if i not in hits and line.text]
+    texts = [lines[i].text for i in rest]
+    n = len(rest)
 
-    def trips(idx):
-        return injection_rules(" ".join(lines[i].text for i in idx))
+    def trips(a, b):
+        return rules_of(" ".join(texts[a:b]))
 
-    if len(rest) < 2 or not trips(rest):
+    if n < 2 or not trips(0, n):
         return
-    a = 0
-    while a < len(rest) - 1:
-        b, size = a + 1, len(lines[rest[a]].text)
-        while b < len(rest) and (b == a + 1 or size < WINDOW):
-            size += len(lines[rest[b]].text) + 1
-            b += 1
-        if not trips(rest[a:b]):
-            a += 1
+    # before[k] is the length of the first k lines joined, with the space after each.
+    before = [0, *itertools.accumulate(len(t) + 1 for t in texts)]
+
+    def end(a):
+        """Where the window that starts at line a ends."""
+        return min(n, bisect.bisect_left(before, before[a] + 1 + WINDOW, a + 2))
+
+    a, step = 0, 1
+    while a < n - 1:
+        stop = min(n - 1, a + step)
+        if not trips(a, end(stop - 1)):
+            a, step = stop, step * 2
             continue
-        # The smallest run of lines that still trips: shorten it from each end.
-        while b - a > 2 and trips(rest[a : b - 1]):
-            b -= 1
-        while b - a > 2 and trips(rest[a + 1 : b]):
-            a += 1
-        rules = set(trips(rest[a:b]))
-        for i in rest[a:b]:
+        found = first_window(trips, end, a, stop)
+        if found is None:
+            # They trip together and no window does: the lines left at the end may.
+            a, step = stop, 1
+            continue
+        low, high = smallest(trips, found, end(found))
+        rules = set(trips(low, high))
+        for i in rest[low:high]:
             hits[i] = rules
-        a = b
+        a, step = high, 1
     left = [i for i in rest if i not in hits]
-    rules = set(trips(left))
+    rules = set(rules_of(" ".join(lines[i].text for i in left)))
     for i in left if rules else ():
         hits[i] = rules
 
@@ -136,7 +233,7 @@ def scan_snapshot(text, cut):
     lines = [Line(raw) for raw in text.split("\n")]
     hits: dict[int, set[str]] = {}
     for i, line in enumerate(lines):
-        rules = injection_rules(line.text)
+        rules = rules_of(line.text)
         if rules:
             hits[i] = set(rules)
     split_phrases(lines, hits)
@@ -171,13 +268,13 @@ def scan(out, cut):
             found["snapshot"] = rules
             out["snapshot"] = text
             removed += n
-    rules = injection_rules(out.get("title") or "")
+    rules = rules_of(out.get("title") or "")
     if rules:
         found["title"] = set(rules)
         if cut:
             out["title"] = CUT_MARK % ", ".join(rules)
             removed += 1
-    rules = injection_rules(spelled(out.get("url") or ""))
+    rules = rules_of(spelled(out.get("url") or ""))
     if rules:
         found["url"] = set(rules)
         if cut:
@@ -185,7 +282,7 @@ def scan(out, cut):
             removed += 1
     notes = []
     for note in out.get("notes") or []:
-        rules = injection_rules(note)
+        rules = rules_of(note)
         if rules:
             found.setdefault("notes", set()).update(rules)
         if rules and cut:
@@ -210,7 +307,7 @@ def scan_tabs(out, cut):
     removed = 0
     for tab in out.get("list") or []:
         for key, text in (("title", tab.get("title") or ""), ("url", spelled(tab.get("url") or ""))):
-            hit = injection_rules(text)
+            hit = rules_of(text)
             if hit:
                 found.setdefault(key, set()).update(hit)
             if hit and cut:

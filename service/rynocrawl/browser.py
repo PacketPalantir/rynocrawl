@@ -52,18 +52,42 @@ if not re.fullmatch(r"(?:preset|synthetic):(?:linux|macos|windows)", IDENTITY):
     )
 
 
+# The loads and lookups Firefox starts that no page asked for, each turned off:
+# a name looked up because a page links to it, and a connection opened to where
+# the browser guesses its user goes next, from what it has seen or from what is
+# typed in its address bar. No page can tell that they are off, and Camoufox
+# 0.5.9's browser leaves every one at Firefox's default, which is on.
+#
+# Two more stay as Camoufox leaves them, at Firefox's defaults, and they are
+# loads a page asks for: <link rel=prefetch> (network.prefetch-next) and <link
+# rel=preconnect> (network.http.speculative-parallel-limit). Camoufox keeps
+# them on because a page can see that they are off, in its own resource
+# timings, which tells it from a stock Firefox. A prefetch goes through the
+# session's or the load's Guard and its route like a page's image does, and
+# like an image it takes no turn at the Pacer.
+UNASKED = {
+    "network.dns.disablePrefetch": True,
+    "network.dns.disablePrefetchFromHTTPS": True,
+    "network.predictor.enabled": False,
+    "network.predictor.enable-prefetch": False,
+    "browser.urlbar.speculativeConnect.enabled": False,
+    "browser.places.speculativeConnect.enabled": False,
+}
+
+
 LAUNCH = {
     "headless": True,
     "humanize": True,
     "locale": os.environ.get("CAMOUFOX_LOCALE", "").strip() or "en-US",
     "config": {"timezone": os.environ.get("CAMOUFOX_TIMEZONE", "").strip() or "America/New_York"},
     "block_images": flag("BLOCK_IMAGES", False),
-    # Both act only on a context behind a proxy. Every context that loads a site
-    # has one, since each session and each API load goes through its own Guard.
-    # Without them Firefox sends localhost and WebRTC around the Guard.
     "firefox_user_prefs": {
+        # Both act only on a context behind a proxy. Every context that loads a site
+        # has one, since each session and each API load goes through its own Guard.
+        # Without them Firefox sends localhost and WebRTC around the Guard.
         "network.proxy.allow_hijacking_localhost": True,
         "media.peerconnection.ice.proxy_only_if_behind_proxy": True,
+        **UNASKED,
     },
 }
 
@@ -195,12 +219,14 @@ class BrowserHolder:
     """One browser, a fresh context per scrape, relaunched when it dies or ages out.
 
     The browser is relaunched after RECYCLE_AFTER pages, which returns what the
-    process has gathered. A preset identity (CAMOUFOX_IDENTITY=preset:<os>) is
+    process has gathered. A page a session loads counts as one, like a scrape's.
+    A preset identity (CAMOUFOX_IDENTITY=preset:<os>) is
     read back from its file at every launch, so sites see the same machine
     after a relaunch. Only a synthetic identity is drawn again.
 
-    The age check runs when a load starts (begin) and when one ends (end), and
-    relaunches only while no load and no session has a page open.
+    The age check runs when a load starts (begin), when one ends (end) and when
+    a session closes (session_closed), and relaunches only while no load and no
+    session has a page open.
 
     A relaunch is a task of its own, so a caller that stops waiting for it,
     its request out of time or its client gone, leaves it running for the next
@@ -275,6 +301,19 @@ class BrowserHolder:
         """A load begun with begin() is over. Relaunches an aged browser, in the
         background, if that was the last page open."""
         self.active -= 1
+        self._retire()
+
+    def session_loaded(self):
+        """A session loaded a page, which ages the browser as a scrape's load does. The
+        session is not counted as an open load: stale() reads the list of sessions."""
+        self.served += 1
+
+    def session_closed(self):
+        """A session has closed. Relaunches an aged browser, in the background, if no
+        other session is open and no load is."""
+        self._retire()
+
+    def _retire(self):
         if self.stale() and (self.recycling is None or self.recycling.done()):
             self.recycling = asyncio.create_task(self._recycle())
 
