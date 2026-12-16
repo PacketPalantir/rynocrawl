@@ -229,10 +229,15 @@ def secret_forms(value):
 #
 # What a browse-only session may still send something other than a GET to: a bot
 # wall's challenge answer, which acts on no site. host matches the host and its
-# subdomains, * any host; /path is a prefix. Others (Akamai posts to an
-# obfuscated first-party path) are added as a browse session is found stuck.
+# subdomains, * the site of the page that sends it; /path is a prefix. Others
+# (Akamai posts to an obfuscated first-party path) are added as a browse session
+# is found stuck.
+#
+# The rule reads the request as the page sent it. A 307 or 308 answer sends the
+# same method and body on to wherever it names, and no route handler is asked
+# about a redirect, so a site can pass its own challenge answer on to another.
 CHALLENGE_POSTS = (
-    "*/cdn-cgi/challenge-platform/",  # Cloudflare, under any site it fronts
+    "*/cdn-cgi/challenge-platform/",  # Cloudflare, under the page's own site
     "challenges.cloudflare.com",  # Turnstile
     "captcha-delivery.com",
     "datadome.co",
@@ -244,21 +249,36 @@ CHALLENGE_POSTS = (
 )
 
 
-def challenge_post(url):
-    """Whether a request to url is a bot wall's challenge answer, which a browse session may send."""
+def challenge_post(url, page_url):
+    """Whether a request to url, from the page at page_url, is a bot wall's challenge
+    answer, which a browse session may send."""
     try:
         parts = urlsplit(url)
+        own = registrable_domain(url)
+        own = bool(own) and own == registrable_domain(page_url)
     except ValueError:
         return False
     host = (parts.hostname or "").lower().rstrip(".")
     path = parts.path or "/"
     for rule in CHALLENGE_POSTS:
         where, _, prefix = rule.partition("/")
-        if where not in ("*", host) and not host.endswith("." + where):
+        if where == "*":
+            if not own:
+                continue
+        elif where != host and not host.endswith("." + where):
             continue
         if path.startswith("/" + prefix):
             return True
     return False
+
+
+def sender(request):
+    """The URL of the page a request came from, or "" when Playwright cannot name it."""
+    try:
+        return request.frame.page.url
+    except Exception:
+        # A new tab's first request has no frame yet, and so no page to name.
+        return ""
 
 
 def account_path(caller, account):
@@ -541,7 +561,7 @@ class Session:
             if (
                 self.mode == "browse"
                 and request.method not in READ_METHODS
-                and not challenge_post(request.url)
+                and not challenge_post(request.url, sender(request))
             ):
                 self.refuse(
                     "%s %s to %s: this caller's token browses only"

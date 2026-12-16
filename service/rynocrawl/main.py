@@ -18,7 +18,7 @@ from aiohttp import web
 from camoufox.async_api import AsyncCamoufox
 
 from . import __version__, egress, guard, watchdog
-from .base import DATA_DIR, first_line, log
+from .base import DATA_DIR, first_line, log, private_jars
 from .browser import holder, launch_options, sessions
 from .session_port import SESSION_CALLERS, SESSION_PORT, close_session, reap, session_app
 from .tls import tls_context, tls_pin
@@ -38,6 +38,7 @@ running: dict[str, Any] = {}
 
 async def on_startup():
     os.makedirs(os.path.join(DATA_DIR, "sites"), exist_ok=True)
+    private_jars()
     await holder.ensure()
     if SESSION_PORT:
         runner = web.AppRunner(session_app(), access_log=None)

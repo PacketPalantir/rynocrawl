@@ -6,11 +6,13 @@ them, and tests/run.sh runs this file.
 
 import asyncio
 import base64
+import contextlib
 import hashlib
 import json
 import logging
 import os
 import re
+import socket
 import ssl
 import subprocess
 import sys
@@ -113,6 +115,26 @@ async def site_handler(fx, request):
     if path == "/submitted" and request.method == "POST":
         fx.posts.append(dict(await request.post()))
         return html("<title>Thanks</title><p>Thanks</p>")
+    if path == "/hop":
+        # A page whose form and whose script POST a challenge answer that the site
+        # answers with a 307 to another site, and whose script POSTs one to
+        # another site outright.
+        return html(
+            "<title>Hop</title><p id='s'>idle</p>"
+            "<form method='post' action='/cdn-cgi/challenge-platform/hop'>"
+            "<input type='hidden' name='x' value='1'><button type='submit'>Answer</button></form>"
+            "<button onclick=\"send('/cdn-cgi/challenge-platform/hop', 'Hopped')\">Fetch</button>"
+            "<button onclick=\"send('%s', 'Crossed')\">Cross</button><script>"
+            "function send(url, done) {"
+            " fetch(url, {method: 'POST', body: 'x=1'})"
+            "  .then(function (r) { document.getElementById('s').textContent = done + ' ' + r.status; })"
+            "  .catch(function () { document.getElementById('s').textContent = done + ' refused'; }); }"
+            "</script>" % site("/cdn-cgi/challenge-platform/answer", "other.test")
+        )
+    if path == "/cdn-cgi/challenge-platform/hop":
+        raise web.HTTPTemporaryRedirect(site("/landed", "other.test"))
+    if path == "/landed":
+        return html("<title>Landed</title><p>landed</p>", headers={"Access-Control-Allow-Origin": "*"})
     if path.startswith(("/api/", "/cdn-cgi/")):
         if request.method == "POST":
             fx.script_posts.append(path)
@@ -181,6 +203,21 @@ async def act(http, name, sid, token="agent-token", want=200, **body):
 async def close(http, sid, token="agent-token"):
     st, b = await call(http, "/session/close", {"id": sid}, token)
     return b
+
+
+@contextlib.contextmanager
+def resolving(*hosts):
+    """More names for the fixture site while the block runs: each resolves to 127.0.0.1."""
+    real = socket.getaddrinfo
+
+    def lookup(host, *args, **kwargs):
+        return real("127.0.0.1" if host in hosts else host, *args, **kwargs)
+
+    socket.getaddrinfo = lookup
+    try:
+        yield
+    finally:
+        socket.getaddrinfo = real
 
 
 # -- the tests --------------------------------------------------------------------
@@ -315,17 +352,59 @@ async def t_script_browse(http, fx):
         expect(b["url"] == site("/app"), "the page moved: %s" % b["url"])
     finally:
         await close(http, sid, "scout-token")
-    for url, want in [
-        ("https://challenges.cloudflare.com/turnstile/v0/x", True),
-        ("https://geo.captcha-delivery.com/captcha/check", True),
-        ("https://www.google.com/recaptcha/api2/reload", True),
-        ("https://shop.example/cdn-cgi/challenge-platform/h/b/flow", True),
-        ("https://www.google.com/search", False),
-        ("https://evilcaptcha-delivery.com/", False),
-        ("https://shop.example/api/cdn-cgi/challenge-platform/", False),
-        ("https://shop.example/cart", False),
+
+
+async def t_challenge_post(http, fx):
+    """A challenge answer goes to the page's own site alone. This also prints what
+    reaches another site when the answer's own site sends the POST on with a 307."""
+
+    def arrived(since, path):
+        return [m for _, m, h, p in fx.seen[since:] if h == "other.test" and p == path]
+
+    b = await opened(http, {"url": site("/hop")}, token="scout-token")
+    sid = b["id"]
+    try:
+        snap = b["snapshot"]
+        since = len(fx.seen)
+        await act(http, "click", sid, "scout-token", ref=ref(snap, "button", "Cross"))
+        b = await act(http, "wait", sid, "scout-token", text="Crossed", ms=5000)
+        crossed, said = arrived(since, "/cdn-cgi/challenge-platform/answer"), b["snapshot"] or ""
+        since = len(fx.seen)
+        await act(http, "click", sid, "scout-token", ref=ref(snap, "button", "Fetch"))
+        b = await act(http, "wait", sid, "scout-token", text="Hopped", ms=5000)
+        print(
+            "info  a script's challenge POST answered 307 to another site arrives there as %s"
+            % (arrived(since, "/landed") or "nothing"),
+            flush=True,
+        )
+        since = len(fx.seen)
+        b = await act(http, "click", sid, "scout-token", ref=ref(snap, "button", "Answer"))
+        print(
+            "info  a form's challenge POST answered 307 to another site arrives there as %s, at %s"
+            % (arrived(since, "/landed") or "nothing", b["url"]),
+            flush=True,
+        )
+    finally:
+        await close(http, sid, "scout-token")
+    expect(
+        "POST" not in crossed and "Crossed refused" in said,
+        "a browse session POSTed a challenge answer to another site: %s, %s" % (crossed, said),
+    )
+    for url, page, want in [
+        ("https://shop.example/cdn-cgi/challenge-platform/h/b/flow", "https://shop.example/cart", True),
+        ("https://shop.example/cdn-cgi/challenge-platform/h/b/flow", "https://www.shop.example/", True),
+        ("https://shop.example/cdn-cgi/challenge-platform/h/b/flow", "https://other.example/", False),
+        ("https://shop.example/cdn-cgi/challenge-platform/h/b/flow", "about:blank", False),
+        ("https://challenges.cloudflare.com/turnstile/v0/x", "https://other.example/", True),
+        ("https://geo.captcha-delivery.com/captcha/check", "https://other.example/", True),
+        ("https://www.google.com/recaptcha/api2/reload", "https://other.example/", True),
+        ("https://www.google.com/search", "https://www.google.com/", False),
+        ("https://evilcaptcha-delivery.com/", "https://evilcaptcha-delivery.com/", False),
+        ("https://shop.example/api/cdn-cgi/challenge-platform/", "https://shop.example/", False),
+        ("https://shop.example/cart", "https://shop.example/", False),
     ]:
-        expect(session.challenge_post(url) == want, "challenge_post(%s) is not %s" % (url, want))
+        got = session.challenge_post(url, page)
+        expect(got == want, "challenge_post(%s) from %s is not %s" % (url, page, want))
 
 
 async def t_script_act(http, fx):
@@ -637,6 +716,40 @@ async def secret_in_frames(http, sid):
     expect("the page" in b["error"], b)
 
 
+async def secret_hosts(http, sid):
+    """Only on one of the item's hosts, www. aside: a subdomain of one is refused, and
+    the refusal names the host to add to the item."""
+    with resolving("login.site.test", "www.site.test"):
+        b = await act(http, "navigate", sid, url=site("/login", "login.site.test"))
+        pw = ref(b["snapshot"], "textbox", "Password")
+        for hosts in (["site.test"], ["www.site.test"]):
+            b = await act(http, "type_secret", sid, want=403, ref=pw, text=SECRET, sites=hosts)
+            expect("add login.site.test to the item" in b["error"], b)
+        expect(await field_value(sid, "pass") == "", "a secret was typed on a subdomain of the item's host")
+        await act(http, "type_secret", sid, ref=pw, text=SECRET, sites=["site.test", "login.site.test"])
+        expect(await field_value(sid, "pass") == SECRET, "the secret was not typed on the item's own host")
+        # The item's host with www. added is the same login.
+        b = await act(http, "navigate", sid, url=site("/login", "www.site.test"))
+        pw = ref(b["snapshot"], "textbox", "Password")
+        await act(http, "type_secret", sid, ref=pw, text=SECRET, sites=["site.test"])
+        expect(
+            await field_value(sid, "pass") == SECRET, "the secret was not typed at www. of the item's host"
+        )
+
+    for url, hosts, want in [
+        ("https://shop.example/login", ["shop.example"], True),
+        ("https://www.shop.example/login", ["shop.example"], True),
+        ("https://shop.example/login", ["www.shop.example"], True),
+        ("https://www.login.shop.example/", ["other.example", "login.shop.example"], True),
+        ("https://login.shop.example/", ["shop.example"], False),
+        ("https://login.shop.example/", ["www.shop.example"], False),
+        ("https://www.www.shop.example/", ["shop.example"], False),
+        ("https://shop.example/", ["login.shop.example"], False),
+    ]:
+        got = actions.secret_site(url, hosts)
+        expect(got == want, "secret_site(%s, %s) is not %s" % (url, hosts, want))
+
+
 async def t_secret(http, fx):
     """type_secret: only an act token, only the item's site over https, and never sent back."""
     logged = []
@@ -674,6 +787,7 @@ async def t_secret(http, fx):
             await secret_typed(http, fx, sid, snap, pw)
             await secret_in_urls(http, sid)
             await secret_in_frames(http, sid)
+            await secret_hosts(http, sid)
         finally:
             await close(http, sid)
         leaked = [m for m in logged if SECRET in m or quote_plus(SECRET) in m]
@@ -760,6 +874,7 @@ async def main():
         ("a form, act", t_form_act),
         ("a form, browse only", t_form_browse),
         ("a script's POST, browse only", t_script_browse),
+        ("a challenge answer, browse only", t_challenge_post),
         ("a script's POST, act", t_script_act),
         ("tabs", t_tabs),
         ("scroll, press, wait, screenshot, refs", t_actions),

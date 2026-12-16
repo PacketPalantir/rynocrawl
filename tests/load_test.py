@@ -10,6 +10,7 @@ import json
 import logging
 import os
 import re
+import stat
 import sys
 import time
 import types
@@ -308,6 +309,41 @@ async def t_robots(http, fx):
     )
     d = await scrape(http, site("/pages", "other.test"))
     expect(d["metadata"]["statusCode"] == 200, "a page after a blocked robots.txt: %s" % d["metadata"])
+
+
+def mode(path):
+    return stat.S_IMODE(os.stat(path).st_mode)
+
+
+async def t_jar_modes(http, fx):
+    """A jar is its user's alone to read, and so is one that an earlier version wrote,
+    once the pass at start has run."""
+    await scrape(http, site("/jar"))
+    jar = browser.jar_path("site.test")
+    expect(mode(jar) == 0o600, "a load wrote its jar with mode %o" % mode(jar))
+    old, account = browser.jar_path("old.test"), session.account_path("agent", "old")
+    folders = [os.path.dirname(old), os.path.dirname(account)]
+    # Both directories have the default mode: the harness made the first.
+    os.makedirs(folders[1])
+    try:
+        # A temp file that a stopped write left behind keeps its own mode.
+        for path in (old + ".tmp", account):
+            with open(path, "w", encoding="utf-8") as f:
+                f.write("{}")
+            os.chmod(path, 0o644)
+        base.write_json(old, {"cookies": []})
+        expect(mode(old) == 0o600, "a jar written over an old temp file has mode %o" % mode(old))
+        os.chmod(old, 0o644)
+        base.private_jars()
+        for path in (old, account):
+            expect(mode(path) == 0o600, "the pass at start left %s with mode %o" % (path, mode(path)))
+        for folder in folders:
+            expect(mode(folder) == 0o700, "the pass at start left %s with mode %o" % (folder, mode(folder)))
+    finally:
+        for path in (old, old + ".tmp", account):
+            if os.path.exists(path):
+                os.remove(path)
+        os.rmdir(folders[1])
 
 
 async def t_concurrent(http, fx):
@@ -613,6 +649,7 @@ async def main():
         ("size limits on HTML, JSON and text", t_caps),
         ("a page over its limit is refused before its HTML is read", t_unread),
         ("a blocked robots.txt or sitemap", t_robots),
+        ("a jar's mode", t_jar_modes),
         ("two loads of one site at once", t_concurrent),
         ("the minute cap off at 0", t_minute_off),
         ("the minute cap", t_minute),

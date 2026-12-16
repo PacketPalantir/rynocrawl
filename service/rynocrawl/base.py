@@ -82,10 +82,34 @@ log = logging.getLogger("rynocrawl")
 
 
 def write_json(path, data):
+    """Write data to path whole, as a file only the service's user can read: a jar
+    holds a site's cookies."""
     tmp = path + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with open(fd, "w", encoding="utf-8") as f:
+        # A temp file that a stopped write left behind keeps the mode it had.
+        os.fchmod(fd, 0o600)
         json.dump(data, f)
     os.replace(tmp, path)
+
+
+def private_jars():
+    """Close the cookie jars under DATA_DIR to every user but the service's: each
+    directory of them 0700 and each file in one 0600.
+
+    Run once at start, for the jars an earlier version wrote with the default
+    mode. write_json gives each new one 0600 itself.
+    """
+    os.makedirs(os.path.join(DATA_DIR, "sites"), mode=0o700, exist_ok=True)
+    for top in ("sites", "accounts"):
+        for folder, _, names in os.walk(os.path.join(DATA_DIR, top)):
+            for path, mode in [(folder, 0o700)] + [(os.path.join(folder, n), 0o600) for n in names]:
+                try:
+                    if not os.path.islink(path):
+                        os.chmod(path, mode)
+                except OSError as exc:
+                    # A file another user owns, on a bind mount, say.
+                    log.warning("could not set %s to mode %o: %s", path, mode, exc.strerror or exc)
 
 
 def valid_url(url):
