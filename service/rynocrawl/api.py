@@ -528,10 +528,13 @@ async def api_map(request):
 class Scope:
     """What a crawl covers: the links it follows from url, how deep, and how many pages.
 
-    entire takes the whole site, not only what is below url's path; subdomains
-    takes every host of the site; no_query makes two links that differ only in
-    their query string one page. include and exclude are regular expressions a
-    link's path must and must not match, which the worker runs.
+    A crawl takes the hosts a map takes (same_site): url's host and its www.
+    form, or the bare name when url's host is the www. form, so a start page
+    that redirects between the two keeps its links. subdomains takes every host
+    of the site. entire takes the whole site, not only what is below url's
+    path. no_query makes two links that differ only in their query string one
+    page. include and exclude are regular expressions a link's path must and
+    must not match, which the worker runs.
     """
 
     url: str
@@ -544,13 +547,15 @@ class Scope:
     no_query: bool = False
 
     def key(self, link):
+        """What two links share when the crawl takes them as one page: the URL with
+        its host lower-cased and any www. dropped, without its fragment, and without
+        its query under no_query. A start that redirects to its www. form, or from
+        it, would otherwise load its page again from a link to itself."""
         parts = urlsplit(link)
-        return parts._replace(fragment="", query="" if self.no_query else parts.query).geturl()
-
-    def on_site(self, link, parts):
-        if self.subdomains:
-            return registrable_domain(link) == registrable_domain(self.url)
-        return (parts.hostname or "").lower() == (urlsplit(self.url).hostname or "").lower()
+        user, at, host = parts.netloc.rpartition("@")
+        host = host.lower().removeprefix("www.")
+        query = "" if self.no_query else parts.query
+        return parts._replace(netloc=user + at + host, fragment="", query=query).geturl()
 
     def path_of(self, link):
         """link's path, cut to PATH_MAX_CHARS, when link is on the site and in reach of
@@ -559,7 +564,7 @@ class Scope:
             parts = urlsplit(link)
         except ValueError:
             return None
-        if parts.scheme not in ("http", "https") or not self.on_site(link, parts):
+        if not same_site(link, self.url, self.subdomains):
             return None
         path, base = parts.path or "/", urlsplit(self.url).path or "/"
         if not self.entire and path != base and not path.startswith(base.rstrip("/") + "/"):
