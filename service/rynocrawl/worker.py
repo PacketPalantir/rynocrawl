@@ -18,6 +18,12 @@ kind nor the child's start is charged to it. A child loads its job's modules
 before it says it is ready (worker_main.preload), so the first job after a
 start pays for no import.
 
+Both waits are charged to deadline, a monotonic time, when the caller gives
+one. The wait for a child and the child's start end at it, and the job gets
+timeout or what is left until it, whichever is less. run() raises Late when
+the deadline came first, and Timeout only when the job outlasted its own
+timeout with time to spare.
+
 A payload and a result are JSON, so bytes go as base64 text. A job may report
 where it has got to (worker_main.progress); Timeout.at carries the last report.
 """
@@ -28,6 +34,7 @@ import json
 import os
 import struct
 import sys
+import time
 
 from .base import log
 
@@ -52,6 +59,14 @@ class Timeout(Exception):
         super().__init__("the %s job took longer than %gs" % (job, timeout))
         self.job = job
         self.at = at
+
+
+class Late(Exception):
+    """The caller's deadline passed while the job waited for a child or ran in one."""
+
+    def __init__(self, job):
+        super().__init__("the %s job's caller ran out of time" % job)
+        self.job = job
 
 
 class Failed(Exception):
@@ -83,6 +98,20 @@ async def receive(stream):
     if not isinstance(message, dict):
         raise Broken("a message that is not an object")
     return message
+
+
+async def taken(waited, deadline, job):
+    """Take waited, a lock or a semaphore, by deadline, or raise Late."""
+    if deadline is None:
+        await waited.acquire()
+        return
+    left = deadline - time.monotonic()
+    if left <= 0:
+        raise Late(job)
+    try:
+        await asyncio.wait_for(waited.acquire(), left)
+    except TimeoutError:
+        raise Late(job) from None
 
 
 class Child:
@@ -140,15 +169,31 @@ class Child:
                 continue
             return message
 
-    async def run(self, payload, timeout):
-        async with self.lock:
+    async def run(self, payload, timeout, deadline=None):
+        await taken(self.lock, deadline, self.job)
+        try:
             if self.proc is None or self.proc.returncode is not None:
-                await self.start()
+                if deadline is None:
+                    await self.start()
+                else:
+                    try:
+                        # start() kills a child it is stopped from starting.
+                        await asyncio.wait_for(self.start(), max(0, deadline - time.monotonic()))
+                    except TimeoutError:
+                        raise Late(self.job) from None
             place = [None]
+            left = timeout if deadline is None else deadline - time.monotonic()
+            if left <= 0:
+                raise Late(self.job)
             try:
-                return await asyncio.wait_for(self.exchange(payload, place), timeout)
+                return await asyncio.wait_for(self.exchange(payload, place), min(timeout, left))
             except TimeoutError:
                 await self.stop()
+                if left < timeout:
+                    log.info(
+                        "worker: the %s job's caller ran out of time, and its child was killed", self.job
+                    )
+                    raise Late(self.job) from None
                 log.info("worker: the %s job ran past %gs, and its child was killed", self.job, timeout)
                 raise Timeout(self.job, timeout, place[0]) from None
             except Broken as exc:
@@ -160,6 +205,8 @@ class Child:
                 # Cancelled mid-job: the child's answer would reach the next caller.
                 await self.stop()
                 raise
+        finally:
+            self.lock.release()
 
 
 class Lanes:
@@ -169,30 +216,34 @@ class Lanes:
         self.children = [Child(job) for _ in range(count)]
         self.free = asyncio.Semaphore(count)
 
-    async def run(self, payload, timeout):
-        async with self.free:
+    async def run(self, payload, timeout, deadline=None):
+        await taken(self.free, deadline, self.children[0].job)
+        try:
             # The semaphore leaves one child unlocked, and nothing awaits between
             # finding it and locking it.
             child = next(c for c in self.children if not c.lock.locked())
-            return await child.run(payload, timeout)
+            return await child.run(payload, timeout, deadline)
+        finally:
+            self.free.release()
 
 
 children: dict[str, Child] = {}
 laned: dict[str, Lanes] = {}
 
 
-async def run(job, payload, timeout, lanes=1):
+async def run(job, payload, timeout, lanes=1, deadline=None):
     """The result of job on payload, a dict, run in a child of job's within timeout
-    seconds. lanes is how many children the job name has, and is read at its first call."""
+    seconds. lanes is how many children the job name has, and is read at its first call.
+    deadline is a monotonic time the wait for a child and the job must both end by."""
     if lanes > 1:
         if job not in laned:
             laned[job] = Lanes(job, lanes)
-        reply = await laned[job].run(payload, timeout)
+        reply = await laned[job].run(payload, timeout, deadline)
     else:
         child = children.get(job)
         if child is None:
             child = children[job] = Child(job)
-        reply = await child.run(payload, timeout)
+        reply = await child.run(payload, timeout, deadline)
     if "error" in reply:
         raise Failed(str(reply["error"]), str(reply.get("kind") or ""))
     result = reply.get("result")

@@ -655,13 +655,14 @@ def document(result, source, shape, pdf_read=None):
     return out
 
 
-async def read_pdf(data):
+async def read_pdf(data, deadline=None):
     """(text, metadata) of a PDF, read in the worker process: pypdf is Python and a
     hostile file can keep it busy without end, which a thread could not be stopped
-    from. Past PDF_MAX_S the worker is killed and the PDF is a FileProblem."""
+    from. Past PDF_MAX_S the worker is killed and the PDF is a FileProblem. Past
+    deadline, the request's own, it is worker.Late."""
     payload = {"data": base64.b64encode(data).decode("ascii")}
     try:
-        found = await worker.run("pdf", payload, PDF_MAX_S)
+        found = await worker.run("pdf", payload, PDF_MAX_S, deadline=deadline)
     except worker.Timeout:
         raise FileProblem("the PDF took longer than %g s to read" % PDF_MAX_S) from None
     except worker.Failed as exc:
@@ -670,15 +671,19 @@ async def read_pdf(data):
     return pdf_result(found)
 
 
-async def make_document(result, source, shape):
+async def make_document(result, source, shape, deadline=None):
     """document() in a worker process, after a PDF's text has been read in another.
 
     Parsing a page and writing its markdown are Python, and a page nested deep
     enough keeps them busy for minutes, which a thread could not be stopped from.
     Past CONVERT_MAX_S the worker is killed and the load is a FileProblem. The
-    next conversion starts a new worker."""
+    next conversion starts a new worker.
+
+    deadline is the request's, a monotonic time. The wait for a worker and both
+    jobs end at it, and one that it cuts short raises worker.Late, which is the
+    request's timeout and says nothing of the file."""
     is_file = is_pdf(result)
-    pdf_read = await read_pdf(result["body"]) if is_file else None
+    pdf_read = await read_pdf(result["body"], deadline) if is_file else None
     sent = {k: result.get(k) for k in ("content", "url", "status", "contentType")}
     if is_file:
         # document() reads a file's first bytes only, to tell what it is.
@@ -686,7 +691,7 @@ async def make_document(result, source, shape):
     what = "PDF" if is_file else "response" if is_raw(result.get("contentType")) else "page"
     payload = {"result": sent, "source": source, "shape": asdict(shape), "pdf": pdf_read}
     try:
-        return await worker.run("document", payload, CONVERT_MAX_S, CONVERT_LANES)
+        return await worker.run("document", payload, CONVERT_MAX_S, CONVERT_LANES, deadline)
     except worker.Timeout:
         raise FileProblem("the %s took longer than %g s to convert" % (what, CONVERT_MAX_S)) from None
     except worker.Failed as exc:

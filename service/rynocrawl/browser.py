@@ -7,6 +7,7 @@ import contextlib
 import json
 import os
 import re
+import signal
 import sys
 from typing import TYPE_CHECKING
 
@@ -27,6 +28,20 @@ MAX_PAGES = whole("MAX_CONCURRENT_PAGES", 3, 1, 100)
 
 # Loads before the browser is relaunched; 0 never relaunches an aged one.
 RECYCLE_AFTER = whole("RECYCLE_AFTER", 200, 0)
+
+
+# Seconds the browser has to launch. A launch still going then is killed, and
+# the load that asked for it fails.
+LAUNCH_S = whole("LAUNCH_S", 60, 5, 3600)
+
+
+# Seconds to close a page with its context, or the browser, before it is given
+# up on. A browser that will not close is killed.
+CLOSE_S = 10
+
+
+# Seconds a killed browser's launch or close is given to notice.
+KILLED_S = 2
 
 
 IDENTITY = os.environ.get("CAMOUFOX_IDENTITY", "").strip() or "preset:linux"
@@ -102,6 +117,80 @@ def browser_build():
         return "unknown", "unknown"
 
 
+def processes(manager):
+    """The processes of the browser a manager launched, children before parents:
+    Playwright's driver, the browser under it, and the browser's own.
+
+    Neither camoufox nor Playwright's API names them. The driver is the
+    transport's subprocess, which is not part of Playwright's API, so a release
+    may move it. The rest are found under it in /proc. Empty when the manager
+    has no driver yet, or its place has moved."""
+    try:
+        driver = manager._connection._transport._proc.pid
+    except AttributeError:
+        return []
+    parents = {}
+    try:
+        names = os.listdir("/proc")
+    except OSError:  # no /proc to read: the driver alone
+        names = []
+    for name in names:
+        if name.isdigit():
+            try:
+                # The parent is the second field after the name, which ends at the last ")".
+                with open("/proc/%s/stat" % name, encoding="ascii", errors="replace") as f:
+                    parents[int(name)] = int(f.read().rsplit(")", 1)[1].split()[1])
+            except (OSError, ValueError, IndexError):  # it ended meanwhile
+                continue
+    found = [driver]
+    generation = [driver]
+    while generation:
+        generation = [child for child, parent in parents.items() if parent in generation]
+        found += generation
+    return found[::-1]
+
+
+def kill(manager):
+    """Kill the browser a manager launched, and its driver. Returns how many processes."""
+    pids = processes(manager)
+    with contextlib.suppress(AttributeError):
+        # The driver's end is an error on a future of Playwright's that nothing waits for.
+        manager._connection._transport.on_error_future.add_done_callback(taken)
+    for pid in pids:
+        with contextlib.suppress(OSError):  # it ended meanwhile
+            os.kill(pid, signal.SIGKILL)
+    return len(pids)
+
+
+def taken(task):
+    """A task nobody may be left waiting for is done: take its error."""
+    if not task.cancelled():
+        task.exception()
+
+
+async def bounded(work, manager, seconds, what):
+    """What work, the manager's launch or close, returns within seconds. Past that
+    the browser's processes are killed and it is TimeoutError."""
+    task = asyncio.ensure_future(work)
+    task.add_done_callback(taken)
+    try:
+        done, _ = await asyncio.wait({task}, timeout=seconds)
+    except asyncio.CancelledError:
+        # The service is stopping. Nothing waits for this browser now.
+        kill(manager)
+        task.cancel()
+        raise
+    if done:
+        return task.result()
+    killed = kill(manager)
+    task.cancel()
+    await asyncio.wait({task}, timeout=KILLED_S)
+    log.warning(
+        "the browser would not %s within %ds, and %d of its processes were killed", what, seconds, killed
+    )
+    raise TimeoutError
+
+
 class BrowserHolder:
     """One browser, a fresh context per scrape, relaunched when it dies or ages out.
 
@@ -112,6 +201,11 @@ class BrowserHolder:
 
     The age check runs when a load starts (begin) and when one ends (end), and
     relaunches only while no load and no session has a page open.
+
+    A relaunch is a task of its own, so a caller that stops waiting for it,
+    its request out of time or its client gone, leaves it running for the next
+    one. The launch has LAUNCH_S and the close of the browser before it
+    CLOSE_S. One that outlasts its bound has its processes killed.
     """
 
     def __init__(self):
@@ -121,6 +215,7 @@ class BrowserHolder:
         self.active = 0
         self.spoiled = False  # a page would not close: relaunch at the first chance
         self.recycling: asyncio.Task | None = None
+        self.starting: asyncio.Task | None = None  # the relaunch under way
         self.lock = asyncio.Lock()
 
     def stale(self):
@@ -129,16 +224,35 @@ class BrowserHolder:
         return (self.spoiled or aged) and self.active == 0 and not sessions
 
     async def _ready(self):
-        """Called holding the lock: the browser, launched or relaunched if need be."""
-        if self.browser is not None and self.browser.is_connected() and not self.stale():
-            return self.browser
+        """Called holding the lock: the browser, launched or relaunched if need be.
+
+        A caller cancelled here gives up the lock with the relaunch still under
+        way, and the next caller waits for the same one."""
+        if self.starting is None:
+            if self.browser is not None and self.browser.is_connected() and not self.stale():
+                return self.browser
+            self.starting = asyncio.ensure_future(self._relaunch())
+            self.starting.add_done_callback(self._started)
+        return await asyncio.shield(self.starting)
+
+    def _started(self, task):
+        if self.starting is task:
+            self.starting = None
+        taken(task)
+
+    async def _relaunch(self):
+        """Close the browser there is, and launch one."""
         await self._close()
-        self.manager = AsyncCamoufox(**launch_options())
-        self.browser = await self.manager.__aenter__()
+        manager = AsyncCamoufox(**launch_options())
+        try:
+            browser = await bounded(manager.__aenter__(), manager, LAUNCH_S, "launch")
+        except TimeoutError:
+            raise RuntimeError("the browser took longer than %d s to launch" % LAUNCH_S) from None
+        self.manager, self.browser = manager, browser
         self.served = 0
         self.spoiled = False
         log.info("browser launched (identity=%s version=%s sha256=%s)", IDENTITY, *browser_build())
-        return self.browser
+        return browser
 
     async def ensure(self):
         async with self.lock:
@@ -171,17 +285,19 @@ class BrowserHolder:
             log.warning("browser relaunch failed: %s", first_line(exc))
 
     async def _close(self):
-        if self.manager is not None:
-            # A dead browser cannot close cleanly.
+        manager, self.manager, self.browser = self.manager, None, None
+        if manager is not None:
+            # A dead browser cannot close cleanly, and one that will not close was killed.
             with contextlib.suppress(Exception):
-                await self.manager.__aexit__(None, None, None)
-        self.manager = None
-        self.browser = None
+                await bounded(manager.__aexit__(None, None, None), manager, CLOSE_S, "close")
 
     async def close(self):
         if self.recycling is not None:
             self.recycling.cancel()
         async with self.lock:
+            if self.starting is not None:
+                # A relaunch nobody waited out. It ends within its own bounds.
+                await asyncio.wait({self.starting})
             await self._close()
 
 

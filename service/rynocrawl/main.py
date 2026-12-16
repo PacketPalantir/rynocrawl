@@ -53,7 +53,10 @@ async def on_startup():
             ", ".join("%s (%s)" % (n, m) for n, (m, _) in SESSION_CALLERS.items()) or "nobody",
         )
     if API_PORT:
-        runner = web.AppRunner(api_app(), access_log=None)
+        # A caller that hangs up stops its request: aiohttp cancels the handler,
+        # and with it the load, which gives back its page slot and its site's turn.
+        # The session API above is left as it is, and runs an action to its own bound.
+        runner = web.AppRunner(api_app(), access_log=None, handler_cancellation=True)
         await runner.setup()
         running["api"] = runner
         await web.TCPSite(runner, "0.0.0.0", API_PORT).start()

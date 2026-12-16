@@ -468,7 +468,14 @@ async def api_map(request):
         try:
             doc = await within(
                 deadline,
-                scrape_doc(url, Load(human=True), Shape(formats=("links",), only_main=False), caller),
+                # The load ends at the map's end when that comes before its own timeout,
+                # so one the map's limit stops is a timeout in the outcome log.
+                scrape_doc(
+                    url,
+                    Load(human=True, deadline=deadline),
+                    Shape(formats=("links",), only_main=False),
+                    caller,
+                ),
             )
         except TimeoutError:
             notes.append(
@@ -618,7 +625,10 @@ async def crawl(scope, how, shape, caller, notes):
     while queue and len(docs) < scope.pages:
         link, depth = queue.popleft()
         try:
-            doc = await within(deadline, scrape_doc(link, how, shape, caller, need_links=True))
+            # Each page's load ends at the crawl's end when that comes before its own
+            # timeout, so a load the crawl's limit stops is a timeout in the outcome log.
+            page = replace(how, deadline=deadline)
+            doc = await within(deadline, scrape_doc(link, page, shape, caller, need_links=True))
         except TimeoutError:
             notes.append(
                 "stopped at the crawl's limit of %d s with %d pages; the rest were not loaded"

@@ -68,6 +68,16 @@ class Cooling(Refused):
         super().__init__(message, "cooling")
 
 
+class Turn:
+    """What one load took from the Pacer for its turn: the time it was counted in
+    the minute and the hour, and the gap it set for its site."""
+
+    def __init__(self, site):
+        self.site = site
+        self.counted: float | None = None
+        self.gap: float | None = None
+
+
 class Pacer:
     """The rate limits. Single-threaded asyncio, so plain dicts are safe, and a check
     followed by its change with no await between them needs no lock.
@@ -142,7 +152,8 @@ class Pacer:
 
         Waits until deadline (a monotonic time) for the site's lock, its gap and
         a global slot, and raises Refused, with its kind, when one of them would
-        take longer. Leaving the block frees the lock and prunes.
+        take longer. Leaving the block frees the lock and prunes. The block is
+        given the Turn, which refund() takes back when the load was never made.
         """
         self.check_cooling(site)
         self.users[site] = self.users.get(site, 0) + 1
@@ -159,8 +170,9 @@ class Pacer:
                     "busy",
                 ) from None
             held = True
-            await self.wait_turn(site, deadline)
-            yield
+            turn = Turn(site)
+            await self.wait_turn(site, deadline, turn)
+            yield turn
         finally:
             if held:
                 lock.release()
@@ -170,7 +182,8 @@ class Pacer:
             self.prune()
 
     async def _global_slot(self, deadline):
-        """Take one load from the global caps, waiting for it until deadline.
+        """Take one load from the global caps, waiting for it until deadline. Returns
+        the time the load is counted at.
 
         No lock is held across the sleep, so a waiter with time to spare never
         keeps one without it from its refusal. The check and the append have no
@@ -201,14 +214,32 @@ class Pacer:
             if not waits:
                 self.recent.append(now)
                 self.hour.append(now)
-                return
+                return now
             wait, kind, why = max(waits)
             if now + wait > deadline:
                 raise Refused(why, kind)
             await asyncio.sleep(wait)
 
-    async def wait_turn(self, site, deadline):
+    def refund(self, turn):
+        """Give back what a load that was never made took for its turn: its place in
+        the minute and in the hour, and the gap it set for its site. Called
+        holding the site's lock, as the block of hold() does.
+
+        The gap goes only while it is still the one this turn set. The gap before
+        it had run out, or the turn would not have come.
+        """
+        if turn.counted is not None:
+            for counted in (self.recent, self.hour):
+                with contextlib.suppress(ValueError):  # it has left the minute or the hour
+                    counted.remove(turn.counted)
+            turn.counted = None
+        if turn.gap is not None and self.site_next.get(turn.site) == turn.gap:
+            del self.site_next[turn.site]
+        turn.gap = None
+
+    async def wait_turn(self, site, deadline, turn=None):
         """Called holding the site's lock: space loads out, then take a global slot.
+        turn, when given, records what was taken.
 
         The gap is slept under the site's lock, which only another load of the
         same site wants, and that load waits for it no longer than its own deadline.
@@ -220,8 +251,10 @@ class Pacer:
                 why = "%s is rate limited; next load allowed in %dms" % (named(site), gap * 1000)
                 raise Refused(why, "gap")
             await asyncio.sleep(gap)
-        await self._global_slot(deadline)
-        self.site_next[site] = time.monotonic() + site_gap()
+        counted = await self._global_slot(deadline)
+        gap = self.site_next[site] = time.monotonic() + site_gap()
+        if turn is not None:
+            turn.counted, turn.gap = counted, gap
 
 
 pacer = Pacer()
