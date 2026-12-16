@@ -8,15 +8,16 @@ import hashlib
 import hmac
 import os
 import re
+import stat
 import time
 
 from aiohttp import web
 
 from . import session_scan
 from .api import unattended
-from .base import ApiError, first_line, log, network_list, remote_ip, span, whole, write_json
+from .base import ApiError, first_line, log, log_line, network_list, remote_ip, span, whole, write_json
 from .body import url_shape
-from .browser import sessions
+from .browser import holder, sessions
 from .gate import note
 from .loading import token
 from .session import (
@@ -200,16 +201,22 @@ async def close_session(s, why):
         if s.account and s.alive():
             try:
                 path = account_path(s.caller, s.account)
-                os.makedirs(os.path.dirname(path), exist_ok=True)
+                # Cookies that log a caller in: the directory is its owner's alone.
+                # makedirs' mode is cut by the umask and leaves a directory that
+                # exists as it is, so chmod sets it either way.
+                os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
+                os.chmod(os.path.dirname(path), stat.S_IRWXU)
                 write_json(path, await asyncio.wait_for(s.context.storage_state(), STEP_S))
                 saved = True
             except Exception as exc:
-                log.warning("session %s: could not save account %s: %s", s.tag, s.account, first_line(exc))
+                log.warning("session %s: could not save account %s: %s", s.tag, s.account, log_line(exc))
         # A context whose browser died is already gone, and one that hangs is left to it.
         with contextlib.suppress(Exception):
             await asyncio.wait_for(s.context.close(), STEP_S)
     await s.guard.close()
     log.info("session %s closed after %ds: %s", s.tag, time.monotonic() - s.opened, why)
+    # Its loads aged the browser, which could not be relaunched while it was open.
+    holder.session_closed()
     return saved
 
 
@@ -268,7 +275,7 @@ async def api_errors(request, handler):
     except web.HTTPException:
         raise
     except Exception as exc:
-        log.warning("session API %s failed: %s", token(request.path), first_line(exc))
+        log.warning("session API %s failed: %s", token(request.path), log_line(exc))
         return web.json_response({"error": first_line(exc)}, status=500)
 
 
@@ -373,12 +380,22 @@ async def session_action(request):
         raise ApiError(404, "no action %s; the actions are %s" % (name, ", ".join(sorted(ACTIONS))))
     caller, _ = authorize(request)
     body = await read_body(request)
+    cut = unattended(request)
+    if cut and name == "screenshot":
+        # An image cannot be screened for prompt injection or cut, and a model that
+        # reads it reads text the snapshot never carried.
+        raise ApiError(
+            403,
+            "a screenshot is not offered to a caller that runs unattended "
+            "(UNATTENDED_CALLERS), since an image cannot be screened for prompt injection; "
+            "the snapshot carries the page's text",
+            code="SCREENSHOT_REFUSED",
+        )
     s = find(caller, body.get("id"))
     async with s.lock:
         if s.closed:
             find(caller, s.id)
         s.used = time.monotonic()
-        cut = unattended(request)
         limit = bound(name, body)
         try:
             reply = await within(s, acted(s, name, body, caller, cut), limit)
@@ -414,10 +431,17 @@ async def acted(s, name, body, caller, cut):
 
 async def stopped(s, name, limit, cut):
     """Answer for an action that ran past its bound. The session stays if its page still
-    answers; one that does not is closed, since nothing more can be done with it."""
+    answers; one that does not is closed, since nothing more can be done with it.
+
+    Stopping the action stops only this side of it: the browser goes on with a
+    load the action started. So the session's tabs are told to stop loading
+    before the session's lock is let go, or the page would move under the next
+    action, or under no action at all."""
     log.warning("session %s: %s was stopped after %ds", s.tag, name, limit)
     try:
-        state = await asyncio.wait_for(s.state(snapshot=False, cut=cut), STOPPED_S)
+        async with asyncio.timeout(STOPPED_S):
+            await s.halt()
+            state = await s.state(snapshot=False, cut=cut)
     except Exception:
         close_after(s, "its page stopped answering")
         raise ApiError(
@@ -441,7 +465,7 @@ async def reap():
                 elif now - s.used > SESSION_IDLE_S and not s.lock.locked():
                     await close_session(s, "it was idle for %s" % span(SESSION_IDLE_S))
             except Exception as exc:
-                log.warning("reaper: %s", first_line(exc))
+                log.warning("reaper: %s", log_line(exc))
 
 
 def session_app():

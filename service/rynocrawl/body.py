@@ -30,6 +30,13 @@ FORMATS_ELSEWHERE = (
 )
 
 
+# The headers a scrape takes. A header set on a page goes with every request it
+# makes, to other sites and along redirects, so only these are taken: a Cookie,
+# which the browser keeps to its own site, a User-Agent, which is ignored, and
+# Accept-Language, which a browser sends everywhere anyway.
+HEADERS = ("Cookie", "User-Agent", "Accept-Language")
+
+
 MISSING = object()
 
 
@@ -223,6 +230,15 @@ class Body:
             isinstance(k, str) and isinstance(x, str) and len(k) < 200 and len(x) < 4000 for k, x in v.items()
         ):
             self.add("custom", [key], "headers must be at most 30 string names and values")
+            return {}
+        unlisted = sorted(k for k in v if k.lower() not in [h.lower() for h in HEADERS])
+        if unlisted:
+            self.add(
+                "custom",
+                [key],
+                "headers refuses %s. It takes %s only. A login is sent as Cookie"
+                % (", ".join(unlisted), ", ".join(HEADERS[:-1]) + " and " + HEADERS[-1]),
+            )
             return {}
         return v
 

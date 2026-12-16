@@ -26,12 +26,16 @@ caller written for Firecrawl needs no changes.
     process that is killed past PDF_MAX_S. A crawl's includePaths and
     excludePaths run in a worker process too (worker.py).
   - A load becomes a document in a worker process as well, killed past
-    CONVERT_MAX_S. A page nested deep enough to take that long is a 422.
+    CONVERT_MAX_S. A page nested deep enough to take that long is a 422. The
+    PDF's read and the conversion, with the wait for a worker, end at the
+    request's deadline too, and one cut short there is a 504.
   - Markdown is generated here from the rendered page. Text no reader can see
     is dropped. Hidden text a reader could open is kept, unless it trips an
     injection rule (visible.py, document.py).
-  - Search goes to the SearXNG instance at SEARXNG_URL, which the API
-    requires. A 429 from SearXNG's limiter is passed on to the caller.
+  - Search goes to the SearXNG instance at SEARXNG_URL. A 429 from SearXNG's
+    limiter is passed on to the caller. Without SEARXNG_URL, search answers
+    501 SEARCH_NOT_CONFIGURED after the body's checks, and GET / says
+    "search": false. Scrape, map, crawl and sessions never use SearXNG.
 
 How a load behaves:
   - A User-Agent in the request headers is ignored, because overriding it would
@@ -44,9 +48,12 @@ How a load behaves:
     CHALLENGE_WAIT_MS for it to clear.
   - A site the browser cannot reach at all (a timeout, a reset or a refused
     connection) is a 504 or 502 in the document's metadata.
-  - Every load is stopped at a hard limit, the sum of the waits it asked for
-    and a margin (loading.hard_limit), whatever its page does. A stopped load
-    is a 504.
+  - A scrape's timeout is the deadline of the whole request: the wait for a
+    turn and a page slot, the load, waitFor, a screenshot, a PDF's read and
+    the conversion all come out of it. The work stops reply_margin() short of
+    it, so the answer is with the caller within its timeout. A load is stopped
+    at the deadline whatever its page does (loading.hard_limit), and a stopped
+    load is a 504. A caller that disconnects stops its load too.
   - One connection may bring LOAD_MAX_BYTES from a site, a page PAGE_MAX_BYTES
     of HTML, and a file FILE_MAX_BYTES. Past those the load is a 422.
   - Rate limits apply, because every page load leaves from one address and a
@@ -62,7 +69,8 @@ How a load behaves:
         left alone for BLOCK_COOLDOWN_S. A blocked robots.txt or sitemap
         starts no cooldown.
       - A load during a cooldown, or one whose turn is further off than
-        MAX_QUEUE_MS, is refused without loading anything. A scrape reports
+        MAX_QUEUE_MS or its request's deadline, is refused without loading
+        anything. A scrape reports
         it as a 429 in its metadata. Map and a crawl answer 429 when their
         first load is refused.
   - Each page load by the API or a session writes an outcome line, so a log
@@ -70,8 +78,9 @@ How a load behaves:
       outcome site=<registrable domain> result=<word> wall=<vendor[+vendor]|->
               status=<n|-> via=<api|session> caller=<name> ms=<n>
     result is passed, cleared (a challenge that cleared within the wait),
-    walled (one that did not), timeout or error for a load, and gap, minute,
-    hour, busy or cooling for a load the Pacer refused. wall is a guess based
+    walled (one that did not), timeout or error for a load, cancelled for one
+    whose caller disconnected, and gap, minute, hour, busy or cooling for a
+    load the Pacer refused. wall is a guess based
     on the headers, cookie names and frames the page carries (WALL_SIGNS). The
     line contains no path, query or page text.
 
@@ -123,8 +132,9 @@ goes only into an https page and frame on one of the item's hosts, typed at a
 person's pace and never pasted. A password, or any field the vault conceals,
 goes only into a password field, and a one-time code only into a text, number
 or password field, so a comment box on the item's own site gets neither. Every
-reply after that masks the value in every form a reply can carry it in, and
-masks the field it was typed into whatever the page makes of its value.
+reply after that masks the value in each spelling session.secret_forms makes
+of it: as typed, URL and form encoded, and JSON and YAML escaped. It also
+masks the field it was typed into, whatever the page makes of its value.
 Screenshots are refused while it is visible on the page, and while such a
 field holds anything without showing dots. A closed shadow root cannot be
 read, so the check does not see a secret shown only inside one.
@@ -133,4 +143,4 @@ read, so the check does not see a secret shown only inside one.
 # The release this tree is: tagged v<version> on the commit that sets it, and
 # reported on GET / and in the start line. The MCP client's VERSION is the same
 # number, and its tests fail when the two differ.
-__version__ = "0.1.1"
+__version__ = "0.2.0"

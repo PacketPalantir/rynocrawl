@@ -8,11 +8,14 @@ import os
 import random
 import re
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from urllib.parse import urlsplit
 
+from playwright.async_api import TimeoutError as PlaywrightTimeout
+
+from . import urls
 from .base import log, megabytes, registrable_domain, whole, write_json
-from .browser import MAX_PAGES, holder, pages
+from .browser import CLOSE_S, MAX_PAGES, holder, pages
 from .pacing import Refused
 from .visible import TooLarge, page_html
 from .psl import is_suffix
@@ -40,12 +43,28 @@ TITLE_S = 5
 READ_S = 15
 
 
-# Seconds to close a page or its context before the browser is given up on.
-CLOSE_S = 10
+# Seconds before a request's timeout runs out at which its work is stopped, so
+# the answer is with the caller by the time a client that waits no longer than
+# the same timeout gives up. A quarter of the timeout when that is less.
+REPLY_MARGIN_S = 1
 
 
-# Seconds a load may take beyond the waits it was asked for, before render()
-# stops it: see hard_limit().
+# Seconds of a request's time kept back for reading the page and converting it,
+# a quarter of the timeout when that is less. The waits a loaded page is given
+# (the settle, the visitor's wandering, waitFor) end this long before the
+# deadline, so a page that loaded in time is returned and not timed out.
+WRAP_UP_S = 3
+
+
+# Seconds of a load's time kept back from its navigation, a quarter of what is
+# left when that is less: a navigation that runs out is still asked for the file
+# it brought (salvage) before the load is stopped.
+SALVAGE_S = 0.5
+
+
+# Seconds a load took beyond the waits it was asked for while timeout bounded
+# each navigation step alone. Nothing stops a load by it now: it is kept for
+# LOAD_BASE_S.
 HARD_MARGIN_S = 45
 
 
@@ -58,15 +77,16 @@ SCREENSHOT_MAX_HEIGHT = whole("SCREENSHOT_MAX_HEIGHT", 16000, 1, 32767)
 SCREENSHOT_MAX_BYTES = whole("SCREENSHOT_MAX_BYTES", 10 * 1024 * 1024, 1, 2**40)
 
 
-# Seconds a screenshot may take. A load asked for one may run this much past its
-# hard limit, and GET / reports it as shotS.
+# Seconds a screenshot may take, within its request's deadline. GET / reports it
+# as shotS.
 SHOT_S = 20
 
 
-# What every load may take besides its navigation steps and its waitFor: the
-# challenge wait, wait_out()'s 10 s for a cleared challenge to finish loading,
-# the settle, and HARD_MARGIN_S. GET / reports it, so a client can work out how
-# long a load may take.
+# What a load took besides its navigation steps and its waitFor while timeout
+# bounded each step alone: the challenge wait, wait_out()'s 10 s for a cleared
+# challenge to finish loading, the settle, and HARD_MARGIN_S. GET / still
+# reports it. A load now ends by its request's deadline, so a client that
+# allows for it waits longer than it needs to.
 LOAD_BASE_S = (CHALLENGE_WAIT_MS + 10000 + SETTLE_MS) / 1000 + HARD_MARGIN_S
 
 
@@ -123,7 +143,11 @@ class Shot:
 class Load:
     """How one page is loaded: everything render() and load() take besides the URL.
 
-    Times are in milliseconds. jar is the site's cookie file, kept across loads;
+    Times are in milliseconds. timeout is the whole request's: deadline is the
+    monotonic time it runs out, less the reply's margin, and render() counts it
+    from the load's start when the caller set none. capped says the deadline
+    is the end of the crawl the load is part of, which came first. jar is the
+    site's cookie file, kept across loads;
     proxy the port of the Guard the load goes through. files is the API's: XML
     stays raw, a PDF or a download comes back as bytes. The visitor wanders and
     scrolls when human is true, by default when there is a jar. judge false is
@@ -134,6 +158,8 @@ class Load:
     headers: dict[str, str] = field(default_factory=dict)
     skip_tls: bool = False
     timeout: int = 30000
+    deadline: float | None = None
+    capped: bool = False
     wait_after_load: int = 0
     jar: str | None = None
     proxy: int | None = None
@@ -145,6 +171,31 @@ class Load:
     @property
     def humanlike(self):
         return self.jar is not None if self.human is None else self.human
+
+    @property
+    def left(self):
+        """Seconds until the deadline, or all of timeout when there is none."""
+        if self.deadline is None:
+            return self.timeout / 1000
+        return max(0.0, self.deadline - time.monotonic())
+
+    @property
+    def spare(self):
+        """Seconds a loaded page may still be waited on: what is left, less the
+        time kept back to read and convert it."""
+        return max(0.0, self.left - min(WRAP_UP_S, self.timeout / 4000))
+
+
+def reply_margin(timeout):
+    """Seconds before a timeout of that many ms runs out at which the work stops."""
+    return min(REPLY_MARGIN_S, timeout / 4000)
+
+
+def out_of_time(how, doing=""):
+    """The error of a load whose request ran out of time. It names the caller's
+    timeout, and is worded as Playwright words its own, so UNREACHABLE maps it
+    to a 504."""
+    return RuntimeError("Timeout %dms exceeded%s" % (how.timeout, doing and " while " + doing))
 
 
 async def act_human(page, rounds=None):
@@ -185,8 +236,12 @@ def challenged(response, title):
     return status in CHALLENGE_STATUS or bool(CHALLENGE_TITLE.search(title or ""))
 
 
-async def wait_out(page, doc_of, human):
+async def wait_out(page, doc_of, human, spare=None):
     """Wait out a challenge, then let the page settle. True when the page began as one.
+
+    spare, when given, says how many seconds the settle may still take, and a
+    settle with none is skipped. The challenge wait is not cut: a load whose
+    challenge is still up at its deadline is stopped there, as a timeout.
 
     A challenge (a 403, 429 or 503, or a title such as "Just a moment") gets up
     to CHALLENGE_WAIT_MS to clear, the visitor moving the mouse if human. doc_of
@@ -204,9 +259,10 @@ async def wait_out(page, doc_of, human):
         with contextlib.suppress(Exception):
             await page.wait_for_load_state("load", timeout=10000)
     # Pages that never go idle still have content. Playwright reads a timeout of 0 as none.
-    if SETTLE_MS > 0:
+    settle = SETTLE_MS if spare is None else min(SETTLE_MS, int(spare() * 1000))
+    if settle > 0:
         with contextlib.suppress(Exception):
-            await page.wait_for_load_state("networkidle", timeout=SETTLE_MS)
+            await page.wait_for_load_state("networkidle", timeout=settle)
     return began
 
 
@@ -271,9 +327,11 @@ def log_outcome(site, via, caller, ms, seen):
     seen is a loaded page's result, with "blocked", "challenged", "status" and
     "wall", which judged() makes passed, cleared (a challenge that cleared
     within the wait) or walled (still a challenge after it). For a load that
-    reached no page it is the word: cooling (refused while the site is left
-    alone after a block), timeout or error. The line carries the registrable
-    domain only: no path, query or page text.
+    reached no page it is the word: a refusal's kind, such as cooling (refused
+    while the site is left alone after a block), timeout, error, or cancelled
+    (stopped from outside: its caller hung up, or its crawl or map ran out of
+    time). The line carries the registrable domain only: no path, query or
+    page text.
     """
     if isinstance(seen, str):
         result, status, wall = seen, None, "-"
@@ -302,6 +360,22 @@ def header_size(headers):
         return 0
 
 
+async def wire_size(doc):
+    """The bytes of a response's body as they crossed the network, by the browser's
+    count, or 0 when it cannot say. A response with no Content-Length has no
+    other size before it is read.
+
+    A compressed body is counted compressed. Playwright hands a body over whole
+    and unpacked, with no way to read part of one, so a compressed body is
+    measured only once it is in memory. What bounds that is the Guard's
+    LOAD_MAX_BYTES on the connection and the container's memory."""
+    try:
+        sizes = await asyncio.wait_for(doc.request.sizes(), TITLE_S)
+        return int(sizes.get("responseBodySize") or 0)
+    except Exception:  # a response that never finished has no count
+        return 0
+
+
 async def take_file(doc):
     """A PDF the browser showed in its viewer: the main response's own bytes, so no second request."""
     if doc is None:
@@ -310,10 +384,10 @@ async def take_file(doc):
     ctype = headers.get("content-type") or ""
     if "application/pdf" not in ctype.lower():
         return None
-    if header_size(headers) > FILE_MAX_BYTES:
+    size = header_size(headers) or await wire_size(doc)
+    if size > FILE_MAX_BYTES:
         raise FileProblem(
-            "the PDF is %s; this service reads files up to %s"
-            % (megabytes(header_size(headers)), megabytes(FILE_MAX_BYTES))
+            "the PDF is %s; this service reads files up to %s" % (megabytes(size), megabytes(FILE_MAX_BYTES))
         )
     body = await within(doc.body(), "the PDF")
     if len(body) > FILE_MAX_BYTES:
@@ -328,9 +402,9 @@ async def take_file(doc):
     }
 
 
-async def take_download(doc, downloads, timeout):
+async def take_download(doc, downloads, how):
     """A response the browser saved instead of showing (an attachment, a .gz): its bytes,
-    from the same load."""
+    from the same load, which has until its deadline to arrive."""
     until = time.monotonic() + 5
     while not downloads and time.monotonic() < until:
         await asyncio.sleep(0.05)
@@ -344,12 +418,7 @@ async def take_download(doc, downloads, timeout):
             "the file is %s; this service reads files up to %s"
             % (megabytes(header_size(headers)), megabytes(FILE_MAX_BYTES))
         )
-    try:
-        path = await asyncio.wait_for(download.path(), timeout / 1000)
-    except TimeoutError:
-        await download.cancel()
-        # Worded as Playwright words its own, so UNREACHABLE maps it to a 504.
-        raise RuntimeError("Timeout %dms exceeded while downloading" % timeout) from None
+    path = await landed(download, how)
     failure = await download.failure()
     if failure or path is None:
         raise RuntimeError("the download failed: %s" % (failure or "no file"))
@@ -365,6 +434,50 @@ async def take_download(doc, downloads, timeout):
         "contentType": headers.get("content-type") or "",
         "blocked": False,
     }
+
+
+# Seconds between looks at the size of a download in flight.
+DOWNLOAD_LOOK_S = 0.2
+
+
+def landing(download):
+    """The file the browser is writing a download to, or None when it does not say.
+
+    Playwright gives a download's path once it has ended. The artifact beneath
+    it carries the path from the start, which is the one way to see the file
+    grow. It is not part of Playwright's API, so a release may move it."""
+    try:
+        return download._impl_obj._artifact.absolute_path or None
+    except AttributeError:
+        return None
+
+
+async def landed(download, how):
+    """The path of a download once it has ended, watched while it arrives: one that
+    grows past FILE_MAX_BYTES is cancelled there, and one still arriving at the
+    load's deadline is a timeout."""
+    whole_file = asyncio.ensure_future(download.path())
+    # A cancelled download ends its path() with an error nobody is left to take.
+    whole_file.add_done_callback(lambda ended: ended.cancelled() or ended.exception())
+    where = landing(download)
+    try:
+        while True:
+            done, _ = await asyncio.wait({whole_file}, timeout=DOWNLOAD_LOOK_S)
+            if done:
+                return whole_file.result()
+            if how.left <= 0:
+                await download.cancel()
+                raise out_of_time(how, "downloading")
+            try:
+                size = os.path.getsize(where) if where else 0
+            except OSError:  # not yet written to
+                size = 0
+            if size > FILE_MAX_BYTES:
+                await download.cancel()
+                raise FileProblem("the file is over %s" % megabytes(FILE_MAX_BYTES))
+    finally:
+        if not whole_file.done():
+            whole_file.cancel()
 
 
 class Watch:
@@ -399,12 +512,12 @@ class Watch:
         self.downloads.append(download)
 
 
-async def salvage(exc, seen, url, timeout):
+async def salvage(exc, seen, url, how):
     """What a failed API load still brought: a download the page started, or a PDF
     whose bytes arrived though pdf.js held the load event at its password prompt, so
     a locked PDF is a 422 that says so, not a 504. Otherwise the failure, as LoadFailed."""
     if "Download is starting" in str(exc):
-        return await take_download(seen.doc, seen.downloads, timeout)
+        return await take_download(seen.doc, seen.downloads, how)
     try:
         found = await take_file(seen.doc)
     except FileProblem:
@@ -419,8 +532,9 @@ async def salvage(exc, seen, url, timeout):
 async def raw_text(doc, headers):
     """A JSON or text response's own text, within FILE_MAX_BYTES."""
     over = "the response is %s; this service reads text up to " + megabytes(FILE_MAX_BYTES)
-    if header_size(headers) > FILE_MAX_BYTES:
-        raise FileProblem(over % megabytes(header_size(headers)))
+    size = header_size(headers) or await wire_size(doc)
+    if size > FILE_MAX_BYTES:
+        raise FileProblem(over % megabytes(size))
     body = await within(doc.body(), "the response")
     if len(body) > FILE_MAX_BYTES:
         raise FileProblem(over % megabytes(len(body)))
@@ -564,25 +678,40 @@ async def add_shot(page, result, shot):
 async def load(page, url, how):
     """One page load, as how says. With how.files (the API), XML stays raw, a PDF or
     download comes back as bytes in "body", and a failure is LoadFailed, which carries
-    the main frame's navigations so a refused redirect can be named."""
+    the main frame's navigations so a refused redirect can be named.
+
+    The navigation has what is left of the request's time, less SALVAGE_S. The
+    settle, the visitor's wandering and waitFor are cut to how.spare, so a page
+    that loaded is read while there is time to return it. A challenge wait is
+    not cut: render() stops the load at the deadline, so a challenge still up
+    then is a timeout and never a wall."""
     seen = Watch(page, how.files)
     try:
-        first = await page.goto(url, wait_until="load", timeout=how.timeout)
+        # Playwright reads a timeout of 0 as none.
+        left = how.left
+        first = await page.goto(
+            url, wait_until="load", timeout=max(1, (left - min(SALVAGE_S, left / 4)) * 1000)
+        )
     except Exception as exc:
+        if isinstance(exc, PlaywrightTimeout):
+            # Playwright names what was left of the timeout. The caller is told its own.
+            exc = out_of_time(how)
         if not how.files:
-            raise
-        return await salvage(exc, seen, url, how.timeout)
+            raise exc from None
+        return await salvage(exc, seen, url, how)
     if seen.doc is None:
         seen.doc = first
     if how.files:
         found = await take_file(seen.doc)
         if found is not None:
             return found
-    began = await wait_out(page, seen.current, how.humanlike)
-    if how.humanlike:
-        await act_human(page)
-    if how.wait_after_load > 0:
-        await page.wait_for_timeout(how.wait_after_load)
+    began = await wait_out(page, seen.current, how.humanlike, lambda: how.spare)
+    if how.humanlike and how.spare > 0:
+        with contextlib.suppress(TimeoutError):
+            await asyncio.wait_for(act_human(page), how.spare)
+    waited = min(how.wait_after_load, int(how.spare * 1000))
+    if waited > 0:
+        await page.wait_for_timeout(waited)
     return await outcome(page, seen.doc, how.files, began)
 
 
@@ -599,21 +728,39 @@ async def seed_cookies(context, url, header):
         try:
             await context.add_cookies(cookies)
         except Exception as exc:
-            log.warning("could not seed cookies: %s", exc)
+            log.warning("could not seed cookies: %s", urls.bare(str(exc)))
 
 
 def hard_limit(how):
-    """Seconds one load may hold its page slot: every wait how allows, one after
-    another, HARD_MARGIN_S for the visitor's wandering and the reads between them,
-    and SHOT_S for a screenshot when one is asked for.
+    """Seconds until render() stops a load: what is left of its request's time.
 
-    HOOK, for after 2026-12-26: how.timeout becomes the deadline of
-    the whole request, and this becomes what is left of it. Until then timeout
-    bounds each navigation step alone (the load, a download), and this is the one bound on their sum.
+    Every wait the load makes comes out of it: the navigation, a download, a
+    challenge, the settle, the visitor's wandering, waitFor, the reads and a
+    screenshot. Nothing is added for any of them, so the caller has its answer
+    by its timeout.
     """
-    steps = 1 + bool(how.files)
-    shot = SHOT_S if how.shot is not None else 0
-    return (how.timeout * steps + how.wait_after_load) / 1000 + LOAD_BASE_S + shot
+    return how.left
+
+
+# The loads under way, each a task of its own: see render().
+LOADS: set[asyncio.Task] = set()
+
+
+def reaped(task):
+    """A load's task is done: forget it, and take its error, which a stopped load has
+    nobody left to give to."""
+    LOADS.discard(task)
+    if not task.cancelled():
+        task.exception()
+
+
+async def slotted(browser, url, how):
+    """visit(), then the load's count and its page slot given back."""
+    try:
+        return await visit(browser, url, how)
+    finally:
+        holder.end()
+        pages.release()
 
 
 async def visit(browser, url, how):
@@ -634,7 +781,9 @@ async def visit(browser, url, how):
         if lowered.get("cookie"):
             await seed_cookies(context, url, lowered["cookie"])
         page = await context.new_page()
-        extra = {k: v for k, v in how.headers.items() if k.lower() not in ("user-agent", "cookie")}
+        # The one header sent as the caller wrote it. It is the browser's own, so it
+        # rides on every request the page makes, as a browser's does.
+        extra = {k: v for k, v in how.headers.items() if k.lower() == "accept-language"}
         if extra:
             await page.set_extra_http_headers(extra)
         result = await load(page, url, how)
@@ -647,17 +796,43 @@ async def visit(browser, url, how):
         await add_shot(page, result, how.shot)
         return result
     finally:
+        await to_the_end(shut(page, context, url))
+
+
+async def shut(page, context, url):
+    """Close a load's page and its context, within CLOSE_S for the two."""
+
+    async def both():
         for closable in (page, context):
             if closable is not None:
                 try:
-                    await asyncio.wait_for(closable.close(), CLOSE_S)
-                except TimeoutError:
-                    # What will not close stays in the browser, so the browser goes
-                    # as soon as nothing else is using it.
-                    holder.spoiled = True
-                    log.warning("a page of %s would not close", registrable_domain(url))
+                    await closable.close()
                 except Exception as exc:  # a dead browser has nothing left to close
-                    log.debug("closing a page of %s: %s", registrable_domain(url), exc)
+                    log.debug("closing a page of %s: %s", registrable_domain(url), urls.bare(str(exc)))
+
+    try:
+        await asyncio.wait_for(both(), CLOSE_S)
+    except TimeoutError:
+        # What will not close stays in the browser, so the browser goes
+        # as soon as nothing else is using it.
+        holder.spoiled = True
+        log.warning("a page of %s would not close", registrable_domain(url))
+
+
+async def to_the_end(work):
+    """Run work to its end, however often this task is cancelled meanwhile, and only
+    then pass the cancellation on. A load is stopped by cancelling it, and a
+    stop that lands while its page is closing must not leave the page open."""
+    task = asyncio.ensure_future(work)
+    stopped = None
+    while not task.done():
+        try:
+            await asyncio.shield(task)
+        except asyncio.CancelledError as exc:
+            stopped = exc
+    if stopped is not None:
+        raise stopped
+    return task.result()
 
 
 async def render(url, how, deadline=None):
@@ -671,9 +846,14 @@ async def render(url, how, deadline=None):
     saves them back afterwards. A blocked page saves nothing, and discards the
     jar unless how.judge is false.
 
-    The load is stopped at hard_limit(how) whatever the page is doing, so no
-    page can keep a page slot or, through the caller, its site's lock. The stop
-    is worded as a navigation timeout and answered the same way.
+    The load is stopped at hard_limit(how), its request's deadline, whatever
+    the page is doing, so no page can keep its caller past its timeout or,
+    through the caller, its site's lock. The stop is worded as a navigation
+    timeout and answered the same way.
+
+    The load runs in a task of its own, which holds the page slot. A stopped
+    load's caller is answered at once, and the task closes the page behind it,
+    within CLOSE_S, before it gives the slot back.
     """
     if deadline is not None:
         waited = max(0.1, deadline - time.monotonic())
@@ -688,19 +868,32 @@ async def render(url, how, deadline=None):
     else:
         await pages.acquire()
     try:
+        if how.deadline is None:
+            how = replace(how, deadline=time.monotonic() + how.timeout / 1000)
         # holder.begin() checks the browser's age and counts this load as open
-        # in one step, so a recycle never closes the browser under a load.
-        browser = await holder.begin()
-        limit = hard_limit(how)
+        # in one step, so a recycle never closes the browser under a load. A
+        # relaunch it waits for goes on without it once its time is up.
         try:
-            return await asyncio.wait_for(visit(browser, url, how), limit)
+            browser = await asyncio.wait_for(holder.begin(), max(how.left, 0.001))
         except TimeoutError:
-            log.warning("load of %s stopped after %ds", registrable_domain(url), limit)
-            raise RuntimeError("Timeout %dms exceeded: the load was stopped" % (limit * 1000)) from None
-        finally:
-            holder.end()
-    finally:
+            raise out_of_time(how, "waiting for the browser") from None
+    except BaseException:
         pages.release()
+        raise
+    # From here the count and the slot are the task's to give back.
+    task = asyncio.create_task(slotted(browser, url, how))
+    LOADS.add(task)
+    task.add_done_callback(reaped)
+    try:
+        done, _ = await asyncio.wait({task}, timeout=hard_limit(how))
+    except asyncio.CancelledError:
+        task.cancel()
+        raise
+    if not done:
+        task.cancel()
+        log.warning("load of %s stopped at its timeout of %dms", registrable_domain(url), how.timeout)
+        raise out_of_time(how, "loading: the load was stopped")
+    return task.result()
 
 
 def is_raw(ctype):

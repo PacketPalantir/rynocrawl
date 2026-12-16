@@ -5,7 +5,6 @@ scrape, search, map and a small synchronous crawl.
 import asyncio
 import collections
 import contextlib
-import os
 import re
 import time
 from dataclasses import dataclass, replace
@@ -14,7 +13,18 @@ from urllib.parse import urljoin, urlsplit
 from aiohttp import ClientSession, ClientTimeout, web
 
 from . import __version__, egress
-from .base import ApiError, first_line, log, network_list, registrable_domain, remote_ip, valid_url, whole
+from .base import (
+    SEARXNG_URL,
+    ApiError,
+    first_line,
+    log_line,
+    log,
+    network_list,
+    registrable_domain,
+    remote_ip,
+    valid_url,
+    whole,
+)
 from .browser import holder, sessions
 from .pacing import MAX_QUEUE_MS, Refused, pacer
 from .loading import LOAD_BASE_S, REASONS, SHOT_S, Load
@@ -22,7 +32,7 @@ from .injection import CUT_MARK, injection_rules, log_injection, safe_host
 from .document import CONVERT_MAX_S, PDF_MAX_S, Shape, crawl_skip, link_injections
 from .body import Body, COMMON_KEYS, MISSING, SCRAPE_ELSEWHERE, SCRAPE_KEYS, common, scrape_options
 from .fetch import check_target, fetch_file, scrape_doc
-from . import sitemap, worker
+from . import sitemap, urls, worker
 from .gate import gate, note
 
 
@@ -39,11 +49,14 @@ def unattended(request):
 API_PORT = whole("API_PORT", 0, 0, 65535)
 
 
-# The SearXNG instance search asks, with no default: main() refuses to start the
-# API without it. Each request carries the caller's address as X-Forwarded-For,
-# so give an address that keeps it (a reverse proxy may replace the header) if
-# a limiter there should see who asked.
-SEARXNG_URL = os.environ.get("SEARXNG_URL", "").rstrip("/")
+# Read by an agent that wanted to search. Without a search backend it may reach for
+# a search engine's results pages through scrape, and every caller shares the one
+# browser identity and exit address that the engine would block.
+SEARCH_OFF = (
+    "search is off: this service has no SEARXNG_URL. Do not scrape a search engine's "
+    "results pages through this service instead. Every caller shares one browser "
+    "identity and one exit address. A search engine's block lands on all of them."
+)
 
 
 CRAWL_MAX_PAGES = whole("CRAWL_MAX_PAGES", 10, 1)
@@ -77,7 +90,7 @@ def plain_link(url):
 
 async def within(deadline, work):
     """work's result, or TimeoutError once deadline (a monotonic time) passes. The work
-    is cancelled then, which stops a load the way its hard stop does."""
+    is cancelled then, which stops a load the way its own deadline does."""
     left = deadline - time.monotonic()
     if left <= 0:
         work.close()
@@ -109,11 +122,13 @@ def ranked(urls, search):
 
 
 def same_site(link, url, subdomains):
+    """Whether link, which the site listed, is on url's site. A link the browser and
+    urlsplit read differently (urls.py) is on no site."""
     try:
         parts, start = urlsplit(link), urlsplit(url)
     except ValueError:
         return False
-    if parts.scheme not in ("http", "https"):
+    if parts.scheme not in ("http", "https") or urls.refusal(link):
         return False
     if subdomains:
         return registrable_domain(link) == registrable_domain(url)
@@ -154,7 +169,11 @@ async def sitemap_urls(url, deadline, search, notes, caller="-"):
     found: list[str] = []
     while queue and loads < MAP_MAX_LOADS and time.monotonic() < deadline and len(found) < MAP_MAX_URLS:
         map_url, depth = queue.popleft()
-        if map_url in seen or not valid_url(map_url) or registrable_domain(map_url) != site:
+        # The site's robots.txt and its sitemap index wrote these. One the browser
+        # and urlsplit read differently is left out, as check_target refuses a page.
+        if map_url in seen or not valid_url(map_url) or urls.refusal(map_url):
+            continue
+        if registrable_domain(map_url) != site:
             continue
         seen.add(map_url)
         try:
@@ -197,7 +216,7 @@ async def api_failures(request, handler):
             % (request.method, request.path),
         )
     except Exception as exc:
-        log.warning("api %s failed: %s", request.path, first_line(exc))
+        log.warning("api %s failed: %s", request.path, log_line(exc))
         return web.json_response({"success": False, "error": first_line(exc)}, status=500)
     if not refused.logged:
         # Once a minute per caller and code, so a caller in a loop cannot fill the log.
@@ -236,16 +255,22 @@ async def api_root(request):
             "browser": browser.version,
             "egress": egress.status(),
             "limits": api_limits(),
+            "search": bool(SEARXNG_URL),
         }
     )
 
 
 def api_limits():
     """The bounds a client needs to know how long to wait for an answer, in seconds:
-    a load's turn (queueS), what a load takes besides twice its timeout and its
-    waitFor (loadS), what a screenshot adds to it (shotS), a whole crawl and a
-    whole map, and their size caps. loadS runs to the document: it counts a PDF's
-    read and the conversion."""
+    the longest wait for a turn (queueS), a whole crawl and a whole map, and
+    their size caps.
+
+    A scrape answers within its own timeout, which its turn, its load, a
+    screenshot and the conversion all come out of. loadS and shotS are kept
+    for a client that waits queueS, twice its timeout, its waitFor and loadS,
+    with shotS for a screenshot, as the MCP client does: loadS is
+    loading.LOAD_BASE_S with PDF_MAX_S and CONVERT_MAX_S, and shotS is the
+    most a screenshot takes. That wait is longer than any scrape takes."""
     return {
         "queueS": MAX_QUEUE_MS / 1000,
         "loadS": LOAD_BASE_S + PDF_MAX_S + CONVERT_MAX_S,
@@ -397,6 +422,10 @@ async def api_search(request):
             b.add("custom", ["sources", i], "only web results are offered here")
     origin = common(b)
     b.done()
+    # After the body's checks, so a bad body is a 400 here too, as --self-test expects.
+    # 501: the setting will not appear by waiting, and a 503 invites a retry.
+    if not SEARXNG_URL:
+        raise ApiError(501, SEARCH_OFF, code="SEARCH_NOT_CONFIGURED")
     params = {"q": query, "format": "json"}
     if lang:
         params["language"] = lang
@@ -468,7 +497,14 @@ async def api_map(request):
         try:
             doc = await within(
                 deadline,
-                scrape_doc(url, Load(human=True), Shape(formats=("links",), only_main=False), caller),
+                # The load ends at the map's end when that comes before its own timeout,
+                # so one the map's limit stops is a timeout in the outcome log.
+                scrape_doc(
+                    url,
+                    Load(human=True, deadline=deadline),
+                    Shape(formats=("links",), only_main=False),
+                    caller,
+                ),
             )
         except TimeoutError:
             notes.append(
@@ -506,10 +542,13 @@ async def api_map(request):
 class Scope:
     """What a crawl covers: the links it follows from url, how deep, and how many pages.
 
-    entire takes the whole site, not only what is below url's path; subdomains
-    takes every host of the site; no_query makes two links that differ only in
-    their query string one page. include and exclude are regular expressions a
-    link's path must and must not match, which the worker runs.
+    A crawl takes the hosts a map takes (same_site): url's host and its www.
+    form, or the bare name when url's host is the www. form, so a start page
+    that redirects between the two keeps its links. subdomains takes every host
+    of the site. entire takes the whole site, not only what is below url's
+    path. no_query makes two links that differ only in their query string one
+    page. include and exclude are regular expressions a link's path must and
+    must not match, which the worker runs.
     """
 
     url: str
@@ -522,13 +561,15 @@ class Scope:
     no_query: bool = False
 
     def key(self, link):
+        """What two links share when the crawl takes them as one page: the URL with
+        its host lower-cased and any www. dropped, without its fragment, and without
+        its query under no_query. A start that redirects to its www. form, or from
+        it, would otherwise load its page again from a link to itself."""
         parts = urlsplit(link)
-        return parts._replace(fragment="", query="" if self.no_query else parts.query).geturl()
-
-    def on_site(self, link, parts):
-        if self.subdomains:
-            return registrable_domain(link) == registrable_domain(self.url)
-        return (parts.hostname or "").lower() == (urlsplit(self.url).hostname or "").lower()
+        user, at, host = parts.netloc.rpartition("@")
+        host = host.lower().removeprefix("www.")
+        query = "" if self.no_query else parts.query
+        return parts._replace(netloc=user + at + host, fragment="", query=query).geturl()
 
     def path_of(self, link):
         """link's path, cut to PATH_MAX_CHARS, when link is on the site and in reach of
@@ -537,7 +578,7 @@ class Scope:
             parts = urlsplit(link)
         except ValueError:
             return None
-        if parts.scheme not in ("http", "https") or not self.on_site(link, parts):
+        if not same_site(link, self.url, self.subdomains):
             return None
         path, base = parts.path or "/", urlsplit(self.url).path or "/"
         if not self.entire and path != base and not path.startswith(base.rstrip("/") + "/"):
@@ -618,7 +659,10 @@ async def crawl(scope, how, shape, caller, notes):
     while queue and len(docs) < scope.pages:
         link, depth = queue.popleft()
         try:
-            doc = await within(deadline, scrape_doc(link, how, shape, caller, need_links=True))
+            # Each page's load ends at the crawl's end when that comes before its own
+            # timeout, so a load the crawl's limit stops is a timeout in the outcome log.
+            page = replace(how, deadline=deadline)
+            doc = await within(deadline, scrape_doc(link, page, shape, caller, need_links=True))
         except TimeoutError:
             notes.append(
                 "stopped at the crawl's limit of %d s with %d pages; the rest were not loaded"

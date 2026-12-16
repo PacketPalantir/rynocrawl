@@ -78,12 +78,22 @@ limits this service runs with, so a client can quote them:
 `open` and `navigate` refuse with 400 a URL the API would refuse, such as a
 single-label host like `localhost` or a host with a percent escape. One site
 has one cookie jar, turn and cooldown however its host is written: percent
-escapes, Unicode and punycode name the same site.
+escapes, Unicode and punycode name the same site. A URL whose host the browser
+and Python read differently, such as `http://a.example\@b.example/`, is
+refused with a `refused:` note, and nothing loads.
 
 A reply's snapshot is at most 2,000,000 characters. A longer one is cut at a
 line end, with a note that gives both lengths. A reply carries at most 40
 notes, then one that counts the rest. A request a page makes to a refused
 address is noted, and the action still waits for its own navigation.
+
+With `REFUSE_RESULTS_PAGES` on, a session loads no search engine's results
+page in a tab. The navigate action, an open's URL, and a link, form or script
+on the page are all refused. The tab stays where it was, and the reply carries
+a `refused:` note that names the rule the URL matched. A site's own redirect
+to a results page loads.
+[Configuration](configuration.md#search-engines-results-pages) lists the
+pages.
 
 ## Several sessions per token
 
@@ -113,8 +123,17 @@ that for each call.
 
 - Each action is stopped at a bound summed from its own steps.
 - An action stopped at its bound answers 504. The session stays open if its
-  page still answers, and is closed if not.
+  page still answers, and is closed if not. Its tabs stop loading before the
+  session takes another action, so a navigation the action started is given
+  up. The page stays where it was. A navigation still waiting for its turn at
+  the Pacer is never sent, and spends nothing: no place in the minute or the
+  hour, and no gap for its site.
 - An open that does not finish in time answers 504, and the session is closed.
+- An open whose session is closed before its browser context is ready, as one
+  is at `SESSION_MAX_S`, answers 410: "the session was closed while it
+  opened; open another".
+- A client that disconnects does not stop its action, which runs to its own
+  bound.
 - Each main-frame navigation waits its turn at the Pacer for up to
   `SESSION_QUEUE_MS`. A navigation the Pacer refuses is stopped, with a
   `refused:` note in the reply and an outcome line in the log.
@@ -132,7 +151,8 @@ cannot type in time.
 An `act` caller can type a secret from its vault with `type_secret`. The
 caller sends the value, its `kind`, and the hosts of the vault item's
 websites. The service types the value only into an https page and frame on one
-of those hosts, and only into a field its kind fits:
+of those hosts, or that host with `www.` added or taken away, and only into a
+field its kind fits:
 
 | `kind` | Vault field | Typed into |
 |---|---|---|
@@ -144,12 +164,17 @@ A textarea takes only a value sent with `"concealed": false`. A concealed
 value with no `kind` is taken as a `password`. A field that does not fit is a
 400 that names the rule, and nothing is typed.
 
+A page on a subdomain of an item's host is refused with a 403 that names the
+host, and nothing is typed. A subdomain can be another login, or someone
+else's pages. When it is the same login, add that host to the item's websites.
+
 - Every reply for the rest of the session shows the value as `[secret]`,
   unless the caller sent it with `"concealed": false`. That covers the URL,
   the title, the notes, the snapshot, the tab list and errors.
-- The value is masked in every form a reply can carry it in: as typed, in each
-  URL and form encoding Firefox uses, percent-encoded in upper or lower case,
-  and with the snapshot's JSON and YAML escapes.
+- The value is masked in each of these spellings: as typed, in each URL and
+  form encoding Firefox uses and the ones a page's script is likely to write,
+  percent-encoded in upper or lower case, and with the snapshot's JSON and
+  YAML escapes. A page that writes it any other way, such as base64, shows it.
 - A dialog's text and an action's error are masked before they are shortened,
   so a cut never leaves part of a secret.
 - The field a concealed value was typed into shows as `[secret]` in every
@@ -172,15 +197,29 @@ phrase split across snapshot lines is found too. A reply that trips a rule
 carries `injection`, which names the rules under `snapshot`, `title`, `url`
 and `notes`, and a note that says so.
 
+A snapshot of 2,000,000 characters is scanned in about 2 seconds, and one
+built to be slow in about 20. A scan stops with its action when the action is
+stopped at its bound.
+
 For a caller in `UNATTENDED_CALLERS`, the text that tripped is cut, and
 `injection.cut` counts the cuts. A snapshot line keeps its indent, role and
 ref, and loses its text. A title, URL or note becomes a marker.
+
+Such a caller's `screenshot` action answers 403 `SCREENSHOT_REFUSED`, since an
+image cannot be screened. The session stays open, and the snapshot carries the
+page's text.
 
 ## Browse mode
 
 A `browse` session refuses every request but GET, HEAD and OPTIONS, including
 requests from the page's own scripts. The one exception is a bot wall's
-challenge answer.
+challenge answer: a request to a challenge vendor's host, such as
+`challenges.cloudflare.com`, or to `/cdn-cgi/challenge-platform/` on the
+registrable domain of the page that sends it.
+
+The rule reads each request as the page sent it. A site that answers its own
+challenge POST with a 307 or 308 sends the browser on, with the same POST, to
+the address it names, on any site, and the session does not see it.
 
 A WebSocket's frames are not requests, and this rule does not reach them. A
 browse session's page can open a WebSocket and send frames to any host the

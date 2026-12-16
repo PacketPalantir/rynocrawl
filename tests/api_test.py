@@ -14,6 +14,7 @@ import logging
 import os
 import struct
 import sys
+import types
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
@@ -785,6 +786,58 @@ async def t_refusal_lines(http, fx):
     )
 
 
+async def t_refusal_memory(http, fx):
+    lines = []
+
+    class Catch(logging.Handler):
+        def emit(self, record):
+            lines.append(record.getMessage())
+
+    def refuse(key):
+        request = types.SimpleNamespace(method="POST", path="/v2/scrape", remote="192.0.2.1")
+        gate.note(request, gate.ApiError(403, "refused", code="HOST_REFUSED"), key=key)
+
+    log = harness.service_log()
+    catch = Catch()
+    was = gate.LOG_EVERY_S, gate.LOGGED_MAX, log.propagate
+    gate._logged.clear()
+    gate.LOG_EVERY_S, gate.LOGGED_MAX = 1, 100
+    log.addHandler(catch)
+    log.propagate = False
+    try:
+        # A key refused again inside its window is held back, while 50 others write a line each.
+        refuse("a")
+        refuse("a")
+        for i in range(50):
+            refuse(("b", i))
+        refuse("a")
+        expect(len(lines) == 51, "a held key wrote again: %d lines, wanted 51" % len(lines))
+        # Many distinct keys: the memory stays at its cap, and each first refusal is logged.
+        biggest = 0
+        for i in range(2000):
+            refuse(("c", i))
+            biggest = max(biggest, len(gate._logged))
+        expect(biggest <= 100, "the refusal log remembered %d keys, wanted at most 100" % biggest)
+        expect(len(lines) == 2051, "%d lines for 2000 new keys, wanted 2000" % (len(lines) - 51))
+        # A key with refusals held back outlives its window, so the next line counts them.
+        refuse("d")
+        refuse("d")
+        await asyncio.sleep(1.1)
+        # Past the window, a key that held nothing back is dropped.
+        refuse("e")
+        expect(
+            set(gate._logged) <= {"d", "e"} and "d" in gate._logged,
+            "after the window the refusal log keeps %d keys: %s"
+            % (len(gate._logged), list(gate._logged)[:5]),
+        )
+        refuse("d")
+        expect(lines[-1].endswith("(1 more since the last line like this)"), "the last line: %s" % lines[-1])
+    finally:
+        gate.LOG_EVERY_S, gate.LOGGED_MAX, log.propagate = was
+        log.removeHandler(catch)
+        gate._logged.clear()
+
+
 async def t_pdf(http, fx):
     for path in ("/doc.pdf", "/noext", "/attach"):
         d = await scrape(http, site(path))
@@ -996,6 +1049,59 @@ async def t_search(http, fx, searx):
     SEARX["mode"] = "ok"
 
 
+async def search_flag(http):
+    """GET /'s search field."""
+    async with http.get(harness.API + "/") as r:
+        expect(r.status == 200, "GET / answered %s" % r.status)
+        return (await r.json()).get("search", "missing")
+
+
+async def t_search_off(http, fx, searx):
+    """With no SEARXNG_URL, search is a 501 that names the setting, after the body's
+    checks: a bad body is still a 400. SearXNG is never asked. GET / says which."""
+    got = await search_flag(http)
+    expect(got is True, "GET / with SEARXNG_URL set: search is %r" % got)
+    was, api.SEARXNG_URL = api.SEARXNG_URL, ""
+    asked = len(searx.requests)
+    try:
+        got = await search_flag(http)
+        expect(got is False, "GET / with no SEARXNG_URL: search is %r" % got)
+        for body in (
+            {"query": "x"},
+            {
+                "query": "rynocrawl test",
+                "limit": 2,
+                "tbs": "qdr:w",
+                "lang": "en",
+                "origin": "claude-code-mcp",
+            },
+        ):
+            st, b = await post(http, "/v2/search", body)
+            expect(
+                st == 501 and b.get("success") is False and b.get("code") == "SEARCH_NOT_CONFIGURED",
+                "a search with no SEARXNG_URL: %s %s" % (st, b),
+            )
+            said = b.get("error", "")
+            expect(
+                "SEARXNG_URL" in said and "results pages" in said,
+                "the 501 names neither the setting nor results pages: %s" % said,
+            )
+        # The MCP client's --self-test body: its one invalid field, reported alone.
+        body, invalid = SELF_TEST["search"]
+        st, b = await post(http, "/v2/search", body)
+        paths = [d["path"][:1] for d in b.get("details") or []]
+        expect(
+            st == 400 and paths == [[invalid]], "the self-test's search with no SEARXNG_URL: %s %s" % (st, b)
+        )
+        st, b = await post(http, "/v2/search", {"query": "x", "scrapeOptions": {}})
+        expect(st == 400, "a search with scrapeOptions and no SEARXNG_URL: %s %s" % (st, b))
+        st, b = await post(http, "/v2/search", None, raw="not json")
+        expect(st == 400, "a search that is not JSON, with no SEARXNG_URL: %s %s" % (st, b))
+    finally:
+        api.SEARXNG_URL = was
+    expect(len(searx.requests) == asked, "SearXNG was asked with no SEARXNG_URL")
+
+
 async def t_map(http, fx):
     st, b = await post(http, "/v2/map", {"url": site("/"), "limit": 100})
     expect(st == 200 and b["success"] is True, "map: %s %s" % (st, b))
@@ -1137,11 +1243,13 @@ async def main():
         ("a screenshot of the window, the full page and a viewport", t_screenshot),
         ("a screenshot's quality, caps and refusals", t_screenshot_limits),
         ("a log line for each refusal", t_refusal_lines),
+        ("the refusal log's memory is bounded", t_refusal_memory),
         ("PDFs", t_pdf),
         ("chrome by class, footers, tab panels", t_chrome),
         ("prompt injection: flagged, and cut for the unattended", t_injection),
         ("the guard", lambda h, f: t_guard(h, f, inner)),
         ("search through SearXNG", lambda h, f: t_search(h, f, searx)),
+        ("search with no SEARXNG_URL", lambda h, f: t_search_off(h, f, searx)),
         ("map from sitemaps", t_map),
         ("a small synchronous crawl", t_crawl),
         ("an outcome line per load", t_outcome),

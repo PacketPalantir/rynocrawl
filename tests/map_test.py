@@ -16,6 +16,7 @@ import faulthandler
 import gzip
 import json
 import os
+import socket
 import sys
 import time
 
@@ -56,11 +57,45 @@ HOSTILE = (
 TRAP = "/" + "a" * 50 + "!"
 
 
+SM = "http://www.sitemaps.org/schemas/sitemap/0.9"
+IMAGE = "http://www.google.com/schemas/sitemap-image/1.1"
+
+# The fixture site's www. form, which run.sh does not name: t_www_crawl resolves
+# it to the fixture's address while it runs.
+WWW = "www.site.test"
+
+
 def urlset(*urls):
     return (
         '<?xml version="1.0" encoding="UTF-8"?><urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">'
         + "".join("<url><loc>%s</loc></url>" % u for u in urls)
         + "</urlset>"
+    )
+
+
+def www_pages(path, host):
+    """/to-www/ on site.test redirects to its www. form, and /to-bare/ on www.site.test
+    to the bare name. The page each lands on links first to itself, which the crawl
+    has loaded, and to another subdomain and another site, which it leaves alone,
+    then to a page on its own host and one on the start's host."""
+    top, start, landed = (
+        ("/to-www/", "site.test", WWW) if path.startswith("/to-www/") else ("/to-bare/", WWW, "site.test")
+    )
+    if path == top and host == start:
+        raise web.HTTPMovedPermanently(site(top, landed))
+    if path == top:
+        links = (
+            top,
+            site(top + "sub", "sub.site.test"),
+            site(top + "other", "other.test"),
+            "a",
+            site(top + "b", start),
+        )
+        body = "".join("<a href='%s'>%s</a>" % (u, u) for u in links)
+    else:
+        body = "<p>page %s</p>" % path
+    return web.Response(
+        text="<!doctype html><title>%s</title><main>%s</main>" % (path, body), content_type="text/html"
     )
 
 
@@ -70,6 +105,8 @@ async def handler(fx, request):
     def html(body, status=200):
         return web.Response(text=body, status=status, content_type="text/html")
 
+    if path.startswith(("/to-www/", "/to-bare/")):
+        return www_pages(path, host)
     if host == "site.test":
         if path == "/robots.txt":
             return web.Response(
@@ -208,6 +245,95 @@ async def t_sitemap_reader(http, fx):
     expect(sitemap.read(HOSTILE, 5000) == (False, []), "the hostile sitemap gave URLs")
     took = time.monotonic() - started
     expect(took < 0.5, "the hostile sitemap took %.2fs to read" % took)
+
+
+async def t_sitemap_prefix(http, fx):
+    # The sitemap's namespace under a prefix, as ElementTree writes it (ns0:).
+    text = (
+        "<?xml version='1.0'?><sm:urlset xmlns:sm='%s'><sm:url><sm:loc>http://a.test/</sm:loc></sm:url>"
+        "<sm:url><SM:LOC> http://b.test/?x=1&amp;y=2 </SM:LOC></sm:url></sm:urlset>" % SM
+    )
+    got = sitemap.read(text, 100)
+    expect(got == (False, ["http://a.test/", "http://b.test/?x=1&y=2"]), "a prefixed urlset: %s" % (got,))
+    text = (
+        '<ns0:sitemapindex xmlns:ns0="%s"><ns0:sitemap><ns0:loc>http://a.test/1.xml</ns0:loc></ns0:sitemap>'
+        "<ns0:sitemap><ns0:loc>http://a.test/2.xml</ns0:loc></ns0:sitemap></ns0:sitemapindex>" % SM
+    )
+    got = sitemap.read(text, 100)
+    expect(got == (True, ["http://a.test/1.xml", "http://a.test/2.xml"]), "a prefixed index: %s" % (got,))
+    expect(sitemap.locs(text, 1) == ["http://a.test/1.xml"], "the limit: %s" % sitemap.locs(text, 1))
+    # An image's <image:loc> is another namespace's, and names no page.
+    for root, loc in (("urlset xmlns='%s'" % SM, "loc"), ("sm:urlset xmlns:sm='%s'" % SM, "sm:loc")):
+        text = (
+            "<%s xmlns:image='%s'><url><%s>http://a.test/p</%s><image:image><image:loc>http://a.test/i.jpg"
+            "</image:loc></image:image></url></%s>" % (root, IMAGE, loc, loc, root.split()[0])
+        )
+        got = sitemap.read(text, 100)
+        expect(got == (False, ["http://a.test/p"]), "an image sitemap under <%s>: %s" % (root, got))
+    # A megabyte of unclosed prefixed tags, and of near misses for a prefixed root.
+    hostile = (
+        "<sm:urlset xmlns:sm='%s'>" % SM + "<sm:loc>" * 120_000 + "</sm:urlset>",
+        ("<" + "a" * 63 + ":sitemapinde") * 13_000 + "<sm:loc>x</sm:loc>",
+    )
+    for text in hostile:
+        started = time.monotonic()
+        got = sitemap.read(text, 5000)
+        took = time.monotonic() - started
+        expect(got[1] in ([], ["x"]), "a hostile prefixed sitemap gave %s" % got[1][:5])
+        expect(took < 0.5, "a hostile prefixed sitemap took %.2fs to read" % took)
+
+
+async def t_scope_hosts(http, fx):
+    cases = [
+        ("http://site.test/", "http://www.site.test/x", True),
+        ("http://site.test/", "http://WWW.Site.test:8080/x", True),
+        ("http://www.site.test/", "http://site.test/x", True),
+        ("http://site.test/", "http://sub.site.test/x", False),
+        ("http://www.site.test/", "http://sub.site.test/x", False),
+        ("http://site.test/", "http://wwwsite.test/x", False),
+        ("http://site.test/", "http://www.other.test/x", False),
+        ("http://site.test/", "ftp://www.site.test/x", False),
+    ]
+    for start, link, want in cases:
+        got = api.Scope(start, pages=1, entire=True).path_of(link) is not None
+        expect(got == want, "a crawl from %s follows %s: %s, wanted %s" % (start, link, got, want))
+    # One page under both names: a start that redirects to its www. form, or from it, is not loaded twice.
+    for start in ("http://site.test/", "http://www.site.test/"):
+        scope = api.Scope(start, pages=1)
+        keys = {
+            scope.key(u)
+            for u in ("http://site.test/x", "http://WWW.site.test/x#top", "http://www.Site.test/x")
+        }
+        expect(len(keys) == 1, "a crawl from %s takes the www. form's /x as another page: %s" % (start, keys))
+        expect(scope.key("http://sub.site.test/x") not in keys, "a crawl takes sub.site.test as site.test")
+    wide = api.Scope("http://site.test/", pages=1, entire=True, subdomains=True)
+    expect(wide.path_of("http://sub.site.test/x") == "/x", "allowSubdomains leaves out sub.site.test")
+    expect(wide.path_of("http://other.test/x") is None, "allowSubdomains takes other.test")
+
+
+async def t_www_crawl(http, fx):
+    real = socket.getaddrinfo
+
+    def resolve(host, *args, **kwargs):
+        return real("site.test" if host == WWW else host, *args, **kwargs)
+
+    socket.getaddrinfo = resolve
+    try:
+        for top, start, landed in (("/to-www/", "site.test", WWW), ("/to-bare/", WWW, "site.test")):
+            st, b = await post(http, "/v2/crawl", {"url": site(top, start)})
+            urls = [d["metadata"]["sourceURL"] for d in b.get("data") or []]
+            want = [site(top, start), site(top + "a", landed), site(top + "b", start)]
+            expect(
+                st == 200 and urls == want and "warning" not in b,
+                "a crawl from %s: %s %s, wanted %s"
+                % (site(top, start), st, urls or json.dumps(b)[:300], want),
+            )
+            expect(
+                not fx.hits(top + "sub", "sub.site.test") and not fx.hits(top + "other", "other.test"),
+                "a crawl from %s left the www. form" % site(top, start),
+            )
+    finally:
+        socket.getaddrinfo = real
 
 
 async def t_hostile_map(http, fx):
@@ -352,8 +478,11 @@ async def main():
         ("registrable domains by the public suffix list", t_registrable),
         ("jars named for a public suffix are dropped", t_suffix_jars),
         ("the sitemap reader", t_sitemap_reader),
+        ("the sitemap reader takes the sitemap's namespace prefix", t_sitemap_prefix),
         ("a hostile sitemap leaves the loop free", t_hostile_map),
         ("map reports its page loads", t_credits),
+        ("a crawl takes the hosts map takes", t_scope_hosts),
+        ("a crawl follows its start's www. form, after a redirect either way", t_www_crawl),
         ("a runaway crawl pattern stops the crawl, and its pages stand", t_runaway_pattern),
         ("a crawl's stop note is fixed words", t_stop_note),
         ("the worker", t_worker),

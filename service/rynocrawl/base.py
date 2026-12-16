@@ -9,9 +9,9 @@ import math
 import os
 import re
 import sys
-from urllib.parse import unquote, urlsplit
+from urllib.parse import urlsplit
 
-from . import psl
+from . import psl, urls
 
 
 def _raw(name):
@@ -78,14 +78,47 @@ def network_list(name):
 DATA_DIR = os.environ.get("DATA_DIR", "/data")
 
 
+# The SearXNG instance search asks (api.py), with no default. Unset, search is
+# off: it answers 501 SEARCH_NOT_CONFIGURED, and GET / says "search": false.
+# Scrape, map, crawl and sessions never use it. A refused results page names the
+# search tool only when there is one (engines.py). Each request carries the
+# caller's address as X-Forwarded-For, so give an address that keeps it (a
+# reverse proxy may replace the header) if a limiter there should see who asked.
+SEARXNG_URL = os.environ.get("SEARXNG_URL", "").rstrip("/")
+
+
 log = logging.getLogger("rynocrawl")
 
 
 def write_json(path, data):
+    """Write data to path whole, as a file only the service's user can read: a jar
+    holds a site's cookies."""
     tmp = path + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with open(fd, "w", encoding="utf-8") as f:
+        # A temp file that a stopped write left behind keeps the mode it had.
+        os.fchmod(fd, 0o600)
         json.dump(data, f)
     os.replace(tmp, path)
+
+
+def private_jars():
+    """Close the cookie jars under DATA_DIR to every user but the service's: each
+    directory of them 0700 and each file in one 0600.
+
+    Run once at start, for the jars an earlier version wrote with the default
+    mode. write_json gives each new one 0600 itself.
+    """
+    os.makedirs(os.path.join(DATA_DIR, "sites"), mode=0o700, exist_ok=True)
+    for top in ("sites", "accounts"):
+        for folder, _, names in os.walk(os.path.join(DATA_DIR, top)):
+            for path, mode in [(folder, 0o700)] + [(os.path.join(folder, n), 0o600) for n in names]:
+                try:
+                    if not os.path.islink(path):
+                        os.chmod(path, mode)
+                except OSError as exc:
+                    # A file another user owns, on a bind mount, say.
+                    log.warning("could not set %s to mode %o: %s", path, mode, exc.strerror or exc)
 
 
 def valid_url(url):
@@ -100,19 +133,15 @@ def registrable_domain(url):
     """The site url is on, by the public suffix list: bbc.co.uk for a.bbc.co.uk, and
     a.github.io for a.github.io. An IP literal is its own site.
 
-    The host is read as a browser reads it, so each way of writing one name is
-    one site: %61 is a, and a name in Unicode is its punycode. A host that is
-    no plain name read that way stays as written.
+    The host is the one the browser loads (urls.read), so the Pacer, a cooldown
+    and a jar are keyed on the site a load goes to, and each way of writing one
+    name is one site: %61 is a, and a name in Unicode is its xn-- form. A URL
+    the browser reads no host in keeps urlsplit's host, as written.
     """
-    host = (urlsplit(url).hostname or "").rstrip(".")
-    if "%" in host or not host.isascii():
-        try:
-            plain = unquote(host).lower().encode("idna").decode("ascii").rstrip(".")
-        except UnicodeError:
-            plain = ""
-        if re.fullmatch(r"[a-z0-9_.-]+", plain):
-            host = plain
-    return psl.registrable(host)
+    seen = urls.read(url)
+    if seen is not None:
+        return psl.registrable(seen.host)
+    return psl.registrable((urlsplit(url).hostname or "").rstrip("."))
 
 
 class ApiError(Exception):
@@ -144,6 +173,14 @@ def megabytes(n):
 
 def first_line(exc):
     return ((str(exc).strip().splitlines() or [type(exc).__name__])[0])[:300]
+
+
+def log_line(exc):
+    """An error's first line for the log, at most 300 long: first_line() without the
+    userinfo of any URL the error quotes (urls.bare). The userinfo goes before the
+    cut, so a cut never leaves half a password. What a caller is told is
+    first_line()'s, since a URL it quotes is the caller's own."""
+    return urls.bare((str(exc).strip().splitlines() or [type(exc).__name__])[0])[:300]
 
 
 def remote_ip(request):

@@ -24,6 +24,7 @@ import time
 
 from aiohttp import hdrs, web
 
+from . import urls
 from .base import ApiError, log
 
 
@@ -36,6 +37,11 @@ API_HOSTS = frozenset(h.lower().rstrip(".") for h in os.environ.get("API_HOSTS",
 # A refusal is logged once per code in this many seconds, with a count of the
 # ones held back, so a page that loops cannot flood the log.
 LOG_EVERY_S = 60
+
+# The most keys the log remembers. A key's caller's address is part of it, so
+# the keys are as many as the callers. Past this, the key whose line is oldest
+# is forgotten first, and its next refusal writes a line at once.
+LOGGED_MAX = 4096
 
 
 HOST = re.compile(r"(?:\[(?P<v6>[^\]]+)\]|(?P<name>[^:\[\]]+))(?::[0-9]{1,5})?")
@@ -90,7 +96,14 @@ def check(request):
             )
 
 
-_logged: dict[object, tuple[float, int]] = {}  # key -> (when its last line was written, refusals since)
+class Logged(dict[object, tuple[float, int]]):
+    """key -> (when its last line was written, refusals since), oldest line first.
+    swept is when forget() last ran."""
+
+    swept = 0.0
+
+
+_logged = Logged()
 
 
 def refusal(exc):
@@ -105,7 +118,19 @@ def refusal(exc):
             "%s (%s)" % (".".join(str(p) for p in i.get("path") or []) or "the body", i.get("code") or "-")
             for i in issues[:5]
         )
-    return "%d%s: %s" % (exc.status, " " + code if code else "", text[:300])
+    # A message can quote a URL. Its userinfo goes before the cut.
+    return "%d%s: %s" % (exc.status, " " + code if code else "", urls.bare(text)[:300])
+
+
+def forget(now):
+    """Drop the keys whose window has passed and that held no refusal back, once per
+    LOG_EVERY_S: a refusal for one would write a line at once anyway. A key that
+    held some back is kept, so its next line counts them."""
+    if now - _logged.swept < LOG_EVERY_S:
+        return
+    _logged.swept = now
+    for key in [k for k, (last, held) in _logged.items() if not held and now - last >= LOG_EVERY_S]:
+        del _logged[key]
 
 
 def note(request, exc, key=None, face="api"):
@@ -113,11 +138,16 @@ def note(request, exc, key=None, face="api"):
     code unless the caller names another."""
     key = exc.body["code"] if key is None else key
     now = time.monotonic()
+    forget(now)
     last, held = _logged.get(key, (now - LOG_EVERY_S, 0))
     if now - last < LOG_EVERY_S:
         _logged[key] = (last, held + 1)
         return
+    # Written now, so last in the order: the oldest line is first to go past LOGGED_MAX.
+    _logged.pop(key, None)
     _logged[key] = (now, 0)
+    while len(_logged) > LOGGED_MAX:
+        del _logged[next(iter(_logged))]
     log.warning(
         "%s refused %s %s from %s: %s%s",
         face,

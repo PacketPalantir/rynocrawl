@@ -13,7 +13,8 @@ show: a change made to one copy and not the other.
     python3 .github/workflow-diffs/check.py --write   # record the copies as they are
 
 After a deliberate change to one copy, run --write and commit the .diff with
-the change. The diff is Python's difflib. Apple's diff and GNU diff align some
+the change. A workflow that runs on GitHub alone is named in GITHUB_ONLY, with
+the reason, and has no record. The diff is Python's difflib. Apple's diff and GNU diff align some
 changes differently, so a record written with diff(1) on a Mac could fail in
 CI.
 
@@ -36,6 +37,11 @@ HEADER = (
     "# with this. After a deliberate change to one copy, regenerate it:\n"
     "#   " + WRITE + "\n"
 )
+# Workflows kept in .github/workflows alone, each with the reason. One of them
+# found in .forgejo/workflows too fails the check.
+GITHUB_ONLY = {
+    "image.yml": "it builds the image on the runner's own Docker, and Forgejo's runner gives a job none",
+}
 
 
 def workflows(folder: Path) -> set[str]:
@@ -61,6 +67,10 @@ def recorded(path: Path) -> list[str]:
 
 def check(name: str) -> list[str]:
     """What is wrong with one workflow's pair of copies, or nothing."""
+    if name in GITHUB_ONLY:
+        if (FORGEJO / name).is_file():
+            return ["%s is in .forgejo/workflows, and GITHUB_ONLY names it as GitHub's alone." % name]
+        return []
     record = HERE / (name + ".diff")
     if not (FORGEJO / name).is_file() or not (GITHUB / name).is_file():
         where = ".forgejo/workflows" if (FORGEJO / name).is_file() else ".github/workflows"
@@ -83,10 +93,11 @@ def main(argv: list[str]) -> int:
         print("usage: python3 .github/workflow-diffs/check.py [--write]")
         return 2
     names = sorted(workflows(FORGEJO) | workflows(GITHUB))
-    stale = sorted(p for p in HERE.glob("*.diff") if p.name.removesuffix(".diff") not in names)
+    paired = [name for name in names if name not in GITHUB_ONLY]
+    stale = sorted(p for p in HERE.glob("*.diff") if p.name.removesuffix(".diff") not in paired)
     if argv == ["--write"]:
         unpaired = 0
-        for name in names:
+        for name in paired:
             if not (FORGEJO / name).is_file() or not (GITHUB / name).is_file():
                 print("not written: %s" % check(name)[0])
                 unpaired += 1
@@ -96,12 +107,15 @@ def main(argv: list[str]) -> int:
             print("wrote %s" % (HERE / (name + ".diff")).relative_to(ROOT))
         for path in stale:
             path.unlink()
-            print("removed %s: no workflow of that name" % path.relative_to(ROOT))
+            print("removed %s: no workflow of that name with two copies" % path.relative_to(ROOT))
         return 1 if unpaired else 0
     problems = [line for name in names for line in check(name)]
-    problems += ["%s: no workflow of that name." % p.relative_to(ROOT) for p in stale]
+    problems += ["%s: no workflow of that name with two copies." % p.relative_to(ROOT) for p in stale]
     if not problems:
-        print("the two copies of %d workflows differ only as recorded" % len(names))
+        for name in names:
+            if name in GITHUB_ONLY:
+                print("%s runs on GitHub alone: %s" % (name, GITHUB_ONLY[name]))
+        print("the two copies of %d workflows differ only as recorded" % len(paired))
         return 0
     # The fix first: the gate's report keeps only the first lines.
     print(

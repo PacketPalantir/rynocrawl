@@ -10,7 +10,8 @@ import zlib
 from dataclasses import replace
 from urllib.parse import urlsplit
 
-from .base import ApiError, first_line, log, registrable_domain
+from . import urls, worker
+from .base import ApiError, first_line, log, log_line, registrable_domain
 from .browser import jar_path
 from .pacing import MAX_QUEUE_MS, Refused, pacer, site_gap
 from .loading import (
@@ -24,7 +25,10 @@ from .loading import (
     is_raw,
     log_outcome,
     render,
+    reply_margin,
+    token,
 )
+from .engines import refusal as results_refusal
 from .guard import Guard, literal_refusal, vet
 from .injection import log_injection, safe_host
 from .document import failed_document, make_document
@@ -35,15 +39,18 @@ class TargetRefused(Exception):
 
 
 class Refusals:
-    """What one load's Guard refused, by host."""
+    """What one load's Guard refused, by host. Each host is logged once: a page can
+    ask for one refused host hundreds of times."""
 
     def __init__(self):
         self.hosts = {}
 
     def __call__(self, host, why):
         host = (host or "").lower().rstrip(".")
-        self.hosts.setdefault(host, why)
-        log.info("api load refused: %s", why)
+        if host in self.hosts:
+            return
+        self.hosts[host] = why
+        log.info("api load refused: %s", urls.bare(why))
 
     def of_navigation(self, exc):
         for url in exc.navigations if isinstance(exc, LoadFailed) else []:
@@ -84,13 +91,31 @@ def over_budget(why):
 
 
 async def check_target(url):
-    """Raise ApiError 403 for a private, denied or non-routable target, before any load.
-    Returns why for a host that does not resolve, which is the site's failure, not a refusal.
-    Either is worded by said()."""
+    """Raise ApiError before any load and any Pacer turn: 400 for a URL the browser
+    and urlsplit read differently (urls.py), and 403 for a search engine's results
+    page, or a private, denied or non-routable target. Returns why for a host that
+    does not resolve, which is the site's failure, not a refusal. The last two are
+    worded by said().
+
+    The first is a 400 because the URL is malformed, as the body's own check of
+    it answers, and the caller mends it by writing it plainly. A 403 is for a
+    well-formed URL this service will not load."""
+    two_ways = urls.refusal(url)
+    if two_ways:
+        raise ApiError(400, "refused: %s." % two_ways, code="URL_AMBIGUOUS")
+    page = results_refusal(url)
+    if page:
+        raise ApiError(403, "refused: %s." % page, code="RESULTS_PAGE_REFUSED")
     why = literal_refusal(url)
     if not why:
+        # The host the browser connects to, in the form it resolves: a name written
+        # with escapes is the name they spell.
+        seen = urls.read(url)
         parts = urlsplit(url)
-        why, _ = await vet(parts.hostname, parts.port or (443 if parts.scheme == "https" else 80))
+        if seen is not None:
+            why, _ = await vet(seen.host, seen.port)
+        else:
+            why, _ = await vet(parts.hostname, parts.port or (443 if parts.scheme == "https" else 80))
         if why and unresolved(why):
             return said(why)
     if why:
@@ -106,18 +131,20 @@ async def guarded(url, how, deadline=None, caller="-", judge=True):
     Raises Refused when the Pacer will not load it, TargetRefused when the Guard
     refused the page or a redirect it took, and the load's own error otherwise.
     Logs the load's outcome line, and a refusal's, whose result is the refusal's kind.
+    A load stopped from outside, waiting for its turn or under way, is cancelled
+    when its caller hung up. One stopped with its own deadline passed is a
+    timeout: a crawl's or a map's limit, which is the deadline of each of its loads.
 
     judge=False is for a file a site may refuse to a browser while it serves
     its pages (robots.txt, a sitemap): a block on it starts no cooldown and
     leaves the site's jar as it was. Its outcome line still says walled.
     """
     site = registrable_domain(url)
-    # HOOK, for after 2026-12-26: how.timeout becomes the deadline of
-    # the whole request. Until then it bounds navigation only, the queue wait is
-    # MAX_QUEUE_MS, and loading.hard_limit() is the one bound on everything. The
-    # change is made here and there: this deadline becomes
-    # min(MAX_QUEUE_MS, what is left of how.timeout), and the load gets what is left.
+    # The wait for a turn is MAX_QUEUE_MS, or what is left of the request's time
+    # when that is less. A turn that cannot come by then is refused at once.
     deadline = deadline or time.monotonic() + MAX_QUEUE_MS / 1000
+    if how.deadline is not None:
+        deadline = min(deadline, how.deadline)
     try:
         result, ms = await paced(url, replace(how, judge=judge), site, deadline, caller)
     except Refused as exc:
@@ -134,30 +161,38 @@ async def guarded(url, how, deadline=None, caller="-", judge=True):
     return result
 
 
+# Seconds short of its deadline at which a load stopped from outside still
+# counts as out of time: its own stop and its crawl's are set for the same moment.
+STOP_SLACK_S = 0.05
+
+
 async def paced(url, how, site, deadline, caller):
     """guarded()'s load and how long it took in ms, the Pacer's wait left out."""
     pacer.check_cooling(site)
     refusals = Refusals()
     guard = Guard(refusals)
-    await guard.start()
+    started = None
     try:
-        async with pacer.hold(site, deadline):
-            # A caller bringing its own Cookie or Authorization is someone's login. The
-            # load gets no jar, so what a site sets for that login never reaches the next
-            # caller.
+        await guard.start()
+        async with pacer.hold(site, deadline) as turn:
+            # A caller bringing its own Cookie is someone's login. The load gets no jar,
+            # so what a site sets for that login never reaches the next caller.
+            # body.HEADERS refuses Authorization and Proxy-Authorization before they
+            # get here, and this check would keep either out of a jar as well.
             own_login = any(
                 k.lower() in ("cookie", "authorization", "proxy-authorization") for k in how.headers
             )
             jar = None if own_login else jar_path(site)
             started = time.monotonic()
+            made = True
             try:
                 result = await render(url, replace(how, jar=jar, proxy=guard.port, files=True), deadline)
             except Refused:
-                # No page slot came free in time: nothing loaded, and guarded() logs the refusal.
-                raise
-            except asyncio.CancelledError:
-                # A crawl or a map out of time stopped the load, as a hard stop would.
-                log_outcome(site, "api", caller, since(started), "timeout")
+                # No page slot came free in time: nothing loaded, and guarded() logs the
+                # refusal. The site saw no request, so the turn's place in the minute and
+                # the hour and its gap go back.
+                made = False
+                pacer.refund(turn)
                 raise
             except FileProblem:
                 # The site answered with a file this service will not read.
@@ -171,8 +206,18 @@ async def paced(url, how, site, deadline, caller):
                 raise
             finally:
                 # The gap runs from the end of a load.
-                pacer.site_next[site] = time.monotonic() + site_gap()
+                if made:
+                    pacer.site_next[site] = time.monotonic() + site_gap()
+    except asyncio.CancelledError:
+        # Stopped from outside. Leaving the blocks above gave back the site's
+        # turn, and render() stopped the load, which closes its page and gives
+        # back its page slot behind this. With its deadline passed, the stop is
+        # the limit of the crawl or the map it is part of, which ends there too.
+        late = how.deadline is not None and how.deadline - time.monotonic() <= STOP_SLACK_S
+        log_outcome(site, "api", caller, since(started) if started else 0, "timeout" if late else "cancelled")
+        raise
     finally:
+        # Nothing in close() waits, so a second cancellation cannot cut it short.
         await guard.close()
     return result, since(started)
 
@@ -204,23 +249,66 @@ async def scrape_doc(url, how, shape, caller="-", need_links=False):
     As Firecrawl reported them: a load the Pacer refused is a 429 in the
     document's metadata, a site that did not answer a 502 or 504. shape.cut is
     for a caller no human watches: see document().
+
+    how.timeout is the whole request's, counted from here: the target's check,
+    the wait for a turn, the load and the conversion all come out of it, and
+    they stop reply_margin() short of it, so a 504 is with the caller before
+    it runs out.
+
+    A crawl gives how its own end as the deadline, a monotonic time. When that
+    comes before the page's own deadline it stays the deadline, and a page it
+    stops raises TimeoutError, as the crawl's own wait for the page does.
     """
     started = time.monotonic()
+    own = started + how.timeout / 1000 - reply_margin(how.timeout)
+    capped = how.deadline is not None and how.deadline < own
+    how = replace(how, deadline=how.deadline if capped else own, capped=capped)
     if need_links and "links" not in shape.formats:
         shape = replace(shape, formats=(*shape.formats, "links"))
     # The host alone: a URL's netloc can carry user:password@.
     host = urlsplit(url).hostname or "-"
-    why = await check_target(url)
+    try:
+        why = await asyncio.wait_for(check_target(url), how.left)
+    except TimeoutError:
+        log.info("api scrape of %s for %s ran out of time before its load", host, caller)
+        return late_document(url, shape.formats, how)
     if why:
         return failed_document(url, shape.formats, 502, "%s: %s" % (REASONS[502], why))
+    result, failed = await loaded(url, how, shape, caller, started)
+    if result is None:
+        return failed
     try:
-        result = await guarded(url, how, caller=caller)
+        doc = await documented(result, url, shape, how.deadline)
+    except worker.Late:
+        log.info("api scrape of %s for %s ran out of time in its conversion", host, caller)
+        return late_document(url, shape.formats, how)
+    log.info(
+        "api scraped %s for %s status=%s chars=%d %dms",
+        host,
+        caller,
+        result["status"],
+        len(doc.get("markdown") or ""),
+        (time.monotonic() - started) * 1000,
+    )
+    report = doc["metadata"].get("injection")
+    if report:
+        log_injection(url, caller, report)
+    return doc
+
+
+async def loaded(url, how, shape, caller, started):
+    """scrape_doc()'s load: (its result, None), or (None, the document of a load that
+    was refused or that its site did not answer). Raises ApiError for the rest, and
+    TimeoutError for a load its crawl's end stopped (how.capped)."""
+    host = urlsplit(url).hostname or "-"
+    try:
+        return await guarded(url, how, caller=caller), None
     except Refused as exc:
-        log.info("api refused %s for %s: %s", host, caller, exc)
-        return failed_document(url, shape.formats, 429, str(exc))
+        log.info("api refused %s for %s: %s", host, caller, urls.bare(str(exc)))
+        return None, failed_document(url, shape.formats, 429, str(exc))
     except TargetRefused as exc:
         if unresolved(str(exc)):
-            return failed_document(url, shape.formats, 502, "%s: %s" % (REASONS[502], said(str(exc))))
+            return None, failed_document(url, shape.formats, 502, "%s: %s" % (REASONS[502], said(str(exc))))
         budget = over_budget(str(exc))
         if budget is not None:
             # The Guard closed a connection at its byte budget: the page's size, and no private target.
@@ -241,27 +329,28 @@ async def scrape_doc(url, how, shape, caller="-", need_links=False):
             host,
             caller,
             (time.monotonic() - started) * 1000,
-            first,
+            # The browser's words can quote what the site chose, and the URL it was given.
+            # As one word, like an outcome line's, without the URL's userinfo.
+            token(log_line(exc)),
         )
         if UNREACHABLE.search(first):
             status = 504 if "imeout" in first or "TIMEOUT" in first else 502
-            return failed_document(url, shape.formats, status, "%s: %s" % (REASONS[status], cause(exc)))
+            if status == 504 and how.capped:
+                # All the load had was what its crawl had left. Its navigation gives
+                # up a moment before the crawl does, and both are the crawl's end.
+                raise TimeoutError from None
+            return None, failed_document(url, shape.formats, status, "%s: %s" % (REASONS[status], cause(exc)))
         raise ApiError(
             500, "the page could not be loaded: %s" % cause(exc), code="SCRAPE_FAILED", logged=True
         ) from None
-    doc = await documented(result, url, shape)
-    log.info(
-        "api scraped %s for %s status=%s chars=%d %dms",
-        host,
-        caller,
-        result["status"],
-        len(doc.get("markdown") or ""),
-        (time.monotonic() - started) * 1000,
-    )
-    report = doc["metadata"].get("injection")
-    if report:
-        log_injection(url, caller, report)
-    return doc
+
+
+def late_document(url, formats, how):
+    """The 504 of a request whose time ran out, worded as a load's own timeout is.
+    Raises TimeoutError when it was its crawl's end that ran out (how.capped)."""
+    if how.capped:
+        raise TimeoutError
+    return failed_document(url, formats, 504, "%s: Timeout %dms exceeded" % (REASONS[504], how.timeout))
 
 
 def file_text(body):
@@ -278,13 +367,14 @@ def file_text(body):
     return body.decode("utf-8", "replace")
 
 
-async def documented(result, url, shape):
+async def documented(result, url, shape, deadline=None):
     """make_document()'s document, with the screenshot when shape asks for one. Raises
-    ApiError 422 for a file the service cannot read."""
+    ApiError 422 for a file the service cannot read, and worker.Late when deadline,
+    the request's, passed first."""
     # The image stays out of make_document(), which has no use for it.
     shot, notes = result.pop("screenshot", None), result.pop("shotNotes", [])
     try:
-        doc = await make_document(result, url, shape)
+        doc = await make_document(result, url, shape, deadline)
     except FileProblem as exc:
         raise ApiError(422, str(exc), code="FILE_UNREADABLE") from None
     if "screenshot" in shape.formats:
@@ -306,15 +396,24 @@ def with_screenshot(doc, data, notes):
 
 async def fetch_file(url, deadline, caller="-"):
     """robots.txt or a sitemap, as text, or None when it is missing, blocked or not a file.
-    Raises Refused, so a map can stop when the Pacer says to."""
+    Raises Refused, so a map can stop when the Pacer says to, and TimeoutError when
+    deadline, the map's end, passed under the load."""
     try:
         # Never judged: a site that refuses its robots.txt to a browser has not
         # refused its pages.
-        result = await guarded(url, Load(timeout=20000, human=False), deadline, caller, judge=False)
+        # The file has 20 s, or what is left of the map's time when that is less.
+        own = time.monotonic() + 20
+        due = min(own, deadline)
+        result = await guarded(
+            url, Load(timeout=20000, human=False, deadline=due), deadline, caller, judge=False
+        )
     except Refused:
         raise
     except Exception as exc:  # a missing file is not the map's failure
-        log.info("api map could not read %s: %s", urlsplit(url).path, first_line(exc))
+        if deadline < own and failed_as(first_line(exc)) == "timeout":
+            # All the load had was what the map had left, and the map's own wait reports its end.
+            raise TimeoutError from None
+        log.info("api map could not read %s: %s", token(urlsplit(url).path), token(log_line(exc)))
         return None
     if result["status"] != 200:
         return None

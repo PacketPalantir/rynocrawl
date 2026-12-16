@@ -15,9 +15,13 @@ site=/usr/local/lib/python3.13/site-packages
 
 # No apt version pins. The base image is pinned by digest, and a pinned bookworm
 # package version stops installing the day Debian ships a fix to it, which
-# would block a security update to keep the old version. The digest is what
-# makes the build repeatable. nftables is for the container's own egress rules.
+# would block a security update to keep the old version. The upgrade takes
+# Debian's security fixes for the base image's own packages at every build,
+# which a digest only brings when it moves. nftables is for the container's
+# own egress rules.
+export DEBIAN_FRONTEND=noninteractive
 apt-get update
+apt-get -y --no-install-recommends upgrade
 apt-get install -y --no-install-recommends libgtk-3-0 libx11-xcb1 libasound2 \
   libdbus-glib-1-2 libxt6 fonts-liberation fonts-dejavu-core ca-certificates nftables
 rm -rf /var/lib/apt/lists/*

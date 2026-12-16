@@ -18,13 +18,13 @@ from aiohttp import web
 from camoufox.async_api import AsyncCamoufox
 
 from . import __version__, egress, guard, watchdog
-from .base import DATA_DIR, first_line, log
+from .base import DATA_DIR, SEARXNG_URL, first_line, log, private_jars
 from .browser import holder, launch_options, sessions
 from .session_port import SESSION_CALLERS, SESSION_PORT, close_session, reap, session_app
 from .tls import tls_context, tls_pin
 from .injection import CUT_MARK, INJ_PATTERNS, injection_rules
 from .document import Shape, convert, pdf_text
-from .api import API_PORT, SEARXNG_URL, api_app
+from .api import API_PORT, api_app
 from . import psl
 
 
@@ -38,6 +38,7 @@ running: dict[str, Any] = {}
 
 async def on_startup():
     os.makedirs(os.path.join(DATA_DIR, "sites"), exist_ok=True)
+    private_jars()
     await holder.ensure()
     if SESSION_PORT:
         runner = web.AppRunner(session_app(), access_log=None)
@@ -52,17 +53,26 @@ async def on_startup():
             ", ".join("%s (%s)" % (n, m) for n, (m, _) in SESSION_CALLERS.items()) or "nobody",
         )
     if API_PORT:
-        runner = web.AppRunner(api_app(), access_log=None)
+        # A caller that hangs up stops its request: aiohttp cancels the handler,
+        # and with it the load, which gives back its page slot and its site's turn.
+        # The session API above is left as it is, and runs an action to its own bound.
+        runner = web.AppRunner(api_app(), access_log=None, handler_cancellation=True)
         await runner.setup()
         running["api"] = runner
         await web.TCPSite(runner, "0.0.0.0", API_PORT).start()
-        searx = urlsplit(SEARXNG_URL)
-        log.info(
-            "API (Firecrawl's /v2 scrape, search, map, crawl) on :%d, search through %s://%s",
-            API_PORT,
-            searx.scheme,
-            searx.hostname if searx.port is None else "%s:%d" % (searx.hostname, searx.port),
-        )
+        if SEARXNG_URL:
+            searx = urlsplit(SEARXNG_URL)
+            log.info(
+                "API (Firecrawl's /v2 scrape, search, map, crawl) on :%d, search through %s://%s",
+                API_PORT,
+                searx.scheme,
+                searx.hostname if searx.port is None else "%s:%d" % (searx.hostname, searx.port),
+            )
+        else:
+            log.info(
+                "API (Firecrawl's /v2 scrape, map, crawl) on :%d, search is off: SEARXNG_URL is not set",
+                API_PORT,
+            )
 
 
 async def on_cleanup():
@@ -180,11 +190,6 @@ def main():
         sys.exit(
             "Neither API_PORT nor SESSION_PORT is set, so there is nothing to serve. Set API_PORT "
             "(such as 3002) for the API, SESSION_PORT (such as 3010) for browser sessions, or both."
-        )
-    if API_PORT and not SEARXNG_URL:
-        sys.exit(
-            "SEARXNG_URL is not set: the API on API_PORT searches through a SearXNG "
-            "instance, such as http://searxng:8080, and there is no default."
         )
     writable_data_dir()
     if not os.environ.get("CAMOUFOX_TIMEZONE", "").strip():

@@ -29,6 +29,7 @@ from .injection import (
     meta_injections,
     safe_host,
     spelled,
+    text_rules,
 )
 from .visible import MARK, unmarked
 
@@ -477,12 +478,14 @@ def convert(raw_html, url, shape):
         ncut += cut_injections(container)
     md = to_markdown(container)
     html_out: str | None = str(container)
-    left = injection_rules(md)
-    page_rules.update(left)
-    if cut and left:
-        md, n = cut_lines(md)
+    if cut:
+        md, n, left = cut_lines(md)
         ncut += n
-        html_out = None
+        if left:
+            html_out = None
+    else:
+        left = text_rules(md)
+    page_rules.update(left)
     return md, html_out, links, meta, injection_report(page_rules, hidden_rules, meta_rules, ncut, link_rules)
 
 
@@ -573,11 +576,17 @@ def formatted(content, result, shape):
                 withheld.append("html withheld: what was left after the cut still read as one")
             out["html"] = content.html or ""
         elif f == "rawHtml":
-            raw = "" if is_file else unmarked(result["content"])
-            if raw and shape.cut and content.report:
-                withheld.append("rawHtml withheld: the raw page cannot be cut")
-                raw = ""
-            out["rawHtml"] = raw
+            if shape.cut:
+                # The raw page holds what the scan never read: the elements the
+                # conversion drops before it scans, and the chrome around the main
+                # content. A clean scan says nothing about it, so it is never sent.
+                withheld.append(
+                    "rawHtml withheld: it is not offered to a caller that runs unattended "
+                    "(UNATTENDED_CALLERS)"
+                )
+                out["rawHtml"] = ""
+            else:
+                out["rawHtml"] = "" if is_file else unmarked(result["content"])
         elif f == "links":
             out["links"] = content.links
     return out, withheld
@@ -624,7 +633,7 @@ def document(result, source, shape, pdf_read=None):
 
     A page that trips a prompt-injection rule says so in metadata.injection and the
     warning. With shape.cut (a caller no human watches) the tripping passages are
-    removed, and the raw page, which cannot be cut, is withheld. The address the load
+    removed, and the raw page is always withheld (formatted). The address the load
     ended at and its Content-Type header are the site's words too, and are scanned
     and cut as the page's own metadata is."""
     status = result["status"]
@@ -649,13 +658,14 @@ def document(result, source, shape, pdf_read=None):
     return out
 
 
-async def read_pdf(data):
+async def read_pdf(data, deadline=None):
     """(text, metadata) of a PDF, read in the worker process: pypdf is Python and a
     hostile file can keep it busy without end, which a thread could not be stopped
-    from. Past PDF_MAX_S the worker is killed and the PDF is a FileProblem."""
+    from. Past PDF_MAX_S the worker is killed and the PDF is a FileProblem. Past
+    deadline, the request's own, it is worker.Late."""
     payload = {"data": base64.b64encode(data).decode("ascii")}
     try:
-        found = await worker.run("pdf", payload, PDF_MAX_S)
+        found = await worker.run("pdf", payload, PDF_MAX_S, deadline=deadline)
     except worker.Timeout:
         raise FileProblem("the PDF took longer than %g s to read" % PDF_MAX_S) from None
     except worker.Failed as exc:
@@ -664,15 +674,19 @@ async def read_pdf(data):
     return pdf_result(found)
 
 
-async def make_document(result, source, shape):
+async def make_document(result, source, shape, deadline=None):
     """document() in a worker process, after a PDF's text has been read in another.
 
     Parsing a page and writing its markdown are Python, and a page nested deep
     enough keeps them busy for minutes, which a thread could not be stopped from.
     Past CONVERT_MAX_S the worker is killed and the load is a FileProblem. The
-    next conversion starts a new worker."""
+    next conversion starts a new worker.
+
+    deadline is the request's, a monotonic time. The wait for a worker and both
+    jobs end at it, and one that it cuts short raises worker.Late, which is the
+    request's timeout and says nothing of the file."""
     is_file = is_pdf(result)
-    pdf_read = await read_pdf(result["body"]) if is_file else None
+    pdf_read = await read_pdf(result["body"], deadline) if is_file else None
     sent = {k: result.get(k) for k in ("content", "url", "status", "contentType")}
     if is_file:
         # document() reads a file's first bytes only, to tell what it is.
@@ -680,7 +694,7 @@ async def make_document(result, source, shape):
     what = "PDF" if is_file else "response" if is_raw(result.get("contentType")) else "page"
     payload = {"result": sent, "source": source, "shape": asdict(shape), "pdf": pdf_read}
     try:
-        return await worker.run("document", payload, CONVERT_MAX_S, CONVERT_LANES)
+        return await worker.run("document", payload, CONVERT_MAX_S, CONVERT_LANES, deadline)
     except worker.Timeout:
         raise FileProblem("the %s took longer than %g s to convert" % (what, CONVERT_MAX_S)) from None
     except worker.Failed as exc:
@@ -699,6 +713,8 @@ def failed_document(url, formats, status, error):
 
 CRAWL_SKIPS = {
     "TARGET_REFUSED": "it is not a public address",
+    "RESULTS_PAGE_REFUSED": "it is a search engine's results page",
+    "URL_AMBIGUOUS": "its URL's host reads two ways",
     "FILE_UNREADABLE": "it is a file this service does not read",
     "SCRAPE_FAILED": "it could not be loaded",
 }
@@ -709,7 +725,11 @@ def crawl_skip(link, code):
     the error's code. The link and the error's own words stay out of it, since both
     can carry the site's text, and a crawl's warning is read as the service's."""
     try:
-        host = safe_host(urlsplit(link).hostname) or "the site"
+        # A URL read two ways names two hosts, so its note names neither.
+        host = None if code == "URL_AMBIGUOUS" else safe_host(urlsplit(link).hostname)
     except ValueError:
-        host = "the site"
-    return "a page on %s was left out: %s" % (host, CRAWL_SKIPS.get(code, "it could not be read"))
+        host = None
+    return "a page on %s was left out: %s" % (
+        host or "the site",
+        CRAWL_SKIPS.get(code, "it could not be read"),
+    )

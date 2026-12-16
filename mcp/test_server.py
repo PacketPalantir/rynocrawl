@@ -145,6 +145,7 @@ class FakeAPI:
     def __init__(self):
         self.routes: dict[tuple[str, str], Any] = {}
         self.delay: dict[tuple[str, str], float] = {}
+        self.hops: dict[tuple[str, str], tuple[int, str]] = {}  # (status, Location) of a redirect
         self.sessions = FakeSessions()
         self.seen: list[Any] = []
         self.auth: list[Any] = []
@@ -159,6 +160,13 @@ class FakeAPI:
                 api.seen.append((*key, body))
                 api.auth.append(self.headers.get("Authorization"))
                 api.headers.append(self.headers)
+                if key in api.hops:
+                    status, location = api.hops[key]
+                    self.send_response(status)
+                    self.send_header("Location", location)
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
                 if key in api.routes:
                     status, out = api.routes[key]
                 elif self.path.startswith("/session"):
@@ -298,12 +306,18 @@ class Handshake(unittest.TestCase):
         self.assertFalse(out[5]["result"]["isError"])
         self.assertIn("1. A", out[5]["result"]["content"][0]["text"])
         self.assertEqual(out[6]["error"]["code"], -32602)
+        # GET / once at start, whose 404 here keeps search, then the search itself.
         self.assertEqual(
-            fake.seen, [("POST", "/v2/search", {"query": "q", "limit": 5, "origin": "test-client"})]
+            fake.seen,
+            [
+                ("GET", "/", None),
+                ("POST", "/v2/search", {"query": "q", "limit": 5, "origin": "test-client"}),
+            ],
         )
         # The service's front door refuses a POST that is not JSON, and any request with an Origin.
-        self.assertEqual(fake.headers[0]["Content-Type"], "application/json")
-        self.assertNotIn("Origin", fake.headers[0])
+        for headers in fake.headers:
+            self.assertEqual(headers["Content-Type"], "application/json")
+            self.assertNotIn("Origin", headers)
 
     def test_unknown_protocol_gets_newest(self):
         r: list[dict] = []
@@ -325,10 +339,254 @@ class Handshake(unittest.TestCase):
         server.serve(io.StringIO("not json\n"), out)
         self.assertEqual(json.loads(out.getvalue())["error"]["code"], -32700)
 
+    def served(self, *lines):
+        """The replies serve() writes to these lines, each a message or a string sent as it is."""
+        text = "".join((m if isinstance(m, str) else json.dumps(m)) + "\n" for m in lines)
+        out = io.StringIO()
+        with mock.patch.object(server, "LOG", io.StringIO()):
+            server.serve(io.StringIO(text), out)
+        return [json.loads(line) for line in out.getvalue().splitlines()]
+
+    PING = {"jsonrpc": "2.0", "id": 99, "method": "ping"}
+    PONG = {"jsonrpc": "2.0", "id": 99, "result": {}}
+
+    def refused(self, msg, code, mid):
+        """msg is answered with this error and id, and the ping after it is still answered."""
+        replies = self.served(msg, self.PING)
+        self.assertEqual(len(replies), 2, replies)
+        self.assertEqual((replies[0].get("error") or {}).get("code"), code, replies[0])
+        self.assertEqual(replies[0]["id"], mid)
+        self.assertEqual(replies[1], self.PONG)
+
+    def test_params_that_are_no_object_are_refused(self):
+        for method in ("initialize", "tools/call", "tools/list"):
+            with self.subTest(method=method):
+                self.refused({"jsonrpc": "2.0", "id": 1, "method": method, "params": [1]}, -32602, 1)
+                # JSON-RPC allows a list or an object, so a string is no request at all.
+                self.refused({"jsonrpc": "2.0", "id": 1, "method": method, "params": "x"}, -32600, 1)
+                self.refused({"jsonrpc": "2.0", "id": 1, "method": method, "params": 7}, -32600, 1)
+
+    def test_a_tool_name_that_is_no_string_is_refused(self):
+        deep: Any = "search"
+        for _ in range(20):
+            deep = [deep]
+        for name in (["search"], {"search": 1}, 5, None, deep):
+            with self.subTest(name=str(name)[:20]):
+                self.refused(
+                    {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": name}}, -32602, 1
+                )
+
+    def test_deep_nesting_is_a_parse_error(self):
+        """Older Pythons' decoder raises RecursionError on it and newer ones build it; the
+        client refuses it by its depth, before the decoder has it."""
+
+        def ping(depth, inner="1"):
+            """A ping nested depth deep in all: the message, its params, and lists in them."""
+            return '{"jsonrpc": "2.0", "id": 99, "method": "ping", "params": {"a": %s}}' % (
+                "[" * (depth - 2) + inner + "]" * (depth - 2)
+            )
+
+        for line in (
+            "[" * 100_000 + "]" * 100_000,
+            '{"a":' * 100_000 + "1" + "}" * 100_000,
+            "[" * 100_000,
+            ping(server.JSON_DEPTH + 1),
+        ):
+            with self.subTest(line=line[:6], length=len(line)):
+                self.refused(line, -32700, None)
+        # The deepest message taken, and brackets in a string, which nest nothing.
+        brackets = json.dumps("[{" * 500 + '\\"[')
+        for line in (ping(server.JSON_DEPTH), ping(server.JSON_DEPTH, brackets)):
+            with self.subTest(line=line[-40:]):
+                self.assertEqual(self.served(line), [self.PONG])
+
+    def test_a_message_that_is_no_request_is_refused(self):
+        deep: Any = 1
+        for _ in range(20):
+            deep = [deep]
+        for msg, mid in (
+            (5, None),
+            ('"ping"', None),  # a string, as JSON
+            ([], None),  # an empty batch
+            ({}, None),
+            ({"jsonrpc": "2.0", "id": 1}, 1),  # neither a request nor a response
+            ({"jsonrpc": "2.0", "id": 1, "method": 5}, 1),
+            ({"jsonrpc": "2.0", "method": ["ping"]}, None),
+            ({"jsonrpc": "2.0", "id": [1], "method": "ping"}, None),
+            ({"jsonrpc": "2.0", "id": {"a": 1}, "method": "ping"}, None),
+            ({"jsonrpc": "2.0", "id": True, "method": "ping"}, None),
+            ({"jsonrpc": "2.0", "id": deep, "method": "ping"}, None),
+        ):
+            with self.subTest(msg=str(msg)[:40]):
+                self.refused(msg, -32600, mid)
+
+    def test_a_response_gets_no_answer(self):
+        for msg in (
+            {"jsonrpc": "2.0", "id": 1, "result": {}},
+            {"jsonrpc": "2.0", "id": 1, "error": {"code": -32601, "message": "x"}},
+        ):
+            self.assertEqual(self.served(msg, self.PING), [self.PONG])
+
+    def test_a_batch_answers_each_message(self):
+        replies = self.served([self.PING, 5, {"jsonrpc": "2.0", "method": "notifications/initialized"}])
+        self.assertEqual(replies[0], self.PONG)
+        self.assertEqual(replies[1]["error"]["code"], -32600)
+        self.assertEqual(len(replies), 2)
+
+    def test_no_notification_is_answered_and_none_runs_a_tool(self):
+        """A message with no id is a notification: no reply, whatever it names or carries."""
+        with mock.patch.object(server, "call_tool") as call:
+            for msg in (
+                {"jsonrpc": "2.0", "method": "tools/call", "params": {"name": "search", "arguments": {}}},
+                {"jsonrpc": "2.0", "method": "tools/call", "params": {"name": "agent"}},
+                {"jsonrpc": "2.0", "method": "tools/call", "params": {"name": ["search"]}},
+                {"jsonrpc": "2.0", "method": "tools/call", "params": [1]},
+                {"jsonrpc": "2.0", "method": "tools/call", "params": "x"},
+                {"jsonrpc": "2.0", "method": "tools/list"},
+                {"jsonrpc": "2.0", "method": "initialize", "params": {}},
+                {"jsonrpc": "2.0", "method": "ping"},
+                {"jsonrpc": "2.0", "method": "resources/list"},
+            ):
+                with self.subTest(msg=msg):
+                    self.assertEqual(self.served(msg, self.PING), [self.PONG])
+            call.assert_not_called()
+
+    def test_a_fault_in_one_message_is_answered_and_the_next_is_served(self):
+        with mock.patch.object(server, "offered", side_effect=RuntimeError("boom")):
+            replies = self.served({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}, self.PING)
+        self.assertEqual(replies[0]["error"]["code"], -32603)
+        self.assertEqual(replies[0]["id"], 1)
+        self.assertNotIn("boom", json.dumps(replies[0]))
+        self.assertEqual(replies[1], self.PONG)
+
+    def process(self, data: bytes):
+        """The real process fed these bytes: its exit status and its replies."""
+        p = subprocess.run(
+            [sys.executable, "-I", str(HERE / "server.py")],
+            input=data,
+            capture_output=True,
+            # Refused at once, so the GET / the client reads at start waits on nothing.
+            env=env_with(RYNOCRAWL_API_URL="http://127.0.0.1:9"),
+            timeout=30,
+            check=False,
+        )
+        return p.returncode, [json.loads(line) for line in p.stdout.decode("utf-8").splitlines()]
+
+    def test_bytes_that_are_not_utf8_are_a_parse_error_for_their_line(self):
+        ping = json.dumps(self.PING).encode()
+        for bad in (b"\xff\xfe\n", b'{"jsonrpc": "2.0", "id": 1, "method": "pi\xc3\x28ng"}\n', b"\x80abc\n"):
+            with self.subTest(bad=bad):
+                status, replies = self.process(ping + b"\n" + bad + ping + b"\n")
+                self.assertEqual(status, 0)
+                self.assertEqual(replies[0], self.PONG)
+                self.assertEqual(replies[1]["error"]["code"], -32700)
+                self.assertIsNone(replies[1]["id"])
+                self.assertEqual(replies[2:], [self.PONG])
+
+    def test_an_id_no_utf8_can_carry_is_still_answered(self):
+        """A lone surrogate, which JSON can escape and UTF-8 cannot encode, in an id echoed back."""
+        lone = b'{"jsonrpc": "2.0", "id": "\\ud800", "method": "ping"}\n'
+        status, replies = self.process(lone + json.dumps(self.PING).encode() + b"\n")
+        self.assertEqual(status, 0)
+        self.assertEqual(replies, [{"jsonrpc": "2.0", "id": "\ud800", "result": {}}, self.PONG])
+
     def test_schemas_forbid_extra_arguments(self):
         for t in server.TOOLS:
             s = server.schema(t["params"])
             self.assertFalse(s["additionalProperties"], t["name"])
+
+
+class SearchFlag(unittest.TestCase):
+    """The client reads GET / once when it starts. When the service says search is off, the
+    search tool and the words about it are left out. A service that cannot be read, or that
+    does not say, keeps search: every service before 0.2.0 searched."""
+
+    def setUp(self):
+        self.fake = FakeAPI()
+        self.addCleanup(self.fake.close)
+
+    def start(self, root=None, url=None, then=()):
+        """A real client process, its GET / answered with root: (its instructions, its tool
+        names, the replies to the messages in then, by id)."""
+        if root is not None:
+            self.fake.routes[("GET", "/")] = root
+        msgs = [
+            {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18"}},
+            {"jsonrpc": "2.0", "method": "notifications/initialized"},
+            {"jsonrpc": "2.0", "id": 2, "method": "tools/list"},
+            *then,
+        ]
+        p = subprocess.run(
+            [sys.executable, "-I", str(HERE / "server.py")],
+            input="\n".join(json.dumps(m) for m in msgs) + "\n",
+            capture_output=True,
+            text=True,
+            env=env_with(RYNOCRAWL_API_URL=url or self.fake.url),
+            timeout=30,
+            check=False,
+        )
+        out = {r["id"]: r for r in map(json.loads, p.stdout.splitlines())}
+        names = [t["name"] for t in out[2]["result"]["tools"]]
+        return out[1]["result"]["instructions"], names, out, p.stderr
+
+    def search_call(self, n=3):
+        return {
+            "jsonrpc": "2.0",
+            "id": n,
+            "method": "tools/call",
+            "params": {"name": "search", "arguments": {"query": "q"}},
+        }
+
+    def test_search_off_leaves_the_tool_and_its_words_out(self):
+        said, names, out, err = self.start(
+            (200, {"status": "healthy", "search": False}), then=[self.search_call()]
+        )
+        self.assertEqual(names, ["scrape", "map", "crawl"])
+        self.assertIn("Three tools read the web: scrape, map and crawl.", said)
+        self.assertNotIn("Search is rate limited", said)
+        self.assertNotIn("search, scrape", said)
+        self.assertIn("results pages", said)
+        self.assertEqual(out[3]["error"]["code"], -32602)
+        self.assertIn("search is off", err)
+        self.assertEqual(self.fake.seen, [("GET", "/", None)])
+
+    def test_search_on_keeps_it(self):
+        said, names, _, _ = self.start((200, {"status": "healthy", "search": True}))
+        self.assertEqual(names, ["search", "scrape", "map", "crawl"])
+        self.assertIn("Four tools read the web: search, scrape, map and crawl.", said)
+        self.assertIn("Search is rate limited", said)
+
+    def test_a_service_that_does_not_say_keeps_search(self):
+        for root in (
+            (200, {"status": "healthy", "limits": {"crawlS": 300}}),
+            (200, {"status": "healthy", "search": "no"}),
+            (200, {"status": "healthy", "search": None}),
+            (503, {"status": "unhealthy", "search": False}),
+            (404, {"error": "no route"}),
+        ):
+            with self.subTest(root=root):
+                said, names, _, _ = self.start(root)
+                self.assertEqual(names, ["search", "scrape", "map", "crawl"])
+                self.assertIn("Search is rate limited", said)
+
+    def test_an_unreachable_service_keeps_search_and_still_starts(self):
+        said, names, _, err = self.start(url="http://127.0.0.1:9")
+        self.assertEqual(names, ["search", "scrape", "map", "crawl"])
+        self.assertIn("Search is rate limited", said)
+        self.assertIn("GET /", err)
+
+    def test_one_read_serves_the_flag_and_the_limits(self):
+        crawl = {
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {"name": "crawl", "arguments": {"url": PUBLIC}},
+        }
+        self.fake.routes[("POST", "/v2/crawl")] = (200, {"success": True, "data": []})
+        _, names, out, _ = self.start((200, {"search": False, "limits": {"crawlS": 900}}), then=[crawl])
+        self.assertNotIn("search", names)
+        self.assertFalse(out[3]["result"]["isError"])
+        self.assertEqual([k for k in self.fake.seen if k[0] == "GET"], [("GET", "/", None)])
 
 
 class BodyShaping(Base):
@@ -709,6 +967,12 @@ class MirroredNumbers(unittest.TestCase):
             server.note_limits({"limits": {"actionS": 600}})
             self.assertEqual(server.session_wait(), 610)
 
+    def test_the_shortest_secret_is_the_services(self):
+        """The floor is a constant of the service's, which is no setting: the two are one number."""
+        actions = (HERE.parent / "service" / "rynocrawl" / "actions.py").read_text(encoding="utf-8")
+        found = re.findall(r"^SECRET_MIN = ([0-9]+)$", actions, re.M)
+        self.assertEqual(found, [str(server.SECRET_MIN)])
+
     def test_an_infinite_integer_is_refused_plainly(self):
         p = next(p for p in server.BY_NAME["scrape"]["params"] if p.name == "timeout")
         with self.assertRaisesRegex(server.ToolError, "must be an integer"):
@@ -856,6 +1120,22 @@ class Errors(Base):
             text, err = self.call("search", {"query": "x"})
         self.assertTrue(err)
         self.assertIn("refused or dropped the connection", text)
+
+    def test_a_redirect_from_the_api_is_an_error_and_is_not_followed(self):
+        other = FakeAPI()
+        self.addCleanup(other.close)
+        for status in (301, 302, 303, 307, 308):
+            with self.subTest(status=status):
+                self.fake.hops[("POST", "/v2/search")] = (status, other.url + "/v2/search")
+                text, err = self.call("search", {"query": "x"})
+                self.assertTrue(err, text)
+                self.assertIn(f"answered {status}, a redirect", text)
+                self.assertNotIn(other.url, text)
+        self.fake.hops[("GET", "/")] = (302, other.url + "/")
+        with mock.patch.dict(server._api_limits, {}, clear=True), self.assertRaises(server.ToolError) as e:
+            server.service_limits()
+        self.assertIn("answered 302, a redirect", str(e.exception))
+        self.assertEqual(other.seen, [])
 
     def test_trim(self):
         self.fake.routes[("POST", "/v2/scrape")] = (
@@ -1126,6 +1406,17 @@ class Browser(Base):
         r = server.call_tool("browser_screenshot", {})
         self.assertEqual(r["content"][0], {"type": "image", "data": "/9j/AA==", "mimeType": "image/jpeg"})
         self.assertEqual(self.fake.seen[-1][2], {"snapshot": False, "id": "sid-1"})
+
+    def test_a_refused_screenshot_says_why_and_keeps_the_session(self):
+        self.open()
+        said = "a screenshot is not offered to a caller that runs unattended; the snapshot carries the text"
+        self.route("screenshot", 403, {"error": said, "code": "SCREENSHOT_REFUSED"})
+        text, err = self.call("browser_screenshot", {})
+        self.assertTrue(err)
+        self.assertIn(said, text)
+        self.assertIn("browser_snapshot", text)
+        self.assertNotIn("SESSION_SOURCES", text)
+        self.assertEqual(server._browser["id"], "sid-1")
 
     def test_close_ends_this_conversations_session_and_force_no_other(self):
         self.open(account="shop")
@@ -1475,6 +1766,103 @@ class Secrets(Browser):
         self.call("browser_close", {})
         self.assertEqual(server._browser["secrets"], [])
 
+    def test_a_secret_across_the_cut_is_masked(self):
+        """Masked at full length, then cut: no cut leaves the start of a secret or half a mask."""
+        self.open()
+        self.route("type_secret")
+        self.type()
+        page = {**STATE, "snapshot": "a" * 1900 + f" {SECRET} " + "b" * 400}
+        self.route("snapshot", body=page)
+        full, _ = self.call("browser_snapshot", {"maxChars": 100_000})
+        at = full.index("[secret]")
+        self.assertLess(at, 2100)
+        self.assertGreater(at, 2000)
+        for cut in range(at - 2, at + len(SECRET) + 12):
+            with self.subTest(cut=cut - at):
+                text, err = self.call("browser_snapshot", {"maxChars": cut})
+                self.assertFalse(err, text)
+                body, _, note = text.partition("\n\n[Trimmed to ")
+                self.assertTrue(note, text)
+                self.assertTrue(full.startswith(body))
+                self.assertLessEqual(len(body), cut)
+                for n in range(2, len(SECRET) + 1):
+                    self.assertNotIn(SECRET[:n], text)
+                self.assertNotIn("[s", body.replace("[secret]", ""))
+
+    def test_every_trimmed_reply_is_masked_before_its_cut(self):
+        server._browser["secrets"] = [SECRET]
+        for cut in range(8, 8 + len(SECRET) + 10):
+            with self.subTest(cut=cut):
+                text = server.trim("a" * 10 + SECRET + "b" * 50, cut, "More.")
+                self.assertNotIn(SECRET[:2], text)
+                body = text.partition("\n\n[Trimmed to ")[0]
+                self.assertTrue(("a" * 10 + "[secret]" + "b" * 50).startswith(body))
+                self.assertNotIn("[s", body.replace("[secret]", ""))
+        # A scrape and a crawl's pages are trimmed by the same step.
+        doc = {"markdown": "a" * 950 + SECRET + "b" * 500, "metadata": {"url": PUBLIC, "statusCode": 200}}
+        self.fake.routes[("POST", "/v2/scrape")] = (200, {"success": True, "data": doc})
+        self.fake.routes[("POST", "/v2/crawl")] = (
+            200,
+            {"success": True, "status": "completed", "data": [doc]},
+        )
+        for tool in ("scrape", "crawl"):
+            with self.subTest(tool=tool):
+                for cut in range(1000, 1100):
+                    text, err = self.call(tool, {"url": PUBLIC, "maxChars": cut})
+                    self.assertFalse(err, text)
+                    self.assertIn("[Trimmed to ", text)
+                    for n in range(2, len(SECRET) + 1):
+                        self.assertNotIn(SECRET[:n], text, cut)
+
+    def test_secrets_that_overlap_are_masked_whole(self):
+        for secrets, text, want in (
+            (["hunter2x", "2xyzzy"], "pw hunter2xyzzy end", "pw [secret] end"),
+            (["2xyzzy", "hunter2x"], "pw hunter2xyzzy end", "pw [secret] end"),
+            (["abab"], "x ababab y", "x [secret] y"),
+            (["aaaa"], "x aaaaaaa y", "x [secret] y"),
+            (["abcd", "efgh"], "abcdefgh abcd-efgh", "[secret] [secret]-[secret]"),
+        ):
+            with self.subTest(secrets=secrets):
+                server._browser["secrets"] = secrets
+                self.assertEqual(server.masked(text), want)
+
+    def test_masking_twice_changes_nothing(self):
+        """The mask is applied before a cut and again on the way out, and the service's masks
+        arrive in the text: a secret that reads as part of [secret] must not break one up."""
+        for secret in ("cret", "secret", "[sec", "ret]", "[secret]", SECRET):
+            with self.subTest(secret=secret):
+                server._browser["secrets"] = [secret]
+                once = server.masked(f"- textbox: [secret] then {secret}, {secret}[secret]{secret}")
+                self.assertEqual(once, "- textbox: [secret] then [secret], [secret]")
+                self.assertEqual(server.masked(once), once)
+        # A secret that runs past a mask's edge is hidden, whatever that does to the mask.
+        server._browser["secrets"] = ["et]x"]
+        self.assertNotIn("et]x", server.masked("[secret]x"))
+
+    def test_a_concealed_value_too_short_to_mask_is_never_typed(self):
+        """Under the service's floor it would be refused there, and masking it here would
+        hide every 7 on the page, which says what it is."""
+        self.open()
+        self.route("type_secret")
+        page = {**STATE, "snapshot": "- text: 7 of 17 items, 7 pages"}
+        self.route("snapshot", body=page)
+        for value in ("7", "42", "abc"):
+            with self.subTest(value=value):
+                self.item["fields"][3]["value"] = value
+                text, err = self.type("PIN")
+                self.assertTrue(err, text)
+                self.assertIn("shorter than 4 characters", text)
+                self.assertNotIn(value, text.replace("4 characters", ""))
+                self.assertNotIn("/session/type_secret", [p for _, p, _ in self.fake.seen])
+                self.assertEqual(server._browser.get("secrets") or [], [])
+        text, _ = self.call("browser_snapshot", {})
+        self.assertIn("- text: 7 of 17 items, 7 pages", text)
+        # An unconcealed value is typed at any length, as the service allows, and is not masked.
+        self.item["fields"][0]["value"] = "al"
+        text, err = self.type("username")
+        self.assertFalse(err, text)
+        self.assertEqual(self.fake.seen[-1][2]["text"], "al")
+
     def test_fields_by_kind_and_by_label(self):
         self.open()
         self.route("type_secret")
@@ -1605,6 +1993,7 @@ class Pinning(unittest.TestCase):
     seen: list[Any]
     httpd: ThreadingHTTPServer
     url: str
+    elsewhere = ""  # where /hop/<status> redirects to
 
     @classmethod
     def setUpClass(cls):
@@ -1644,11 +2033,20 @@ class Pinning(unittest.TestCase):
         class Handler(BaseHTTPRequestHandler):
             def do_GET(self):
                 seen.append(self.headers.get("Authorization"))
+                self.rfile.read(int(self.headers.get("Content-Length") or 0))
+                if self.path.startswith("/hop/"):  # /hop/<status>: a redirect to cls.elsewhere
+                    self.send_response(int(self.path.rsplit("/", 1)[1]))
+                    self.send_header("Location", cls.elsewhere)
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
                 raw = b'{"ok": true}'
                 self.send_response(200)
                 self.send_header("Content-Length", str(len(raw)))
                 self.end_headers()
                 self.wfile.write(raw)
+
+            do_POST = do_GET
 
             def log_message(self, *a):
                 pass
@@ -1684,6 +2082,30 @@ class Pinning(unittest.TestCase):
         self.seen.clear()
         self.assertEqual(self.get(self.pin), (200, {"ok": True}))
         self.assertEqual(self.seen, ["Bearer x"])
+
+    def test_no_redirect_is_followed_so_the_token_goes_nowhere_else(self):
+        """The session API never redirects. A 3xx is an error, and the Authorization header
+        stays with the pinned key: not to plain http, and not to another path on the same key."""
+        other = FakeAPI()
+        self.addCleanup(other.close)
+        for elsewhere in (other.url + "/session", self.url + "/session"):
+            for method in ("GET", "POST"):
+                for status in (301, 302, 303, 307, 308):
+                    with self.subTest(elsewhere=elsewhere, method=method, status=status):
+                        self.seen.clear()
+                        type(self).elsewhere = elsewhere
+                        with (
+                            mock.patch.object(server, "SESSION_PIN", self.pin),
+                            self.assertRaises(server.ToolError) as caught,
+                        ):
+                            port = server.Port(
+                                self.url, {"Authorization": "Bearer x"}, server.session_opener()
+                            )
+                            server.api(method, f"/hop/{status}", {} if method == "POST" else None, port=port)
+                        self.assertIn(f"answered {status}, a redirect", str(caught.exception))
+                        self.assertNotIn(elsewhere, str(caught.exception))
+                        self.assertEqual(self.seen, ["Bearer x"])  # the one request, and no second
+                        self.assertEqual(other.auth, [])
 
     def test_another_key_hears_nothing(self):
         self.seen.clear()

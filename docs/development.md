@@ -8,7 +8,7 @@ To run the service, see the [README](../README.md).
 |---|---|
 | `service/` | `service.py` (the entry point), `worker_main.py` (the worker process), `entrypoint.sh` (the image's entrypoint), `Dockerfile`, `install.sh`, `requirements.txt` and `browser.lock` |
 | `service/rynocrawl/` | The service code, one module per job |
-| `tests/` | The service tests, `harness.py`, which they share, and `run.sh`, which runs one in the image |
+| `tests/` | The service tests, `harness.py`, which they share, `run.sh`, which runs one in the image, and `image-check.sh`, which checks a built image as CI's image job does |
 | `mcp/` | The MCP client `server.py`, its tests and its [README](../mcp/README.md) |
 | `docs/` | Configuration, API and browser session guides, and this page |
 | `CHANGELOG.md` | Each release's notes, newest first |
@@ -39,18 +39,28 @@ tests/run.sh . tests/session_test.py ONLY=browse LOG=INFO
 
 # the image's egress rules, on the Docker host
 python3 -I tests/egress_test.py
+
+# a built image, as CI's image job checks it, on the Docker host
+tests/image-check.sh rynocrawl-test:base
+
+# the image's vulnerability scan alone
+tests/image-check.sh --scan-only rynocrawl-test:base
 ```
 
 | File | Tests |
 |---|---|
 | `tests/api_test.py` | The `/v2` API, with a stub SearXNG |
-| `tests/content_test.py` | Hidden text, the scan of links and attributes, the service's own words in errors, and a slow PDF |
+| `tests/content_test.py` | Hidden text, text too faint or too small to read, a phrase split across lines, the scan of links and attributes, the service's own words in errors, and a slow PDF |
+| `tests/engines_test.py` | The refusal of search engines' results pages, in the API and in sessions |
 | `tests/gate_test.py` | The API's gate, `GET /`, `--health`, the entry point and the watchdog |
 | `tests/guard_test.py` | The Guard's deny file, its resolver threads and its byte budget |
-| `tests/load_test.py` | The hard stop on a load, the size limits, the Pacer and the browser's relaunch |
+| `tests/headers_test.py` | A scrape's `headers`: the three it takes, the 400 for any other, and where `Cookie` and `Accept-Language` go |
+| `tests/limits_test.py` | Settings at their edge values, a crawl's and a map's deadlines, a load that gets no page slot, and what a site writes, kept from the log and from an unattended caller |
+| `tests/load_test.py` | The request's deadline, the conversion queue, a caller that disconnects, the size limits and file bounds, the Pacer and its refund, a browser that will not launch or close, the browser's relaunch, and the load path's log lines |
 | `tests/map_test.py` | Map, crawl, the worker process and the public suffix list |
 | `tests/session_test.py` | Browser sessions |
 | `tests/session_many_test.py` | Several sessions per token, and what a session's replies may carry |
+| `tests/urls_test.py` | A URL whose host the browser and Python read differently, in the API and in sessions |
 | `tests/egress_test.py` | The entrypoint, its egress rules and the drop to uid 10001 |
 
 `tests/run.sh <checkout> <test file> [NAME=value ...]` runs one test file in
@@ -72,10 +82,12 @@ the image:
 | `IMAGE` | The image `run.sh` uses, `rynocrawl-test:base` by default |
 | `MAX_RUNNING` | How many `rc-test-*` containers may run at once, 3 by default |
 | `EGRESS_IMAGE` | An image for `egress_test.py` to test. Unset, it builds one from the checkout |
+| `STEPS` | The steps `image-check.sh` runs: any of `proofs`, `tests`, `egress` and `scan`, all four by default |
 
 `ONLY` and `LOG` are passed to `run.sh` as arguments. `IMAGE` and
 `MAX_RUNNING` are read from `run.sh`'s own environment. `egress_test.py` reads
-`ONLY`, `MAX_RUNNING` and `EGRESS_IMAGE` from its environment.
+`ONLY`, `MAX_RUNNING` and `EGRESS_IMAGE` from its environment, and
+`image-check.sh` reads `STEPS` and `MAX_RUNNING` from its own.
 
 `run.sh` sets `SERVICE_FILE`, so the test runs the checkout's code. The image
 needs a rebuild only for a change to what it holds itself: `install.sh`,
@@ -103,12 +115,15 @@ Each forge runs its own copy of the workflows.
 
 - Forgejo ignores `.github/workflows` when `.forgejo/workflows` exists, so a
   change to one copy must be made to the other in the same commit. The gate's
-  copies check enforces this.
-- No job needs the Docker socket.
-- Every job pins its image by digest. The gate and the audit use
-  `ghcr.io/astral-sh/uv:<version>-python3.13-trixie`, and the `service` job
-  uses the Dockerfile's base image.
-- On GitHub, the `service` job passes its token to `install.sh`.
+  copies check enforces this. `image.yml` runs on GitHub alone and has no
+  Forgejo copy.
+- No job needs the Docker socket but the image job, on GitHub.
+- Every job but the image job pins its image by digest. The gate and the
+  audit use `ghcr.io/astral-sh/uv:<version>-python3.13-trixie`, and the
+  `service` job uses the Dockerfile's base image.
+- On GitHub, the `service` job passes its token to `install.sh`, and the
+  image job passes its token to `docker build` as a secret, which the
+  Dockerfile mounts for `install.sh`.
   `camoufox fetch` calls GitHub's API, and shared runners often hit its
   anonymous rate limit.
 
@@ -116,6 +131,7 @@ Each forge runs its own copy of the workflows.
 |---|---|
 | `quality.yml`, jobs `gate` and `service` | On every push to `main` and every pull request into it |
 | `audit.yml` | Mondays at 11:17 UTC, or on demand |
+| `image.yml`, GitHub only | On pushes to `main` and pull requests into it that touch `service/`, `tests/`, `osv-scanner.toml` or `image.yml`, Mondays at 11:47 UTC, or on demand |
 
 The `gate` job fails on any of the following:
 
@@ -143,6 +159,17 @@ The `service` job fails on any of the following:
 The audit fails on any known vulnerability in `service/requirements.txt` or
 `uv.lock` on `main`.
 
+The image job fails on any of the following:
+
+- the image does not build
+- under host networking, the entrypoint gets past its network step
+- the command the entrypoint starts runs as a user other than 10001, or holds
+  a capability
+- the egress rules do not load, or `egress.require()` does not pass
+- a test file fails, `egress_test.py` included
+- osv-scanner finds a known vulnerability with a fix in the image's Debian or
+  Python packages
+
 ### The workflow copies
 
 `.github/workflow-diffs/<name>.diff` records the lines in which the two copies
@@ -157,6 +184,10 @@ python3 .github/workflow-diffs/check.py --write
 
 `python3 .github/workflow-diffs/check.py` alone checks the copies. It uses
 Python's difflib, so it gives the same answer on a Mac and in CI.
+
+A workflow that runs on GitHub alone has no record. `check.py` names it in
+`GITHUB_ONLY`, with the reason, and fails if a Forgejo copy of it appears.
+`image.yml` is the one such workflow.
 
 ### What a change runs
 
@@ -254,6 +285,72 @@ The job's limit is 40 minutes. The smoke check and each test file get 10
 minutes. A file that runs out reads as one that did not run to the end, and
 the rest still run.
 
+### The image job
+
+The `service` job runs the tests on the image's base, without the image's
+entrypoint or its egress rules. The image job builds the image and runs it as
+it is meant to run. Its steps are `tests/image-check.sh`, which runs the same
+way on any Docker host:
+
+1. Build the image from `service/`, for amd64.
+2. Prove three things. Under host networking, the entrypoint stops at its
+   network step before it loads a rule. The command the entrypoint starts runs
+   as uid 10001 with `CapEff` and every other capability set empty. The egress
+   rules load, and `egress.require()` passes.
+3. Run every `tests/*_test.py` but `egress_test.py` in the image, each in a
+   container of its own: through the entrypoint, with `NET_ADMIN`, `SETUID`,
+   `SETGID` and `SETPCAP`, `EGRESS_RULES` on, a read-only root and the tmpfs
+   mounts the service writes to, on a network created with `--internal`. The
+   tests run the image's own code and the checkout's test files.
+4. Run `tests/egress_test.py` against the image.
+5. Scan the image with osv-scanner, the gate's version and sha256, in a
+   container of the image itself with `python3` as its entrypoint. It fails on
+   any known vulnerability in the image's Debian or Python packages whose
+   advisory names a fixed version. Advisories that `osv-scanner.toml` accepts,
+   and those Debian rates unimportant, are left out.
+
+The proof of host networking runs first without `NET_ADMIN`. An image whose
+entrypoint had lost the check would then fail to load its rules, and never put
+their drop policy on the host's own network.
+
+The job runs on the GitHub-hosted runner's own Docker, with no job container,
+since it builds an image and starts containers with capabilities. A pull
+request's code runs on the runner itself, where Docker is root. The runner is
+a fresh VM for each job, and the token can only read the repository.
+
+The job hands the token to `docker build` as the secret `GITHUB_TOKEN`, and to
+nothing else. The Dockerfile mounts it for the `install.sh` step alone, where
+`camoufox fetch` reads it, and no layer keeps it. A build given no secret gets
+an empty `GITHUB_TOKEN`, and the fetch goes unauthenticated.
+
+It runs on GitHub alone. The self-hosted Forgejo runner gives a job no Docker
+socket, and it runs pull requests no one has reviewed. A release deployed from
+Forgejo is built where it runs, and the deployment runs the same test files
+under the entrypoint before it goes live.
+
+The weekly run finds an advisory published against an image that has not
+changed. The scan reads the change's own `osv-scanner.toml`.
+
+`tests/image-check.sh --scan-only <image>` runs the scan alone against an image
+that exists, with the same pin and sha256 check, so a deployment can scan the
+image it runs. It needs bash and Docker. It reaches github.com, whose download
+redirects to `release-assets.githubusercontent.com`, for osv-scanner, and
+`api.osv.dev` for the advisories. osv-scanner's `baseimage` enricher, which
+asks deps.dev where each layer came from, is turned off. The scan reads the
+image from a `docker save` file under `TMPDIR`, which was 1.5 GB with Docker's
+containerd image store.
+
+| Exit | Meaning |
+|---|---|
+| 0 | No known vulnerability with a fix |
+| 1 | At least one, each listed with its fixed version |
+| 2 | A usage error, or no such image |
+| 3 | The scan did not run to the end: `docker save`, the download, the sha256 or osv-scanner failed |
+
+On a Mac under Rosetta, the checks after the build take about 27 minutes, 24
+of them the test files, and the scan 2. The build adds a few more. The job's
+limit is 60 minutes. A test file gets 10, as in the `service` job.
+
 ## GitHub repository settings
 
 | Setting | Value |
@@ -268,9 +365,13 @@ the rest still run.
 | Default workflow token | Read-only, and cannot approve pull requests |
 | Workflows from outside contributors | Run only after a maintainer approves them |
 | `main` | No deletion or force push; changes need a pull request with `gate` and `service` passing; admins can bypass |
+| `v*` tags, ruleset `release tags` | No deletion or force push, with no bypass |
 
 The Actions, token and outside-contributor settings prevent a pull request
 from turning the CI against the repository.
+
+The image job is not a required check. It runs only for a change to its
+paths, and a required check that never reports holds a pull request open.
 
 Some of GitHub's own checks are off because the gate already covers them:
 
@@ -289,6 +390,22 @@ limits Renovate to:
   Dockerfile and the `service` job
 - digest updates of the uv image used by the gate and the audit
 - the weekly `uv.lock` refresh of the CI tools
+- new Camoufox browser builds, in `service/browser.lock`
+
+A browser build pull request names the build in its title. It moves
+`version` and `build` in `browser.lock` and leaves `sha256`. It fails
+`install.sh`'s check by design, since the camoufox package still installs the
+build it pins. That red pull request is the signal that a new build is out.
+Renovate reads the releases of `daijro/camoucat`, where `camoufox fetch`
+downloads the browser. The package's `browser-pin.json` names
+`daijro/camoufox`, which GitHub redirects there. Renovate proposes every new
+`v<version>-beta.<n>` tag, whether or not its GitHub release is marked a
+prerelease, and leaves alpha builds out. To take the build, follow
+[The browser build](#the-browser-build).
+
+`install.sh` upgrades the base image's Debian packages at every build and
+installs the rest unpinned, so each build takes Debian's security fixes. The
+image job's scan finds a fix released after an image was built.
 
 uv itself is bumped by hand in both workflows. The image's uv must be at least
 as new as the uv that last wrote `uv.lock`, or `uv sync --locked` may refuse
@@ -304,8 +421,8 @@ for the same reason, because the lock holds cp313 wheels.
 Each package is pinned by sha256 to the one wheel pip installs on Python 3.13
 slim-bookworm. To re-lock:
 
-1. Resolve `camoufox==<version>` and `aiohttp` with `uv pip compile` for
-   Python 3.13.
+1. Resolve `camoufox==<version>`, `aiohttp` and `idna` with `uv pip compile`
+   for Python 3.13. `urls.py` imports `idna`, which aiohttp also brings in.
 2. Download those versions with
    `pip download --only-binary=:all: --python-version 3.13` for the manylinux
    x86_64 platforms.
@@ -314,6 +431,9 @@ slim-bookworm. To re-lock:
 
 Run the session tests after any Camoufox or Playwright upgrade. They depend on
 the undocumented `aria-ref=` selector and on `aria_snapshot(mode="ai")`.
+Run `tests/load_test.py` too. Killing a stuck browser and watching a download
+grow read private attributes of Playwright, and its stuck-browser and file
+tests fail if one has moved.
 
 ## The browser build
 
@@ -330,12 +450,16 @@ fails the install too.
 To move to a new build, usually with a camoufox upgrade in
 `requirements.txt`:
 
-1. Build the image. `install.sh` fails and names the version, build and
+1. Move camoufox in `requirements.txt` to the release that pins the build,
+   as [Re-locking requirements.txt](#re-locking-requirementstxt) describes.
+   Its `browser-pin.json` names the build.
+2. Build the image. `install.sh` fails and names the version, build and
    sha256 it installed.
-2. Review the new Camoufox release.
-3. Write those three values into `service/browser.lock`, and commit it with
-   the upgrade.
-4. Rebuild the test image and run every test file.
+3. Review the new Camoufox release.
+4. Write those three values into `service/browser.lock`, and commit it with
+   the upgrade. On Renovate's pull request, the version and build are already
+   there.
+5. Rebuild the test image and run every test file.
 
 The service's log names the running build when the browser launches:
 `browser launched (identity=... version=... sha256=...)`, with the first 8 hex

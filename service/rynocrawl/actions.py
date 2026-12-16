@@ -275,20 +275,28 @@ async def act_screenshot(s, body):
 
 
 def secret_site(url, hosts):
-    """Whether url is https and its host is one of hosts or under one, a leading www. aside.
+    """Whether url is https and its host is one of hosts, a leading www. aside.
 
-    Stricter than registrable_domain: the host must be one of hosts or under one,
-    not merely on the same site.
+    Stricter than registrable_domain: the host must be one of hosts, or one of
+    them with www. added or taken away. A subdomain of one is another host,
+    which may be another login or someone else's pages.
     """
     parts = urlsplit(url)
     if parts.scheme not in SECRET_SCHEMES:
         return False
     host = (parts.hostname or "").rstrip(".").lower()
-    for h in hosts:
-        base = h[4:] if h.startswith("www.") else h
-        if "." in base and (host == base or host.endswith("." + base)):
-            return True
-    return False
+    return any(host in (h, "www." + h) or h == "www." + host for h in hosts)
+
+
+def host_to_add(url, hosts):
+    """url's host when it is under one of hosts and is none of them, else None: the
+    host a caller adds to the item when the subdomain is the same login."""
+    parts = urlsplit(url)
+    host = (parts.hostname or "").rstrip(".").lower()
+    if parts.scheme not in SECRET_SCHEMES or secret_site(url, hosts):
+        return None
+    bases = [h[4:] if h.startswith("www.") else h for h in hosts]
+    return host if any(host.endswith("." + b) for b in bases) else None
 
 
 def wrong_field(tag, type_, kind, concealed):
@@ -344,10 +352,19 @@ async def act_type_secret(s, body):
         frame_url = frame.url if frame is not None else ""
         for where, url in (("the page", page.url), ("the field's frame", frame_url)):
             if not secret_site(url, hosts):
+                at = s.scrub(urlsplit(url).netloc or url[:60])
+                under = host_to_add(url, hosts)
+                if under:
+                    raise ApiError(
+                        403,
+                        "%s is at %s, a subdomain of one of the item's hosts (%s), and a secret is "
+                        "typed only on the item's own hosts; add %s to the item if it is the same "
+                        "login; nothing was typed" % (where, at, ", ".join(hosts), s.scrub(under)),
+                    )
                 raise ApiError(
                     403,
-                    "%s is at %s, which is not https on one of the item's sites (%s); nothing was "
-                    "typed" % (where, s.scrub(urlsplit(url).netloc or url[:60]), ", ".join(hosts)),
+                    "%s is at %s, which is not https on one of the item's hosts (%s); nothing was "
+                    "typed" % (where, at, ", ".join(hosts)),
                 )
         why = wrong_field(tag, type_, kind, concealed)
         if why:
