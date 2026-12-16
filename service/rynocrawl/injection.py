@@ -15,6 +15,7 @@ from urllib.parse import unquote, urlsplit
 
 from bs4 import Comment, NavigableString
 
+from . import urls
 from .base import log
 
 
@@ -560,7 +561,7 @@ def log_injection(url, caller, report):
         where = "?"
     log.warning(
         "api injection %s for %s: %s",
-        where,
+        urls.bare(where),
         caller,
         " ".join("%s=%s" % (k, ",".join(v) if isinstance(v, list) else v) for k, v in sorted(report.items())),
     )

@@ -13,6 +13,7 @@ from urllib.parse import urlsplit
 
 from playwright.async_api import TimeoutError as PlaywrightTimeout
 
+from . import urls
 from .base import log, megabytes, registrable_domain, whole, write_json
 from .browser import CLOSE_S, MAX_PAGES, holder, pages
 from .pacing import Refused
@@ -727,7 +728,7 @@ async def seed_cookies(context, url, header):
         try:
             await context.add_cookies(cookies)
         except Exception as exc:
-            log.warning("could not seed cookies: %s", exc)
+            log.warning("could not seed cookies: %s", urls.bare(str(exc)))
 
 
 def hard_limit(how):
@@ -807,7 +808,7 @@ async def shut(page, context, url):
                 try:
                     await closable.close()
                 except Exception as exc:  # a dead browser has nothing left to close
-                    log.debug("closing a page of %s: %s", registrable_domain(url), exc)
+                    log.debug("closing a page of %s: %s", registrable_domain(url), urls.bare(str(exc)))
 
     try:
         await asyncio.wait_for(both(), CLOSE_S)

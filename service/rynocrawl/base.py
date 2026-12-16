@@ -9,9 +9,9 @@ import math
 import os
 import re
 import sys
-from urllib.parse import unquote, urlsplit
+from urllib.parse import urlsplit
 
-from . import psl
+from . import psl, urls
 
 
 def _raw(name):
@@ -133,19 +133,15 @@ def registrable_domain(url):
     """The site url is on, by the public suffix list: bbc.co.uk for a.bbc.co.uk, and
     a.github.io for a.github.io. An IP literal is its own site.
 
-    The host is read as a browser reads it, so each way of writing one name is
-    one site: %61 is a, and a name in Unicode is its punycode. A host that is
-    no plain name read that way stays as written.
+    The host is the one the browser loads (urls.read), so the Pacer, a cooldown
+    and a jar are keyed on the site a load goes to, and each way of writing one
+    name is one site: %61 is a, and a name in Unicode is its xn-- form. A URL
+    the browser reads no host in keeps urlsplit's host, as written.
     """
-    host = (urlsplit(url).hostname or "").rstrip(".")
-    if "%" in host or not host.isascii():
-        try:
-            plain = unquote(host).lower().encode("idna").decode("ascii").rstrip(".")
-        except UnicodeError:
-            plain = ""
-        if re.fullmatch(r"[a-z0-9_.-]+", plain):
-            host = plain
-    return psl.registrable(host)
+    seen = urls.read(url)
+    if seen is not None:
+        return psl.registrable(seen.host)
+    return psl.registrable((urlsplit(url).hostname or "").rstrip("."))
 
 
 class ApiError(Exception):
@@ -177,6 +173,14 @@ def megabytes(n):
 
 def first_line(exc):
     return ((str(exc).strip().splitlines() or [type(exc).__name__])[0])[:300]
+
+
+def log_line(exc):
+    """An error's first line for the log, at most 300 long: first_line() without the
+    userinfo of any URL the error quotes (urls.bare). The userinfo goes before the
+    cut, so a cut never leaves half a password. What a caller is told is
+    first_line()'s, since a URL it quotes is the caller's own."""
+    return urls.bare((str(exc).strip().splitlines() or [type(exc).__name__])[0])[:300]
 
 
 def remote_ip(request):

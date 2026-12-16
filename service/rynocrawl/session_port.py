@@ -15,7 +15,7 @@ from aiohttp import web
 
 from . import session_scan
 from .api import unattended
-from .base import ApiError, first_line, log, network_list, remote_ip, span, whole, write_json
+from .base import ApiError, first_line, log, log_line, network_list, remote_ip, span, whole, write_json
 from .body import url_shape
 from .browser import sessions
 from .gate import note
@@ -209,7 +209,7 @@ async def close_session(s, why):
                 write_json(path, await asyncio.wait_for(s.context.storage_state(), STEP_S))
                 saved = True
             except Exception as exc:
-                log.warning("session %s: could not save account %s: %s", s.tag, s.account, first_line(exc))
+                log.warning("session %s: could not save account %s: %s", s.tag, s.account, log_line(exc))
         # A context whose browser died is already gone, and one that hangs is left to it.
         with contextlib.suppress(Exception):
             await asyncio.wait_for(s.context.close(), STEP_S)
@@ -273,7 +273,7 @@ async def api_errors(request, handler):
     except web.HTTPException:
         raise
     except Exception as exc:
-        log.warning("session API %s failed: %s", token(request.path), first_line(exc))
+        log.warning("session API %s failed: %s", token(request.path), log_line(exc))
         return web.json_response({"error": first_line(exc)}, status=500)
 
 
@@ -456,7 +456,7 @@ async def reap():
                 elif now - s.used > SESSION_IDLE_S and not s.lock.locked():
                     await close_session(s, "it was idle for %s" % span(SESSION_IDLE_S))
             except Exception as exc:
-                log.warning("reaper: %s", first_line(exc))
+                log.warning("reaper: %s", log_line(exc))
 
 
 def session_app():

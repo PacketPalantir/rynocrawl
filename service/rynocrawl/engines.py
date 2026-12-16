@@ -13,9 +13,9 @@ the browser connects to and the path the one it asks for.
 import os
 import re
 import sys
-from urllib.parse import parse_qsl, unquote, urlsplit
+from urllib.parse import parse_qsl
 
-from . import psl
+from . import psl, urls
 from .base import SEARXNG_URL, flag
 from .guard import LABEL
 
@@ -121,29 +121,16 @@ def plain_path(path):
 
 
 def browser_view(url):
-    """(host, path, query) of url as the browser reads it, or None for a URL that
-    names no http or https page.
+    """(host, path, query) of url as the browser reads it (urls.read), or None for a
+    URL the browser reads no http or https page in.
 
     A backslash before the query is a slash, so it ends the host: urlsplit alone
     reads the host of https://engine.example\\@other.example/ as other.example,
-    and the browser connects to engine.example. A host written with escapes or
-    letters outside ASCII is read as a browser reads it, as registrable_domain
-    reads one."""
-    head = re.split(r"(?=[?#])", url, maxsplit=1)
-    url = head[0].replace("\\", "/") + "".join(head[1:])
-    try:
-        parts = urlsplit(url)
-        host = (parts.hostname or "").rstrip(".")
-    except ValueError:
+    and the browser connects to engine.example."""
+    seen = urls.read(url)
+    if seen is None:
         return None
-    if parts.scheme not in ("http", "https") or not host:
-        return None
-    if "%" in host or not host.isascii():
-        try:
-            host = unquote(host).lower().encode("idna").decode("ascii").rstrip(".")
-        except UnicodeError:
-            return None
-    return host, plain_path(parts.path), parts.query
+    return seen.host, plain_path(seen.path), seen.query
 
 
 class Pages:

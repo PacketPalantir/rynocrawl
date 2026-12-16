@@ -13,8 +13,8 @@ import string
 import time
 from urllib.parse import quote, quote_plus, urlsplit
 
-from . import session_scan
-from .base import ApiError, DATA_DIR, first_line, log, registrable_domain, span, whole
+from . import session_scan, urls
+from .base import ApiError, DATA_DIR, first_line, log, log_line, registrable_domain, span, whole
 from .browser import holder, jar_path
 from .pacing import BLOCK_COOLDOWN_S, MAX_QUEUE_MS, Cooling, Refused, named, pacer, site_gap
 from .loading import (
@@ -470,7 +470,7 @@ class Session:
         note = "refused: " + why
         if note not in self.notes:
             self.note(note)
-        log.info("session %s refused: %s", self.tag, one_line(why))
+        log.info("session %s refused: %s", self.tag, one_line(urls.bare(str(why))))
 
     def on_guard_refusal(self, host, why):
         # The Guard sees a host and no more: an image or a script's request as
@@ -560,8 +560,10 @@ class Session:
             if main:
                 # A search engine's results page, from the navigate action or from the
                 # page: a link, a form or a script. A site's HTTP redirect asks no route
-                # handler, so one to a results page loads.
-                why = results_refusal(request.url)
+                # handler, so one to a results page loads. A request's URL is the
+                # browser's own reading, so urls.refusal is a backstop here: goto
+                # refuses the navigate action's URL as the caller wrote it.
+                why = urls.refusal(request.url) or results_refusal(request.url)
                 if why:
                     self.refuse(why)
                     await route.abort("blockedbyclient")
@@ -603,7 +605,7 @@ class Session:
                 "session %s: routing %s failed: %s",
                 self.tag,
                 token(urlsplit(request.url).hostname),
-                one_line(first_line(exc)),
+                one_line(log_line(exc)),
             )
             # The page or the session closed under it.
             with contextlib.suppress(Exception):
@@ -707,7 +709,9 @@ class Session:
             pacer.site_next[site] = max(pacer.site_next.get(site, 0), time.monotonic() + site_gap())
 
     async def goto(self, page, url):
-        why = literal_refusal(url)
+        # A URL the browser and urlsplit read differently is refused before the
+        # browser is given it, so no turn is taken for a site it does not load.
+        why = urls.refusal(url) or literal_refusal(url)
         if why:
             self.refuse(why)
             return
@@ -751,7 +755,7 @@ class Session:
         if self.account:
             path = account_path(self.caller, self.account)
             state = path if os.path.exists(path) else None
-        elif url:
+        elif url and not urls.refusal(url):
             jar = jar_path(registrable_domain(url))
             state = jar if os.path.exists(jar) else None
         self.context = await browser.new_context(

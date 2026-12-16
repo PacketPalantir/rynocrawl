@@ -10,8 +10,8 @@ import zlib
 from dataclasses import replace
 from urllib.parse import urlsplit
 
-from . import worker
-from .base import ApiError, first_line, log, registrable_domain
+from . import urls, worker
+from .base import ApiError, first_line, log, log_line, registrable_domain
 from .browser import jar_path
 from .pacing import MAX_QUEUE_MS, Refused, pacer, site_gap
 from .loading import (
@@ -50,7 +50,7 @@ class Refusals:
         if host in self.hosts:
             return
         self.hosts[host] = why
-        log.info("api load refused: %s", why)
+        log.info("api load refused: %s", urls.bare(why))
 
     def of_navigation(self, exc):
         for url in exc.navigations if isinstance(exc, LoadFailed) else []:
@@ -91,16 +91,31 @@ def over_budget(why):
 
 
 async def check_target(url):
-    """Raise ApiError 403 for a search engine's results page, or a private, denied or
-    non-routable target, before any load. Returns why for a host that does not
-    resolve, which is the site's failure, not a refusal. The last two are worded by said()."""
+    """Raise ApiError before any load and any Pacer turn: 400 for a URL the browser
+    and urlsplit read differently (urls.py), and 403 for a search engine's results
+    page, or a private, denied or non-routable target. Returns why for a host that
+    does not resolve, which is the site's failure, not a refusal. The last two are
+    worded by said().
+
+    The first is a 400 because the URL is malformed, as the body's own check of
+    it answers, and the caller mends it by writing it plainly. A 403 is for a
+    well-formed URL this service will not load."""
+    two_ways = urls.refusal(url)
+    if two_ways:
+        raise ApiError(400, "refused: %s." % two_ways, code="URL_AMBIGUOUS")
     page = results_refusal(url)
     if page:
         raise ApiError(403, "refused: %s." % page, code="RESULTS_PAGE_REFUSED")
     why = literal_refusal(url)
     if not why:
+        # The host the browser connects to, in the form it resolves: a name written
+        # with escapes is the name they spell.
+        seen = urls.read(url)
         parts = urlsplit(url)
-        why, _ = await vet(parts.hostname, parts.port or (443 if parts.scheme == "https" else 80))
+        if seen is not None:
+            why, _ = await vet(seen.host, seen.port)
+        else:
+            why, _ = await vet(parts.hostname, parts.port or (443 if parts.scheme == "https" else 80))
         if why and unresolved(why):
             return said(why)
     if why:
@@ -288,7 +303,7 @@ async def loaded(url, how, shape, caller, started):
     try:
         return await guarded(url, how, caller=caller), None
     except Refused as exc:
-        log.info("api refused %s for %s: %s", host, caller, exc)
+        log.info("api refused %s for %s: %s", host, caller, urls.bare(str(exc)))
         return None, failed_document(url, shape.formats, 429, str(exc))
     except TargetRefused as exc:
         if unresolved(str(exc)):
@@ -313,8 +328,9 @@ async def loaded(url, how, shape, caller, started):
             host,
             caller,
             (time.monotonic() - started) * 1000,
-            # The browser's words can quote what the site chose. As one word, like an outcome line's.
-            token(first),
+            # The browser's words can quote what the site chose, and the URL it was given.
+            # As one word, like an outcome line's, without the URL's userinfo.
+            token(log_line(exc)),
         )
         if UNREACHABLE.search(first):
             status = 504 if "imeout" in first or "TIMEOUT" in first else 502
@@ -396,7 +412,7 @@ async def fetch_file(url, deadline, caller="-"):
         if deadline < own and failed_as(first_line(exc)) == "timeout":
             # All the load had was what the map had left, and the map's own wait reports its end.
             raise TimeoutError from None
-        log.info("api map could not read %s: %s", token(urlsplit(url).path), token(first_line(exc)))
+        log.info("api map could not read %s: %s", token(urlsplit(url).path), token(log_line(exc)))
         return None
     if result["status"] != 200:
         return None

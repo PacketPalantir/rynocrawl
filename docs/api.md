@@ -155,6 +155,7 @@ problem at once.
 | 403 | `HOST_REFUSED` | `Host` is missing, or is neither an IP address nor a name in `API_HOSTS` |
 | 403 | `ORIGIN_REFUSED` | The request has an `Origin` header |
 | 415 | `CONTENT_TYPE_REFUSED` | A POST's `Content-Type` is not `application/json` |
+| 400 | `URL_AMBIGUOUS` | The browser and Python read the URL's host differently, as in `http://a.example\@b.example/`, or the browser reads no host in it |
 | 403 | `TARGET_REFUSED` | The page, or a redirect it took, is private or denied |
 | 403 | `RESULTS_PAGE_REFUSED` | The page is a search engine's results page, and `REFUSE_RESULTS_PAGES` is on |
 | 403 | `SCREENSHOT_REFUSED` | A caller in `UNATTENDED_CALLERS` asked for a screenshot |

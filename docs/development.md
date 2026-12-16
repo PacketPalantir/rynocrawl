@@ -413,8 +413,8 @@ for the same reason, because the lock holds cp313 wheels.
 Each package is pinned by sha256 to the one wheel pip installs on Python 3.13
 slim-bookworm. To re-lock:
 
-1. Resolve `camoufox==<version>` and `aiohttp` with `uv pip compile` for
-   Python 3.13.
+1. Resolve `camoufox==<version>`, `aiohttp` and `idna` with `uv pip compile`
+   for Python 3.13. `urls.py` imports `idna`, which aiohttp also brings in.
 2. Download those versions with
    `pip download --only-binary=:all: --python-version 3.13` for the manylinux
    x86_64 platforms.

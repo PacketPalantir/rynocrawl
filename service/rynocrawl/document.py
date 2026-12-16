@@ -714,6 +714,7 @@ def failed_document(url, formats, status, error):
 CRAWL_SKIPS = {
     "TARGET_REFUSED": "it is not a public address",
     "RESULTS_PAGE_REFUSED": "it is a search engine's results page",
+    "URL_AMBIGUOUS": "its URL's host reads two ways",
     "FILE_UNREADABLE": "it is a file this service does not read",
     "SCRAPE_FAILED": "it could not be loaded",
 }
@@ -724,7 +725,11 @@ def crawl_skip(link, code):
     the error's code. The link and the error's own words stay out of it, since both
     can carry the site's text, and a crawl's warning is read as the service's."""
     try:
-        host = safe_host(urlsplit(link).hostname) or "the site"
+        # A URL read two ways names two hosts, so its note names neither.
+        host = None if code == "URL_AMBIGUOUS" else safe_host(urlsplit(link).hostname)
     except ValueError:
-        host = "the site"
-    return "a page on %s was left out: %s" % (host, CRAWL_SKIPS.get(code, "it could not be read"))
+        host = None
+    return "a page on %s was left out: %s" % (
+        host or "the site",
+        CRAWL_SKIPS.get(code, "it could not be read"),
+    )

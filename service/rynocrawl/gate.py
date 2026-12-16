@@ -24,6 +24,7 @@ import time
 
 from aiohttp import hdrs, web
 
+from . import urls
 from .base import ApiError, log
 
 
@@ -117,7 +118,8 @@ def refusal(exc):
             "%s (%s)" % (".".join(str(p) for p in i.get("path") or []) or "the body", i.get("code") or "-")
             for i in issues[:5]
         )
-    return "%d%s: %s" % (exc.status, " " + code if code else "", text[:300])
+    # A message can quote a URL. Its userinfo goes before the cut.
+    return "%d%s: %s" % (exc.status, " " + code if code else "", urls.bare(text)[:300])
 
 
 def forget(now):

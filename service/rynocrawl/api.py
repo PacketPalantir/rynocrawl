@@ -17,6 +17,7 @@ from .base import (
     SEARXNG_URL,
     ApiError,
     first_line,
+    log_line,
     log,
     network_list,
     registrable_domain,
@@ -31,7 +32,7 @@ from .injection import CUT_MARK, injection_rules, log_injection, safe_host
 from .document import CONVERT_MAX_S, PDF_MAX_S, Shape, crawl_skip, link_injections
 from .body import Body, COMMON_KEYS, MISSING, SCRAPE_ELSEWHERE, SCRAPE_KEYS, common, scrape_options
 from .fetch import check_target, fetch_file, scrape_doc
-from . import sitemap, worker
+from . import sitemap, urls, worker
 from .gate import gate, note
 
 
@@ -121,11 +122,13 @@ def ranked(urls, search):
 
 
 def same_site(link, url, subdomains):
+    """Whether link, which the site listed, is on url's site. A link the browser and
+    urlsplit read differently (urls.py) is on no site."""
     try:
         parts, start = urlsplit(link), urlsplit(url)
     except ValueError:
         return False
-    if parts.scheme not in ("http", "https"):
+    if parts.scheme not in ("http", "https") or urls.refusal(link):
         return False
     if subdomains:
         return registrable_domain(link) == registrable_domain(url)
@@ -166,7 +169,11 @@ async def sitemap_urls(url, deadline, search, notes, caller="-"):
     found: list[str] = []
     while queue and loads < MAP_MAX_LOADS and time.monotonic() < deadline and len(found) < MAP_MAX_URLS:
         map_url, depth = queue.popleft()
-        if map_url in seen or not valid_url(map_url) or registrable_domain(map_url) != site:
+        # The site's robots.txt and its sitemap index wrote these. One the browser
+        # and urlsplit read differently is left out, as check_target refuses a page.
+        if map_url in seen or not valid_url(map_url) or urls.refusal(map_url):
+            continue
+        if registrable_domain(map_url) != site:
             continue
         seen.add(map_url)
         try:
@@ -209,7 +216,7 @@ async def api_failures(request, handler):
             % (request.method, request.path),
         )
     except Exception as exc:
-        log.warning("api %s failed: %s", request.path, first_line(exc))
+        log.warning("api %s failed: %s", request.path, log_line(exc))
         return web.json_response({"success": False, "error": first_line(exc)}, status=500)
     if not refused.logged:
         # Once a minute per caller and code, so a caller in a loop cannot fill the log.

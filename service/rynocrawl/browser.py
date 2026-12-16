@@ -17,7 +17,7 @@ from camoufox.multiversion import get_active_path
 from camoufox.pkgman import INSTALL_DIR
 from camoufox.utils import resolve_verstr
 
-from .base import DATA_DIR, first_line, flag, log, whole, write_json
+from .base import DATA_DIR, flag, log, log_line, whole, write_json
 
 if TYPE_CHECKING:
     from .session import Session
@@ -282,7 +282,7 @@ class BrowserHolder:
         try:
             await self.ensure()
         except Exception as exc:  # the next load launches it, and reports why it cannot
-            log.warning("browser relaunch failed: %s", first_line(exc))
+            log.warning("browser relaunch failed: %s", log_line(exc))
 
     async def _close(self):
         manager, self.manager, self.browser = self.manager, None, None
