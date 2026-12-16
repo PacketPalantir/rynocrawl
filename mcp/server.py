@@ -1146,6 +1146,11 @@ def session_failure(action, status, out, sent) -> NoReturn:
     )
     if gate:
         raise ToolError(gate)
+    if status == 403 and out.get("code") == "SCREENSHOT_REFUSED":
+        raise ToolError(
+            f"rynocrawl refused the screenshot: {error}. The session is still open; "
+            "read the page with browser_snapshot. Do not retry."
+        )
     if status == 403:
         raise ToolError(
             f"rynocrawl refused this host's address: {error}. The service's "

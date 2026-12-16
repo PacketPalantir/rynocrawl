@@ -224,9 +224,9 @@ async def t_login_has_no_jar(http, fx):
     jar = fetch.jar_path("site.test")
     if os.path.exists(jar):
         os.remove(jar)
-    st, _ = await post(http, "/v2/scrape", {"url": site("/login"), "headers": {"Authorization": "Bearer x"}})
+    st, _ = await post(http, "/v2/scrape", {"url": site("/login"), "headers": {"Cookie": "sid=mine"}})
     expect(st == 200, "the scrape with a login: %s" % st)
-    expect(not os.path.exists(jar), "a scrape with Authorization saved the site's jar")
+    expect(not os.path.exists(jar), "a scrape with a Cookie saved the site's jar")
 
 
 async def t_map_urls(http, fx):

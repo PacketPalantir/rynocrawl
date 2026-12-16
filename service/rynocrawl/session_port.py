@@ -8,6 +8,7 @@ import hashlib
 import hmac
 import os
 import re
+import stat
 import time
 
 from aiohttp import web
@@ -200,7 +201,11 @@ async def close_session(s, why):
         if s.account and s.alive():
             try:
                 path = account_path(s.caller, s.account)
-                os.makedirs(os.path.dirname(path), exist_ok=True)
+                # Cookies that log a caller in: the directory is its owner's alone.
+                # makedirs' mode is cut by the umask and leaves a directory that
+                # exists as it is, so chmod sets it either way.
+                os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
+                os.chmod(os.path.dirname(path), stat.S_IRWXU)
                 write_json(path, await asyncio.wait_for(s.context.storage_state(), STEP_S))
                 saved = True
             except Exception as exc:
@@ -373,12 +378,22 @@ async def session_action(request):
         raise ApiError(404, "no action %s; the actions are %s" % (name, ", ".join(sorted(ACTIONS))))
     caller, _ = authorize(request)
     body = await read_body(request)
+    cut = unattended(request)
+    if cut and name == "screenshot":
+        # An image cannot be screened for prompt injection or cut, and a model that
+        # reads it reads text the snapshot never carried.
+        raise ApiError(
+            403,
+            "a screenshot is not offered to a caller that runs unattended "
+            "(UNATTENDED_CALLERS), since an image cannot be screened for prompt injection; "
+            "the snapshot carries the page's text",
+            code="SCREENSHOT_REFUSED",
+        )
     s = find(caller, body.get("id"))
     async with s.lock:
         if s.closed:
             find(caller, s.id)
         s.used = time.monotonic()
-        cut = unattended(request)
         limit = bound(name, body)
         try:
             reply = await within(s, acted(s, name, body, caller, cut), limit)

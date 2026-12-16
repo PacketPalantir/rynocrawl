@@ -1127,6 +1127,17 @@ class Browser(Base):
         self.assertEqual(r["content"][0], {"type": "image", "data": "/9j/AA==", "mimeType": "image/jpeg"})
         self.assertEqual(self.fake.seen[-1][2], {"snapshot": False, "id": "sid-1"})
 
+    def test_a_refused_screenshot_says_why_and_keeps_the_session(self):
+        self.open()
+        said = "a screenshot is not offered to a caller that runs unattended; the snapshot carries the text"
+        self.route("screenshot", 403, {"error": said, "code": "SCREENSHOT_REFUSED"})
+        text, err = self.call("browser_screenshot", {})
+        self.assertTrue(err)
+        self.assertIn(said, text)
+        self.assertIn("browser_snapshot", text)
+        self.assertNotIn("SESSION_SOURCES", text)
+        self.assertEqual(server._browser["id"], "sid-1")
+
     def test_close_ends_this_conversations_session_and_force_no_other(self):
         self.open(account="shop")
         text, err = self.call("browser_close", {})

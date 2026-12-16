@@ -634,7 +634,9 @@ async def visit(browser, url, how):
         if lowered.get("cookie"):
             await seed_cookies(context, url, lowered["cookie"])
         page = await context.new_page()
-        extra = {k: v for k, v in how.headers.items() if k.lower() not in ("user-agent", "cookie")}
+        # The one header sent as the caller wrote it. It is the browser's own, so it
+        # rides on every request the page makes, as a browser's does.
+        extra = {k: v for k, v in how.headers.items() if k.lower() == "accept-language"}
         if extra:
             await page.set_extra_http_headers(extra)
         result = await load(page, url, how)

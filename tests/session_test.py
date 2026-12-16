@@ -41,7 +41,7 @@ harness.load_service(
     }
 )
 
-from rynocrawl import actions, base, browser, gate, guard, loading, pacing, session, session_port, tls
+from rynocrawl import actions, api, base, browser, gate, guard, loading, pacing, session, session_port, tls
 
 from aiohttp import web
 
@@ -372,6 +372,21 @@ async def t_actions(http, fx):
         b = await act(http, "screenshot", sid)
         expect(base64.b64decode(b["screenshot"])[:2] == b"\xff\xd8", "the screenshot is not a JPEG")
         expect("snapshot" not in b, "a screenshot also sent a snapshot")
+        # A caller no human watches is refused the image, as /v2/scrape refuses it.
+        api.UNATTENDED_CALLERS = guard.networks("127.0.0.1/32")
+        try:
+            b = await act(http, "screenshot", sid, want=403)
+            snap = await act(http, "snapshot", sid)
+        finally:
+            api.UNATTENDED_CALLERS = []
+        expect(b.get("code") == "SCREENSHOT_REFUSED" and "screenshot" not in b, "the refusal: %s" % b)
+        expect("UNATTENDED_CALLERS" in b["error"] and "snapshot" in b["error"], "its words: %s" % b["error"])
+        expect("Late text" in snap["snapshot"], "the session did not go on after the refusal: %s" % snap)
+        b = await act(http, "screenshot", sid)
+        expect(
+            base64.b64decode(b["screenshot"])[:2] == b"\xff\xd8",
+            "a watched caller's screenshot is not a JPEG",
+        )
         await act(http, "click", sid, want=422, ref="e99999")
         await act(http, "click", sid, want=400, ref="e1 >> css=a")
         b = await act(http, "navigate", sid, url=site("/alert"))
@@ -435,6 +450,8 @@ async def t_jars(http, fx):
     with open(session.account_path("agent", "test-acct"), encoding="utf-8") as f:
         kept = json.load(f)
     expect(any(c["name"] == "visited" for c in kept["cookies"]), "the account jar lost the cookie")
+    mode = os.stat(os.path.dirname(session.account_path("agent", "test-acct"))).st_mode & 0o777
+    expect(mode == 0o700, "the caller's accounts directory is %o, wanted 700" % mode)
     b = await opened(http, {"url": site("/echo"), "account": "test-acct"})
     await close(http, b["id"])
     expect("visited=yes" in b["snapshot"], "the account's cookie was not sent: " + b["snapshot"])

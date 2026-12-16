@@ -573,11 +573,17 @@ def formatted(content, result, shape):
                 withheld.append("html withheld: what was left after the cut still read as one")
             out["html"] = content.html or ""
         elif f == "rawHtml":
-            raw = "" if is_file else unmarked(result["content"])
-            if raw and shape.cut and content.report:
-                withheld.append("rawHtml withheld: the raw page cannot be cut")
-                raw = ""
-            out["rawHtml"] = raw
+            if shape.cut:
+                # The raw page holds what the scan never read: the elements the
+                # conversion drops before it scans, and the chrome around the main
+                # content. A clean scan says nothing about it, so it is never sent.
+                withheld.append(
+                    "rawHtml withheld: it is not offered to a caller that runs unattended "
+                    "(UNATTENDED_CALLERS)"
+                )
+                out["rawHtml"] = ""
+            else:
+                out["rawHtml"] = "" if is_file else unmarked(result["content"])
         elif f == "links":
             out["links"] = content.links
     return out, withheld
