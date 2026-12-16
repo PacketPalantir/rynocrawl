@@ -29,6 +29,7 @@ from .injection import (
     meta_injections,
     safe_host,
     spelled,
+    text_rules,
 )
 from .visible import MARK, unmarked
 
@@ -477,12 +478,14 @@ def convert(raw_html, url, shape):
         ncut += cut_injections(container)
     md = to_markdown(container)
     html_out: str | None = str(container)
-    left = injection_rules(md)
-    page_rules.update(left)
-    if cut and left:
-        md, n = cut_lines(md)
+    if cut:
+        md, n, left = cut_lines(md)
         ncut += n
-        html_out = None
+        if left:
+            html_out = None
+    else:
+        left = text_rules(md)
+    page_rules.update(left)
     return md, html_out, links, meta, injection_report(page_rules, hidden_rules, meta_rules, ncut, link_rules)
 
 

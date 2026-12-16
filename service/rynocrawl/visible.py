@@ -14,11 +14,22 @@ The marks, in the MARK attribute, as document.convert() reads them:
            or a box of at most 1 px each way that hides its overflow), or
            placed more than FAR px above or to the left of the page, where
            nothing scrolls. Dropped.
-  text     the element's own text is set at font-size 0. Its text is dropped
-           and its children stay, since a child may set a size of its own.
+  text     the element's own text is set at a font-size of TINY px or less,
+           which nobody reads. Its text is dropped and its children stay, since
+           a child may set a size of its own.
   closed   hidden now, and a reader may open it: display none, visibility
-           hidden, opacity 0, or collapsed to nothing in one direction with its
-           overflow hidden. Kept, unless it trips an injection rule.
+           hidden, collapsed to nothing in one direction with its overflow
+           hidden, faded to FAINT or less, drawn at SMALL of its size or less
+           along an axis, or clipped by a polygon of no area. Kept, unless it
+           trips an injection rule.
+
+Faded is the element's opacity times its filter's opacity(), times the same of
+each element above it below the body, since two elements at 0.3 show their text
+at 0.09. Drawn at is the least scale its transform and its scale property give
+along any axis, times the same of those above it: scale(0), scaleX(0) and a
+rotation edge-on all draw nothing. A menu waits at scale(0), a fade starts at
+opacity 0 and a reveal starts from an empty polygon, so each of these is closed
+and stays unless it trips a rule.
 
 html and body are never marked: anti-flicker snippets hide the body until
 their scripts run. Nothing inside a never or closed element is marked; the
@@ -55,6 +66,9 @@ MARKED = re.compile(r' %s="[a-z ]*"' % MARK)
 UNSEEN_JS = r"""
 ([MARK, MOST]) => {
   const FAR = 3000;
+  const TINY = 2;      // px of font-size
+  const FAINT = 0.1;   // opacity
+  const SMALL = 0.1;   // scale along an axis
   const SKIP = new Set([
     "script", "style", "noscript", "template", "link", "meta", "iframe", "frame", "frameset",
     "object", "embed", "canvas", "svg", "head", "title", "base",
@@ -103,8 +117,59 @@ UNSEEN_JS = r"""
     return false;
   };
 
-  // "never", or the marks an element that stays carries, or "".
-  const judge = (el, style, hidesHere) => {
+  // How much of an element shows through: its opacity and its filter's opacity().
+  const alphaOf = (style) => {
+    let alpha = parseFloat(style.opacity);
+    if (!(alpha >= 0)) alpha = 1;
+    for (const m of (style.filter || "").matchAll(/opacity\(\s*([\d.]+)(%?)\s*\)/g)) {
+      alpha *= parseFloat(m[1]) / (m[2] ? 100 : 1);
+    }
+    return Math.min(alpha, 1);
+  };
+
+  // The least scale an element is drawn at along any axis, 1 at most: the
+  // smaller singular value of its transform's matrix, and its scale property.
+  const scaleOf = (style) => {
+    let least = 1;
+    const m = /^matrix(3d)?\(([^)]*)\)$/.exec(style.transform || "");
+    if (m) {
+      const v = m[2].split(",").map(parseFloat);
+      const [a, b, c, d] = m[1] ? [v[0], v[1], v[4], v[5]] : v;
+      const sum = a * a + b * b + c * c + d * d, det = a * d - b * c;
+      const s = Math.sqrt(Math.max(sum - Math.sqrt(Math.max(sum * sum - 4 * det * det, 0)), 0) / 2);
+      if (s < least) least = s;
+    }
+    if (/^[-\d.e\s]+$/.test(style.scale || "")) {
+      const v = style.scale.trim().split(/\s+/).map((x) => Math.abs(parseFloat(x)));
+      const s = Math.min(v[0], v.length > 1 ? v[1] : v[0]);
+      if (s < least) least = s;
+    }
+    return least;
+  };
+
+  // True for a clip-path polygon that shows a square pixel or less. Its points
+  // are read in px and in % of the element's box; any other is left unjudged.
+  const emptyPolygon = (el, style) => {
+    const m = /^polygon\(([^()]*)\)/.exec(style.clipPath || "");
+    if (!m) return false;
+    const points = m[1].split(",").map((p) => p.trim().split(/\s+/));
+    if (points.length && points[0].length === 1) points.shift();  // nonzero or evenodd
+    const box = el.getBoundingClientRect();
+    const wide = el.offsetWidth >= 0 ? el.offsetWidth : box.width;
+    const high = el.offsetHeight >= 0 ? el.offsetHeight : box.height;
+    const len = (v, whole) => (/^-?[\d.]+%$/.test(v) ? parseFloat(v) * whole / 100 : v === "0" ? 0 : px(v));
+    let area = 0;
+    for (let i = 0; i < points.length; i++) {
+      const p = points[i], q = points[(i + 1) % points.length];
+      if (p.length !== 2 || q.length !== 2) return false;
+      area += len(p[0], wide) * len(q[1], high) - len(q[0], wide) * len(p[1], high);
+    }
+    return Math.abs(area) / 2 <= 1;
+  };
+
+  // "never", or the marks an element that stays carries, or "". unreadable is
+  // true for one too faint or drawn too small to read.
+  const judge = (el, style, hidesHere, unreadable) => {
     if (style.display === "none") return "closed";
     if (clipped(style)) return "never";
     const box = el.getBoundingClientRect();
@@ -112,7 +177,7 @@ UNSEEN_JS = r"""
     if (box.bottom + (fixed ? 0 : scrollY) < -FAR) return "never";
     if (!rtl && box.right + (fixed ? 0 : scrollX) < -FAR) return "never";
     const marks = [];
-    let closed = hidesHere || parseFloat(style.opacity) === 0;
+    let closed = hidesHere || unreadable || emptyPolygon(el, style);
     if (style.display !== "inline" && style.display !== "contents" && hasText(el)) {
       const thin = box.width <= 1 && style.overflowX !== "visible";
       const flat = box.height <= 1 && style.overflowY !== "visible";
@@ -120,13 +185,14 @@ UNSEEN_JS = r"""
       closed = closed || thin || flat;
     }
     if (closed) marks.push("closed");
-    if (parseFloat(style.fontSize) === 0 && ownText(el)) marks.push("text");
+    if (parseFloat(style.fontSize) <= TINY && ownText(el)) marks.push("text");
     return marks.join(" ");
   };
 
-  const stack = [[root, copy, false]];
+  // alpha and scale are what the elements above, below the body, leave of each.
+  const stack = [[root, copy, false, 1, 1]];
   while (stack.length) {
-    const [el, twin, hiddenAbove] = stack.pop();
+    const [el, twin, hiddenAbove, alphaAbove, scaleAbove] = stack.pop();
     const kids = el.children, twins = twin.children;
     if (kids.length !== twins.length) continue;
     for (let i = 0; i < kids.length; i++) {
@@ -134,12 +200,15 @@ UNSEEN_JS = r"""
       if (SKIP.has(kid.localName)) continue;
       const style = getComputedStyle(kid);
       const hidden = style.visibility === "hidden" || style.visibility === "collapse";
+      let alpha = 1, scale = 1;
       if (el !== root) {
-        const marks = judge(kid, style, hidden && !hiddenAbove);
+        alpha = alphaAbove * alphaOf(style);
+        scale = scaleAbove * scaleOf(style);
+        const marks = judge(kid, style, hidden && !hiddenAbove, alpha <= FAINT || scale <= SMALL);
         if (marks) twins[i].setAttribute(MARK, marks);
         if (marks === "never" || marks.split(" ").includes("closed")) continue;
       }
-      stack.push([kid, twins[i], hidden]);
+      stack.push([kid, twins[i], hidden, alpha, scale]);
     }
   }
 
