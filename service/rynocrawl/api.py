@@ -5,7 +5,6 @@ scrape, search, map and a small synchronous crawl.
 import asyncio
 import collections
 import contextlib
-import os
 import re
 import time
 from dataclasses import dataclass, replace
@@ -14,7 +13,17 @@ from urllib.parse import urljoin, urlsplit
 from aiohttp import ClientSession, ClientTimeout, web
 
 from . import __version__, egress
-from .base import ApiError, first_line, log, network_list, registrable_domain, remote_ip, valid_url, whole
+from .base import (
+    SEARXNG_URL,
+    ApiError,
+    first_line,
+    log,
+    network_list,
+    registrable_domain,
+    remote_ip,
+    valid_url,
+    whole,
+)
 from .browser import holder, sessions
 from .pacing import MAX_QUEUE_MS, Refused, pacer
 from .loading import LOAD_BASE_S, REASONS, SHOT_S, Load
@@ -38,13 +47,6 @@ def unattended(request):
 
 API_PORT = whole("API_PORT", 0, 0, 65535)
 
-
-# The SearXNG instance search asks, with no default. Unset, search is off: it
-# answers 501 SEARCH_NOT_CONFIGURED, and GET / says "search": false. Scrape, map,
-# crawl and sessions never use it. Each request carries the caller's address as
-# X-Forwarded-For, so give an address that keeps it (a reverse proxy may replace
-# the header) if a limiter there should see who asked.
-SEARXNG_URL = os.environ.get("SEARXNG_URL", "").rstrip("/")
 
 # Read by an agent that wanted to search. Without a search backend it may reach for
 # a search engine's results pages through scrape, and every caller shares the one

@@ -28,6 +28,7 @@ from .loading import (
     wait_out,
     wall_of,
 )
+from .engines import refusal as results_refusal
 from .guard import Guard, literal_refusal
 
 
@@ -557,6 +558,14 @@ class Session:
                 await route.abort("blockedbyclient")
                 return
             if main:
+                # A search engine's results page, from the navigate action or from the
+                # page: a link, a form or a script. A site's HTTP redirect asks no route
+                # handler, so one to a results page loads.
+                why = results_refusal(request.url)
+                if why:
+                    self.refuse(why)
+                    await route.abort("blockedbyclient")
+                    return
                 self.requested += 1
             if (
                 self.mode == "browse"

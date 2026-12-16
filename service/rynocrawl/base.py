@@ -78,6 +78,15 @@ def network_list(name):
 DATA_DIR = os.environ.get("DATA_DIR", "/data")
 
 
+# The SearXNG instance search asks (api.py), with no default. Unset, search is
+# off: it answers 501 SEARCH_NOT_CONFIGURED, and GET / says "search": false.
+# Scrape, map, crawl and sessions never use it. A refused results page names the
+# search tool only when there is one (engines.py). Each request carries the
+# caller's address as X-Forwarded-For, so give an address that keeps it (a
+# reverse proxy may replace the header) if a limiter there should see who asked.
+SEARXNG_URL = os.environ.get("SEARXNG_URL", "").rstrip("/")
+
+
 log = logging.getLogger("rynocrawl")
 
 

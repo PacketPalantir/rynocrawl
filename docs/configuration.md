@@ -449,3 +449,67 @@ deleted.
 
 `/data` holds the fingerprint, the cookies and the session certificate's
 private key. Treat it as a secret.
+
+## Search engines' results pages
+
+| Setting | Default | Range | Description |
+|---|---|---|---|
+| `REFUSE_RESULTS_PAGES` | `off` | `true`, `false`, `1`, `0`, `yes`, `no`, `on`, `off` | `on` refuses search engines' results pages |
+| `RESULTS_PAGES_EXTRA` | none | | Space-separated hosts, and hosts with a path, to refuse beside the built-in list |
+
+Every caller shares the service's browser identity and its exit address. A
+search engine that takes the service for a scraper blocks that address for
+every caller. With `REFUSE_RESULTS_PAGES` on, the service does not load an
+engine's results pages.
+
+The refusal applies to the API and to browser sessions:
+
+- The API answers 403 `RESULTS_PAGE_REFUSED` to a scrape, a map or a crawl
+  whose URL is a results page. A crawl leaves out a later page that is one,
+  and its `warning` says so.
+- A session refuses the navigate action, an open's URL, and a link, form or
+  script that navigates a tab to one. The tab stays where it was, and the
+  reply carries a `refused:` note.
+- A page's images, scripts and other requests load.
+- A site's redirect to a results page loads. The browser follows a redirect
+  without asking the service.
+
+The refusal names the rule the URL matched, such as `www.google.com/search`.
+With `SEARXNG_URL` set, it names the search tool, `POST /v2/search`. With it
+unset, it says the service has no search tool.
+
+The built-in list:
+
+| Engine | Hosts | Paths |
+|---|---|---|
+| Google | `google.<suffix>`, `www.google.<suffix>` | `/search` |
+| Bing | `bing.com`, `www.bing.com` | all |
+| DuckDuckGo | `html.duckduckgo.com`, `lite.duckduckgo.com` | all |
+| DuckDuckGo | `duckduckgo.com`, `www.duckduckgo.com` | `/` with a `q` parameter, `/html`, `/lite` |
+| Brave Search | `search.brave.com` | all |
+| Startpage | `startpage.com`, `www.startpage.com` | all |
+| Yahoo | `search.yahoo.com` | all |
+| Yandex | `yandex.<suffix>`, `www.yandex.<suffix>` | `/search` |
+| Ecosia | `ecosia.org`, `www.ecosia.org` | `/search` |
+| Mojeek | `mojeek.com`, `www.mojeek.com` | `/search` |
+
+`<suffix>` is any public suffix, such as `com`, `co.uk` or `de`. A path covers
+itself and the paths below it: `/search` covers `/search/about` and leaves
+`/searching` alone. Google's other subdomains load, and so does Google Maps.
+`developers.google.com/search/` is Google's documentation.
+
+`RESULTS_PAGES_EXTRA` takes two forms of entry:
+
+- A host, such as `search.example.com`, covers every page on that host. It
+  covers that host alone, so a `www.` form is an entry of its own.
+- A host and a path, such as `example.com/search`, covers the path and the
+  paths below it on that host.
+
+An entry in any other form stops the service at start, and so does
+`RESULTS_PAGES_EXTRA` with `REFUSE_RESULTS_PAGES` off. A name with letters
+outside ASCII goes in its `xn--` form.
+
+The service reads a URL as the browser does. The host is the one the browser
+connects to, whatever port, user name or spelling the URL gives it. The path
+is the one the browser asks for, with its dot segments removed. Hosts and
+paths match in any case. Escapes in a path are not decoded.

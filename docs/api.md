@@ -156,6 +156,7 @@ problem at once.
 | 403 | `ORIGIN_REFUSED` | The request has an `Origin` header |
 | 415 | `CONTENT_TYPE_REFUSED` | A POST's `Content-Type` is not `application/json` |
 | 403 | `TARGET_REFUSED` | The page, or a redirect it took, is private or denied |
+| 403 | `RESULTS_PAGE_REFUSED` | The page is a search engine's results page, and `REFUSE_RESULTS_PAGES` is on |
 | 403 | `SCREENSHOT_REFUSED` | A caller in `UNATTENDED_CALLERS` asked for a screenshot |
 | 422 | `TOO_LARGE` | One connection brought more than `LOAD_MAX_BYTES` |
 | 422 | `FILE_UNREADABLE` | A page or file over its size limit, a PDF that cannot be read, a download that is not a PDF, or a page that could not be converted within `CONVERT_MAX_S` |

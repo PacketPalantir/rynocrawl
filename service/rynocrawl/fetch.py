@@ -28,6 +28,7 @@ from .loading import (
     reply_margin,
     token,
 )
+from .engines import refusal as results_refusal
 from .guard import Guard, literal_refusal, vet
 from .injection import log_injection, safe_host
 from .document import failed_document, make_document
@@ -90,9 +91,12 @@ def over_budget(why):
 
 
 async def check_target(url):
-    """Raise ApiError 403 for a private, denied or non-routable target, before any load.
-    Returns why for a host that does not resolve, which is the site's failure, not a refusal.
-    Either is worded by said()."""
+    """Raise ApiError 403 for a search engine's results page, or a private, denied or
+    non-routable target, before any load. Returns why for a host that does not
+    resolve, which is the site's failure, not a refusal. The last two are worded by said()."""
+    page = results_refusal(url)
+    if page:
+        raise ApiError(403, "refused: %s." % page, code="RESULTS_PAGE_REFUSED")
     why = literal_refusal(url)
     if not why:
         parts = urlsplit(url)

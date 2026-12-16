@@ -18,13 +18,13 @@ from aiohttp import web
 from camoufox.async_api import AsyncCamoufox
 
 from . import __version__, egress, guard, watchdog
-from .base import DATA_DIR, first_line, log, private_jars
+from .base import DATA_DIR, SEARXNG_URL, first_line, log, private_jars
 from .browser import holder, launch_options, sessions
 from .session_port import SESSION_CALLERS, SESSION_PORT, close_session, reap, session_app
 from .tls import tls_context, tls_pin
 from .injection import CUT_MARK, INJ_PATTERNS, injection_rules
 from .document import Shape, convert, pdf_text
-from .api import API_PORT, SEARXNG_URL, api_app
+from .api import API_PORT, api_app
 from . import psl
 
 

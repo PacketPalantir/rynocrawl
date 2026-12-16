@@ -713,6 +713,7 @@ def failed_document(url, formats, status, error):
 
 CRAWL_SKIPS = {
     "TARGET_REFUSED": "it is not a public address",
+    "RESULTS_PAGE_REFUSED": "it is a search engine's results page",
     "FILE_UNREADABLE": "it is a file this service does not read",
     "SCRAPE_FAILED": "it could not be loaded",
 }
