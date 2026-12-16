@@ -51,6 +51,7 @@ import http.client
 import io
 import ipaddress
 import json
+import math
 import os
 import re
 import socket
@@ -144,6 +145,10 @@ PIN_RE = re.compile(r"sha256//[A-Za-z0-9+/]{43}=")
 SECRET_VAULT = os.environ.get("RYNOCRAWL_SECRET_VAULT", "")
 ITEM_RE = re.compile(r"[a-z0-9]{26}")
 OP_TIMEOUT = 90  # long enough for a Touch ID prompt to be answered
+# The service's SECRET_MIN, which is a constant there and no setting: it refuses a shorter
+# concealed value, because masking one masks ordinary text. test_server.py fails when the
+# two differ.
+SECRET_MIN = 4
 
 
 # A keychain service or an origin: a short name that is safe in a command line and a log line.
@@ -237,8 +242,21 @@ SESSION_PAIR = ("RYNOCRAWL_SESSION_URL", "RYNOCRAWL_SESSION_PIN")
 # check.
 PROFILE: dict[str, Any] = {"browser_only": False, "token_file": None, "relay": None, "resolve": True}
 
+
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    """Follows no redirect, so urllib raises the 3xx as an HTTPError and api() reports it.
+
+    Neither port of the service ever redirects. urllib would carry every header of the
+    request to wherever a Location pointed, the session token's Authorization among them,
+    and to plain http from the pinned port.
+    """
+
+    def redirect_request(self, *args, **kwargs):
+        return None
+
+
 # Proxy variables in the environment must not reroute a call to the service.
-OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
 
 
 def der_element(buf, i):
@@ -299,8 +317,10 @@ class PinnedHTTPSHandler(urllib.request.HTTPSHandler):
 
 
 def session_opener():
-    """The opener for the session API: no proxy, and https only to the pinned key."""
-    return urllib.request.build_opener(urllib.request.ProxyHandler({}), PinnedHTTPSHandler(SESSION_PIN))
+    """The opener for the session API: no proxy, no redirect, and https only to the pinned key."""
+    return urllib.request.build_opener(
+        urllib.request.ProxyHandler({}), NoRedirect(), PinnedHTTPSHandler(SESSION_PIN)
+    )
 
 
 LOG = sys.stderr  # an MCP client keeps a server's stderr in its logs
@@ -697,6 +717,14 @@ def api(method, path, body=None, timeout=60, port=None):
             return r.status, parse(r.read())
     except urllib.error.HTTPError as e:
         with e:
+            if 300 <= e.code < 400:
+                # The Location is not named: it is whatever answered's own text.
+                raise ToolError(
+                    f"rynocrawl ({base}) answered {e.code}, a redirect, which this client never "
+                    "follows: the request went nowhere else. The service does not redirect, so "
+                    "either the setting names something in front of it or something on the path "
+                    "is answering in its place. Tell the user; do not retry."
+                ) from None
             return e.code, parse(e.read())
     except urllib.error.URLError as e:
         # urllib wraps a failure to connect or to send; the service never had the request.
@@ -833,9 +861,14 @@ def gate_refusal(status, data, setting):
 
 
 def trim(text, max_chars, note):
+    """text masked, then cut to max_chars. Masking first means a secret lying across the cut
+    is masked whole; the cut then moves back to the start of a mask it would land inside."""
+    text = masked(text)
     if len(text) <= max_chars:
         return text
-    return f"{text[:max_chars]}\n\n[Trimmed to {max_chars} of {len(text)} characters. {note}]"
+    inside = text.find(MASK, max(max_chars - len(MASK) + 1, 0))
+    cut = inside if 0 <= inside < max_chars else max_chars
+    return f"{text[:cut]}\n\n[Trimmed to {cut} of {len(text)} characters. {note}]"
 
 
 # --- tools ---------------------------------------------------------------------
@@ -1504,6 +1537,14 @@ def run_browser_type_secret(a):
     item = vault_item(a["item"])
     label, value, concealed, kind = item_field(item, a["field"])
     sites = item_sites(item)
+    if concealed and len(value) < SECRET_MIN:
+        # Before it joins the masks: masked() would hide it wherever it stands on a page,
+        # which garbles the page and shows, by what is missing, what the value is.
+        raise ToolError(
+            f"The {label} field of {item.get('title') or a['item']} is shorter than {SECRET_MIN} "
+            "characters. A concealed value that short cannot be masked without masking ordinary "
+            "text, so it is never typed, here or by the service. Nothing was sent. Tell the user."
+        )
     if concealed:
         secrets = _browser.setdefault("secrets", [])
         if value not in secrets:
@@ -1590,16 +1631,43 @@ def secret_forms(v):
     return {f for f in forms if f}
 
 
+MASK = "[secret]"
+
+
 def masked(text):
     """text with every secret typed in this conversation's session masked, in each of its forms.
 
-    The service masks them too; this is the last step before the transcript.
+    The service masks them too; this is the last step before the transcript. Every place a
+    form stands is found first, and each run of places that overlap or touch becomes one
+    mask, so two secrets that overlap leave no part of either. A mask already in the text
+    counts as a place: a secret that reads as part of [secret] leaves it whole, and masking
+    a text twice changes nothing.
     """
-    forms: set[str] = set()
+    forms = {MASK}
     for v in _browser.get("secrets") or ():
         forms |= secret_forms(v)
-    for form in sorted(forms, key=len, reverse=True):
-        text = text.replace(form, "[secret]")
+    while len(forms) > 1:
+        spans = []
+        for form in forms:
+            at = text.find(form)
+            while at != -1:
+                spans.append((at, at + len(form)))
+                at = text.find(form, at + 1)
+        out, done, start, end = [], 0, -1, -1
+        for a, b in sorted(spans):
+            if a > end:  # a gap after the run so far, which ends here
+                if end >= 0:
+                    out += [text[done:start], MASK]
+                    done = end
+                start = a
+            end = max(end, b)
+        if end >= 0:
+            out += [text[done:start], MASK]
+            done = end
+        once = "".join(out) + text[done:]
+        if once == text:  # a mask can complete a form with the text beside it: go again
+            break
+        text = once
     return text
 
 
@@ -1979,22 +2047,114 @@ def call_tool(name, args):
 
 # --- MCP over stdio ----------------------------------------------------------
 
+# JSON-RPC's error codes: a line that is not JSON, a message that is not a request, a
+# method this server does not have, params the method cannot take, and a fault here.
+PARSE_ERROR, INVALID_REQUEST, NO_METHOD, INVALID_PARAMS, INTERNAL = -32700, -32600, -32601, -32602, -32603
+
+# How deep a message may nest. A tool call is four deep. A deeper line is refused before
+# the decoder has it: some Pythons' decoders raise RecursionError and others build it.
+JSON_DEPTH = 32
+JSON_STRING = re.compile(r'"(?:[^"\\]|\\.)*"', re.S)
+JSON_BRACKET = re.compile(r"[\[{\]}]")
+# What errors="surrogateescape" makes of a byte that is not UTF-8. No valid input decodes
+# to one of these, since UTF-8 has no encoding of a surrogate.
+NOT_UTF8 = re.compile("[\udc80-\udcff]")
+
+
+def too_deep(line):
+    """Whether a line of JSON nests deeper than JSON_DEPTH, read without decoding it."""
+    depth = 0
+    for m in JSON_BRACKET.finditer(JSON_STRING.sub("", line)):
+        depth += 1 if m.group() in "[{" else -1
+        if depth > JSON_DEPTH:
+            return True
+    return False
+
+
+def decode(line):
+    """The message on one line of stdin. ValueError when it is not UTF-8, not JSON, or too deep."""
+    if NOT_UTF8.search(line):
+        raise ValueError("not UTF-8")
+    if too_deep(line):
+        raise ValueError(f"nested deeper than {JSON_DEPTH}")
+    try:
+        return json.loads(line)
+    except RecursionError:  # unreachable below JSON_DEPTH; kept so that no input ends the process
+        raise ValueError("nested too deep") from None
+
+
+def id_ok(mid):
+    """Whether mid can be a request's id: a string, a finite number or null."""
+    if isinstance(mid, float):
+        return math.isfinite(mid)
+    return mid is None or (isinstance(mid, (str, int)) and not isinstance(mid, bool))
+
+
+def error(mid, code, message):
+    return {"jsonrpc": "2.0", "id": mid, "error": {"code": code, "message": message}}
+
+
+def request_of(msg, send):
+    """(method, id, params) of a request to answer, or None when msg is dealt with already.
+
+    A message that is no request is answered Invalid request, with its id when it has one
+    this server can echo and null when not. A response is not answered, since this server
+    sends no requests. A notification, which has no id, is never answered and starts
+    nothing: MCP sends tools/call as a request, and a call whose result nobody reads is
+    not run.
+    """
+    if not isinstance(msg, dict) or not id_ok(msg.get("id")):
+        send(error(None, INVALID_REQUEST, "Invalid request"))
+        return None
+    method, mid, params = msg.get("method"), msg.get("id"), msg.get("params")
+    response = method is None and ("result" in msg or "error" in msg)
+    if response or (isinstance(method, str) and "id" not in msg):
+        return None
+    if not isinstance(method, str) or not isinstance(params, (dict, list, type(None))):
+        send(error(mid, INVALID_REQUEST, "Invalid request"))
+        return None
+    if isinstance(params, list):  # JSON-RPC's params by position, which no method here takes
+        send(error(mid, INVALID_PARAMS, "Invalid params: params must be an object"))
+        return None
+    return method, mid, params or {}
+
+
+def start_call(params, reply, fail):
+    """Run a tools/call on a thread of its own, which is returned; None when it is refused."""
+    name = params.get("name")
+    if not isinstance(name, str):
+        fail(INVALID_PARAMS, "Invalid params: name is a tool's name, a string")
+        return None
+    if name not in {t["name"] for t in offered()}:
+        fail(INVALID_PARAMS, f"Unknown tool: {name[:64]}")
+        return None
+
+    def run():
+        try:
+            result = call_tool(name, params.get("arguments"))
+        except Exception:  # call_tool reports a tool's own failure; this is a fault outside it
+            traceback.print_exc(file=LOG)
+            fail(INTERNAL, "Internal error")
+            return
+        reply(result)
+
+    t = threading.Thread(target=run, daemon=True)
+    t.start()
+    return t
+
 
 def handle(msg, send):
-    if not isinstance(msg, dict):
-        send({"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "Invalid request"}})
+    """Answer one message; the thread of a tool call it started, or None."""
+    request = request_of(msg, send)
+    if request is None:
         return None
-    method, mid = msg.get("method"), msg.get("id")
-    if method is None:
-        return None  # a response; this server sends no requests
-    is_request = "id" in msg
-    params = msg.get("params") or {}
+    method, mid, params = request
 
     def reply(result):
         send({"jsonrpc": "2.0", "id": mid, "result": result})
 
     def fail(code, message):
-        send({"jsonrpc": "2.0", "id": mid, "error": {"code": code, "message": message}})
+        send(error(mid, code, message))
 
     if method == "initialize":
         asked = params.get("protocolVersion")
@@ -2021,26 +2181,26 @@ def handle(msg, send):
             }
         )
     elif method == "tools/call":
-        name = params.get("name")
-        if name not in {t["name"] for t in offered()}:
-            fail(-32602, f"Unknown tool: {name}")
-            return None
-        t = threading.Thread(target=lambda: reply(call_tool(name, params.get("arguments"))), daemon=True)
-        t.start()
-        return t
-    elif is_request:
-        fail(-32601, f"Method not found: {method}")
+        return start_call(params, reply, fail)
+    else:
+        fail(NO_METHOD, f"Method not found: {method[:64]}")
     return None
 
 
 def serve(stdin, stdout):
+    """Answer each line of stdin until it closes. No message ends the process: a line that
+    cannot be read is a parse error, and a fault in answering one is that message's error."""
     lock = threading.Lock()
     pending = []
 
     def send(obj):
-        line = json.dumps(obj, ensure_ascii=False) + "\n"
+        line = json.dumps(obj, ensure_ascii=False)
+        try:
+            line.encode("utf-8")
+        except UnicodeEncodeError:  # a lone surrogate, from an id or a page: escape it
+            line = json.dumps(obj)
         with lock:
-            stdout.write(line)
+            stdout.write(line + "\n")
             stdout.flush()
 
     for raw in stdin:
@@ -2048,12 +2208,20 @@ def serve(stdin, stdout):
         if not line:
             continue
         try:
-            msg = json.loads(line)
+            msg = decode(line)
         except ValueError:
-            send({"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "Parse error"}})
+            send(error(None, PARSE_ERROR, "Parse error"))
             continue
+        if msg == []:
+            send(error(None, INVALID_REQUEST, "Invalid request"))
         for m in msg if isinstance(msg, list) else [msg]:
-            t = handle(m, send)
+            try:
+                t = handle(m, send)
+            except Exception:
+                traceback.print_exc(file=LOG)
+                if isinstance(m, dict) and "id" in m:
+                    send(error(m["id"] if id_ok(m["id"]) else None, INTERNAL, "Internal error"))
+                continue
             if t is not None:
                 pending.append(t)
         pending = [t for t in pending if t.is_alive()]
@@ -2199,9 +2367,12 @@ def main(argv):
     profile(mode, argv[-1])
     if not PROFILE["browser_only"]:
         read_service()
-    for stream in (sys.stdin, sys.stdout):
-        if isinstance(stream, io.TextIOWrapper):
-            stream.reconfigure(encoding="utf-8")
+    # A byte of stdin that is not UTF-8 is carried through as a lone surrogate, which
+    # serve() answers as a parse error for its line; decoded strictly, it ends the process.
+    if isinstance(sys.stdin, io.TextIOWrapper):
+        sys.stdin.reconfigure(encoding="utf-8", errors="surrogateescape")
+    if isinstance(sys.stdout, io.TextIOWrapper):
+        sys.stdout.reconfigure(encoding="utf-8")
     serve(sys.stdin, sys.stdout)
     return 0
 
