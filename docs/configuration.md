@@ -8,6 +8,10 @@ that is not a whole number, stops the service at start with a line that names
 the setting and what it takes. An empty setting is the same as an unset one,
 which is how Compose writes an unset `${VAR}`.
 
+`DATA_DIR` is the exception. An empty `DATA_DIR` is the process's working
+directory, which is `/` in the image. The service cannot write there, and
+exits at start naming `DATA_DIR`. Leave it unset for `/data`.
+
 ## Deployment notes
 
 - The build ends by launching the browser once, so a missing system library is
@@ -30,6 +34,9 @@ which is how Compose writes an unset `${VAR}`.
   `SESSION_DENY_ADDRS`, so rynocrawl cannot be pointed back at you. Private
   addresses are always refused. An address that changes while the service
   runs goes in `DENY_ADDRS_FILE`.
+- If the container has IPv6 and your network has a global IPv6 prefix, add
+  the prefix to `SESSION_DENY_ADDRS` as well.
+  [The egress rules](#the-egress-rules) says why.
 - The service needs `API_PORT`, `SESSION_PORT` or both. With neither set, it
   exits and names both.
 - Search needs `SEARXNG_URL`. Without it, search answers 501
@@ -37,6 +44,10 @@ which is how Compose writes an unset `${VAR}`.
   map, crawl and browser sessions never use SearXNG.
 - Run the container with a restart policy. The service exits when its event
   loop stalls (`WATCHDOG_S`), and the policy starts it again.
+- Run the container with an init: `docker run --init`, or `init: true` in
+  Compose. A browser killed for not launching or closing leaves its processes
+  to PID 1 to reap. Without an init, PID 1 is the service, which does not reap
+  them. They stay as zombie entries until the container restarts.
 
 ## The container
 
@@ -109,6 +120,20 @@ A public address is one outside the private, shared, loopback, link-local,
 documentation, benchmarking, multicast and reserved ranges. For IPv6 it is an
 address in `2000::/3` outside the protocol-assignment, documentation and 6to4
 ranges. Since no UDP leaves but DNS, WebRTC has no path out.
+
+The Guard and the egress rules judge an IPv6 address by its range. They refuse
+what is not global, such as unique-local `fc00::/7` and link-local
+`fe80::/10`. A host on your own network with a global IPv6 address, from your
+provider's prefix, passes that test. Only the deny list refuses it.
+
+To close your network to rynocrawl, list its IPv6 prefix in
+`SESSION_DENY_ADDRS` or `DENY_ADDRS_FILE`, as a network such as
+`2001:db8:1234::/48`. Both settings take IPv6 addresses and networks. The
+Guard checks them, and the egress rules hold them in their IPv6 deny set.
+
+Docker gives a network no IPv6 unless it is created with it:
+`docker network create --ipv6`, or `"ipv6": true` in `daemon.json` for the
+default bridge. A container on a network without IPv6 has no IPv6 route out.
 
 - `SEARXNG_URL` is resolved once, when the container starts. If SearXNG's
   address changes, restart the container. If its host does not resolve at
@@ -239,8 +264,9 @@ or a reverse proxy's name passed through in `Host`, needs that name in
 
 `UNATTENDED_CALLERS` applies to the API and to browser sessions. For a caller
 on one of its networks, text that reads as a prompt injection is removed as
-well as flagged. Such a caller is refused a scrape's screenshot, because an
-image cannot be screened.
+well as flagged. Such a caller is refused a screenshot, from a scrape or a
+session, because an image cannot be screened. It gets `rawHtml` as `""`, with
+a warning, because the raw page holds what the scan never reads.
 
 `UNATTENDED_CALLERS` and `SESSION_SOURCES` match the address a connection
 arrives from inside the container. A caller on the Docker host that connects
@@ -274,20 +300,28 @@ Each wait is chosen at random between the two site settings.
 
 A site is a registrable domain by the
 [public suffix list](https://publicsuffix.org/): `bbc.co.uk` for
-`news.bbc.co.uk`, and `alice.github.io` for `alice.github.io`. An IP address
-is a site of its own. Each site has its own turn, gap, cooldown and cookie jar.
+`news.bbc.co.uk`, and `alice.github.io` for `alice.github.io`. The host is the
+one the browser loads, read from the URL as the browser reads it. An IP
+address is a site of its own. Each site has its own turn, gap, cooldown and
+cookie jar.
 A load that a redirect takes to another site is that site's: its outcome line
 names it, its gap runs from there, and a wall there cools that site.
 
-An API load waits for its turn for up to `MAX_QUEUE_MS`, and a session's
-navigation for up to `SESSION_QUEUE_MS`. The Pacer refuses a load whose turn
-is further off. It refuses at once when the gap or a global limit is the
-cause, and at the end of the wait when another load holds the site. A `busy`
-refusal names the wait the caller had: `MAX_QUEUE_MS` for an API load, and
-`SESSION_QUEUE_MS` for a session. An API load that has its turn then waits for
-one of the `MAX_CONCURRENT_PAGES` page slots within the same wait, and is
-refused as `busy` past it. A blocked `robots.txt` or sitemap starts no
-cooldown and leaves the site's cookie jar alone.
+An API load waits for its turn for up to `MAX_QUEUE_MS`, or what is left of
+its request's `timeout` when that is less. A session's navigation waits for up
+to `SESSION_QUEUE_MS`. The Pacer refuses a load whose turn is further off. It
+refuses at once when the gap or a global limit is the cause, and at the end of
+the wait when another load holds the site. A `busy` refusal names the wait the
+caller had. An API load that has its turn then waits for one of the
+`MAX_CONCURRENT_PAGES` page slots within the same wait, and is refused as
+`busy` past it. A blocked `robots.txt` or sitemap starts no cooldown and
+leaves the site's cookie jar alone.
+
+A load takes its place in the minute and the hour, and sets its site's gap,
+when it gets its turn. One then refused as `busy` for want of a page slot
+gives all three back, since the site saw no request. A load whose caller
+disconnects stays counted and keeps its gap, since the site may have seen its
+request.
 
 | Refusal | Why |
 |---|---|
@@ -315,7 +349,8 @@ outcome site=<site> result=<word> wall=<vendor|-> status=<n|-> via=<api|session>
 | `passed` | The page loaded |
 | `cleared` | The page was a challenge that cleared within `CHALLENGE_WAIT_MS` |
 | `walled` | The page was still a challenge after the wait |
-| `timeout`, `error` | The load failed, or a crawl or map reached its seconds and stopped it |
+| `timeout`, `error` | The load failed, ran out of its request's `timeout`, or a crawl or map reached its seconds and stopped it |
+| `cancelled` | The caller disconnected, and the load was stopped |
 | `gap`, `minute`, `hour`, `busy`, `cooling` | The Pacer refused the load |
 
 A refused load has `status=-` and `ms=0`. `wall` is a guess at the bot wall's
@@ -336,6 +371,7 @@ instruction. Otherwise it says "the site".
 | `SETTLE_MS` | `3000` | 0 to 3600000 | Longest wait for the network to go quiet after a page loads. `0` skips it |
 | `MAX_CONCURRENT_PAGES` | `3` | 1 to 100 | API pages open at once |
 | `RECYCLE_AFTER` | `200` | 0 or more | Pages loaded before the browser restarts. `0` never restarts it for age |
+| `LAUNCH_S` | `60` | 5 to 3600 | Seconds the browser has to launch |
 | `BLOCK_IMAGES` | `false` | `true`, `false`, `1`, `0`, `yes`, `no`, `on`, `off` | `true` skips downloading images |
 
 `preset:<os>` selects a fingerprint captured from a real computer and keeps it
@@ -343,8 +379,22 @@ in `/data`, so the browser presents the same machine after every restart.
 `synthetic:<os>` generates a new fingerprint each time the browser starts. The
 image runs on Linux, so `preset:linux` matches its network stack.
 
-The browser restarts after `RECYCLE_AFTER` pages, when a load starts or ends
-with no other page and no session open.
+The browser starts no DNS prefetch, no predictor connection, and no
+speculative connection from its address bar or history. `<link rel=prefetch>`
+and `<link rel=preconnect>` work as in Firefox, since a page can tell when
+they do not. Each goes through the Guard, as a page's image does.
+
+Each page an API load reads counts toward `RECYCLE_AFTER`, and so does each
+page a session navigates to. The browser restarts after that many, when a load
+starts or ends, or a session closes, with no other page and no session open.
+
+A launch that outlasts `LAUNCH_S` is killed, and the next load launches the
+browser again. A load waiting for the launch answers when its own `timeout`
+runs out, or with 500 `SCRAPE_FAILED` when the launch is killed first. A
+browser that does not close within 10 seconds is killed too, and the log says
+`the browser would not close within 10s, and N of its processes were killed`.
+A page that does not close within 10 seconds is left open, and the browser is
+relaunched once no load and no session is using it.
 
 ## Page size and time limits
 
@@ -362,25 +412,50 @@ with no other page and no session open.
 sizes, and it applies to each connection. A connection that goes over it is
 closed, and the load fails at once.
 
-Each load is also stopped when it runs past every wait it was allowed. For
-the API that is twice `timeout`, plus `waitFor`, `CHALLENGE_WAIT_MS`,
-`SETTLE_MS`, 10 seconds and a 45-second margin: 133 seconds at the defaults.
-`timeout` bounds the page's navigation and, for a file, its download.
-`GET /` reports the part that is the same for every load, with `PDF_MAX_S` and
-`CONVERT_MAX_S` added, as `limits.loadS`, and the longest wait for a turn as
-`limits.queueS`.
+A scrape's `timeout` is the deadline of the whole request, counted from its
+arrival. The wait for a turn and a page slot, the load, `waitFor`, a
+screenshot, a PDF's read and the conversion all come out of it. The work
+stops 1 second before `timeout` runs out, or a quarter of `timeout` when that
+is less, so the answer arrives within `timeout`. A loaded page's waits end 3
+seconds before the work stops, or a quarter of `timeout` when that is less:
+the settle, the visitor's input and `waitFor`, which is cut to the time left.
+A page that loaded is then returned.
+
+The challenge wait is not cut. A challenge still up at the deadline is a
+`timeout`: it starts no cooldown and leaves the site's jar alone. At the
+defaults, a `timeout` of 30 seconds and a `CHALLENGE_WAIT_MS` of 15 seconds, a
+slow wall can end as a timeout.
+
+A crawl's page has its own `timeout` or what is left of `CRAWL_MAX_S`,
+whichever ends first. A map's loads end at `MAP_MAX_S`. `GET /` reports the
+longest wait for a turn as `limits.queueS`. [GET /](api.md#get-) describes
+`limits.loadS`.
 
 A page over `PAGE_MAX_BYTES` is refused before its HTML leaves the browser.
+A PDF, JSON or text response is refused unread when its `Content-Length`, or
+the bytes it sent on the network, are over `FILE_MAX_BYTES`. A compressed
+response with no `Content-Length` is measured unpacked only once it has been
+read whole. A download is cancelled as soon as its file passes
+`FILE_MAX_BYTES`, so it writes to `/tmp` at most `FILE_MAX_BYTES` and what
+arrives in a fifth of a second.
 
 A PDF is read in a separate worker process, `python -I /app/worker_main.py`,
 which is killed when the read takes longer than `PDF_MAX_S`. The same kind of
 worker runs a crawl's `includePaths` and `excludePaths`, and turns every
 loaded page into its Markdown, HTML and links. That conversion is killed past
-`CONVERT_MAX_S`, and the scrape is a 422. A page whose script builds a deeply
-nested document can take minutes to convert, and this keeps it from holding
-the service. Conversion has one process for each page slot, at least two and
-at most one for each CPU. Each other kind of job has one process. Every
-process starts on first use, and a killed one is replaced at the next job.
+`CONVERT_MAX_S`. A page whose script builds a deeply nested document can take
+minutes to convert, and this keeps it from holding the service.
+
+A PDF's read and the conversion come out of the request's `timeout`, and so
+does the wait for a free worker. One that the deadline cuts short is the
+request's timeout, a 504 in the scrape's metadata. One past `PDF_MAX_S` or
+`CONVERT_MAX_S` with time to spare is a 422.
+
+Conversion has as many processes as there are page slots or CPUs, whichever is
+fewer, and at least two. The CPUs counted are the host's, whatever `--cpus` or
+`--cpuset-cpus` limits the container to. Each other kind of job has one
+process. Every process starts on first use, and a killed one is replaced at
+the next job.
 
 ## Browser sessions
 
@@ -412,7 +487,7 @@ the limits apply.
 | Setting | Default | Description |
 |---|---|---|
 | `SESSION_DENY_DOMAINS` | none | Space-separated domain names rynocrawl never opens, including their subdomains |
-| `SESSION_DENY_ADDRS` | none | Space-separated public addresses and networks rynocrawl never opens |
+| `SESSION_DENY_ADDRS` | none | Space-separated public IPv4 and IPv6 addresses and networks rynocrawl never opens |
 | `DENY_ADDRS_FILE` | none | A file of more addresses and networks to deny, read again when it changes |
 | `DATA_DIR` | `/data` | Location of the fingerprint, cookies and keys |
 | `PUBLIC_SUFFIX_FILE` | the browser's copy | A public suffix list to use in place of the one in the Camoufox browser bundle |
@@ -448,7 +523,10 @@ a public suffix, such as `co.uk.json` or `github.io.json`, and logs how many it
 deleted.
 
 `/data` holds the fingerprint, the cookies and the session certificate's
-private key. Treat it as a secret.
+private key. Treat it as a secret. The service writes the cookie jars, in
+`sites/` and `accounts/<caller>/`, with mode 0600 in directories of mode 0700,
+and the fingerprint, `identity-<os>.json`, with mode 0600. Each time it
+starts, it sets those modes on the jars already there.
 
 ## Search engines' results pages
 

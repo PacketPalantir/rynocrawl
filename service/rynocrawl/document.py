@@ -633,7 +633,7 @@ def document(result, source, shape, pdf_read=None):
 
     A page that trips a prompt-injection rule says so in metadata.injection and the
     warning. With shape.cut (a caller no human watches) the tripping passages are
-    removed, and the raw page, which cannot be cut, is withheld. The address the load
+    removed, and the raw page is always withheld (formatted). The address the load
     ended at and its Content-Type header are the site's words too, and are scanned
     and cut as the page's own metadata is."""
     status = result["status"]

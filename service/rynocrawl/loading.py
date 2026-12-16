@@ -77,8 +77,8 @@ SCREENSHOT_MAX_HEIGHT = whole("SCREENSHOT_MAX_HEIGHT", 16000, 1, 32767)
 SCREENSHOT_MAX_BYTES = whole("SCREENSHOT_MAX_BYTES", 10 * 1024 * 1024, 1, 2**40)
 
 
-# Seconds a screenshot may take. A load asked for one may run this much past its
-# hard limit, and GET / reports it as shotS.
+# Seconds a screenshot may take, within its request's deadline. GET / reports it
+# as shotS.
 SHOT_S = 20
 
 

@@ -50,13 +50,17 @@ tests/image-check.sh --scan-only rynocrawl-test:base
 | File | Tests |
 |---|---|
 | `tests/api_test.py` | The `/v2` API, with a stub SearXNG |
-| `tests/content_test.py` | Hidden text, the scan of links and attributes, the service's own words in errors, and a slow PDF |
+| `tests/content_test.py` | Hidden text, text too faint or too small to read, a phrase split across lines, the scan of links and attributes, the service's own words in errors, and a slow PDF |
+| `tests/engines_test.py` | The refusal of search engines' results pages, in the API and in sessions |
 | `tests/gate_test.py` | The API's gate, `GET /`, `--health`, the entry point and the watchdog |
 | `tests/guard_test.py` | The Guard's deny file, its resolver threads and its byte budget |
-| `tests/load_test.py` | The hard stop on a load, the size limits, the Pacer and the browser's relaunch |
+| `tests/headers_test.py` | A scrape's `headers`: the three it takes, the 400 for any other, and where `Cookie` and `Accept-Language` go |
+| `tests/limits_test.py` | Settings at their edge values, a crawl's and a map's deadlines, a load that gets no page slot, and what a site writes, kept from the log and from an unattended caller |
+| `tests/load_test.py` | The request's deadline, the conversion queue, a caller that disconnects, the size limits and file bounds, the Pacer and its refund, a browser that will not launch or close, the browser's relaunch, and the load path's log lines |
 | `tests/map_test.py` | Map, crawl, the worker process and the public suffix list |
 | `tests/session_test.py` | Browser sessions |
 | `tests/session_many_test.py` | Several sessions per token, and what a session's replies may carry |
+| `tests/urls_test.py` | A URL whose host the browser and Python read differently, in the API and in sessions |
 | `tests/egress_test.py` | The entrypoint, its egress rules and the drop to uid 10001 |
 
 `tests/run.sh <checkout> <test file> [NAME=value ...]` runs one test file in
@@ -361,9 +365,13 @@ limit is 60 minutes. A test file gets 10, as in the `service` job.
 | Default workflow token | Read-only, and cannot approve pull requests |
 | Workflows from outside contributors | Run only after a maintainer approves them |
 | `main` | No deletion or force push; changes need a pull request with `gate` and `service` passing; admins can bypass |
+| `v*` tags, ruleset `release tags` | No deletion or force push, with no bypass |
 
 The Actions, token and outside-contributor settings prevent a pull request
 from turning the CI against the repository.
+
+The image job is not a required check. It runs only for a change to its
+paths, and a required check that never reports holds a pull request open.
 
 Some of GitHub's own checks are off because the gate already covers them:
 
@@ -423,6 +431,9 @@ slim-bookworm. To re-lock:
 
 Run the session tests after any Camoufox or Playwright upgrade. They depend on
 the undocumented `aria-ref=` selector and on `aria_snapshot(mode="ai")`.
+Run `tests/load_test.py` too. Killing a stuck browser and watching a download
+grow read private attributes of Playwright, and its stuck-browser and file
+tests fail if one has moved.
 
 ## The browser build
 

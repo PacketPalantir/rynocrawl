@@ -485,9 +485,9 @@ def wait_ms_fits(a):
 
 
 # The service's /v2 limits, as GET / reports them (its api_limits()): a load's turn,
-# what a load takes besides twice its timeout and its waitFor, a PDF's read and the
-# conversion counted, what a screenshot adds to it, a whole crawl and a whole map, in
-# seconds, and the most URLs a map returns. Read when the client starts, with the
+# loadS and shotS, which run_scrape() adds to twice a scrape's timeout and its
+# waitFor, a whole crawl and a whole map, in seconds, and the most URLs a map
+# returns. Read when the client starts, with the
 # search flag below, or else by the first call that needs them; until a read
 # succeeds, the service's defaults.
 API_LIMITS = {"queueS": 60, "loadS": 123, "shotS": 20, "crawlS": 300, "mapS": 100, "mapUrls": 5000}
@@ -904,8 +904,9 @@ def run_scrape(a):
     for k in ("waitFor", "timeout"):
         if k in a:
             body[k] = a[k]
-    # The load's turn, then its hard stop: twice its timeout, its waitFor and the rest,
-    # and the screenshot's time when one is asked for.
+    # The load's turn, twice its timeout, its waitFor and loadS, and shotS when a
+    # screenshot is asked for. The service answers within the timeout, so this
+    # waits longer than a scrape takes.
     lim = service_limits()
     stop = (2 * a.get("timeout", SCRAPE_TIMEOUT) + a.get("waitFor", 0)) / 1000 + lim["loadS"]
     if "screenshot" in a["formats"]:

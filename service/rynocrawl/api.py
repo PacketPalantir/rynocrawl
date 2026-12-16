@@ -90,7 +90,7 @@ def plain_link(url):
 
 async def within(deadline, work):
     """work's result, or TimeoutError once deadline (a monotonic time) passes. The work
-    is cancelled then, which stops a load the way its hard stop does."""
+    is cancelled then, which stops a load the way its own deadline does."""
     left = deadline - time.monotonic()
     if left <= 0:
         work.close()
@@ -262,10 +262,15 @@ async def api_root(request):
 
 def api_limits():
     """The bounds a client needs to know how long to wait for an answer, in seconds:
-    a load's turn (queueS), what a load takes besides twice its timeout and its
-    waitFor (loadS), what a screenshot adds to it (shotS), a whole crawl and a
-    whole map, and their size caps. loadS runs to the document: it counts a PDF's
-    read and the conversion."""
+    the longest wait for a turn (queueS), a whole crawl and a whole map, and
+    their size caps.
+
+    A scrape answers within its own timeout, which its turn, its load, a
+    screenshot and the conversion all come out of. loadS and shotS are kept
+    for a client that waits queueS, twice its timeout, its waitFor and loadS,
+    with shotS for a screenshot, as the MCP client does: loadS is
+    loading.LOAD_BASE_S with PDF_MAX_S and CONVERT_MAX_S, and shotS is the
+    most a screenshot takes. That wait is longer than any scrape takes."""
     return {
         "queueS": MAX_QUEUE_MS / 1000,
         "loadS": LOAD_BASE_S + PDF_MAX_S + CONVERT_MAX_S,

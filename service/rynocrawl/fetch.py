@@ -175,9 +175,10 @@ async def paced(url, how, site, deadline, caller):
     try:
         await guard.start()
         async with pacer.hold(site, deadline) as turn:
-            # A caller bringing its own Cookie or Authorization is someone's login. The
-            # load gets no jar, so what a site sets for that login never reaches the next
-            # caller.
+            # A caller bringing its own Cookie is someone's login. The load gets no jar,
+            # so what a site sets for that login never reaches the next caller.
+            # body.HEADERS refuses Authorization and Proxy-Authorization before they
+            # get here, and this check would keep either out of a jar as well.
             own_login = any(
                 k.lower() in ("cookie", "authorization", "proxy-authorization") for k in how.headers
             )

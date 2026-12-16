@@ -1,8 +1,9 @@
 # rynocrawl MCP client
 
-`server.py` is an MCP server that gives assistants such as Claude Code access
-to rynocrawl's search, scrape, map and crawl tools and to its browser
-sessions. It is a single file that uses only the Python standard library.
+`server.py` connects an assistant such as Claude Code to rynocrawl, a
+self-hosted browser for AI agents. It offers search, scrape, map and crawl,
+and a `browser_*` tool for each action in a browser session. It is an MCP
+server in a single file that uses only the Python standard library.
 
 It requires Python 3.11 or later. On macOS, use a `python3` from Homebrew or
 python.org, because Apple's `/usr/bin/python3` is version 3.9.
@@ -156,6 +157,9 @@ sessions on the service and issue a token.
 
 - Every action returns a snapshot of the page, which the client trims to
   `maxChars`.
+- For a caller in the service's `UNATTENDED_CALLERS`, `browser_screenshot`
+  returns the service's refusal, says the session is still open, and names
+  `browser_snapshot`. The tool stays listed.
 - The server keeps the session ID in memory, so each conversation can drive
   only the session it opened.
 - A token may have several sessions open at once, the service's
@@ -201,6 +205,11 @@ The server reads its token from the macOS keychain, under the service named in
 `op` for the token. With `--token-file <path>`, it reads the token from that
 file at each call, so a rotation needs no restart. Keep the file 0600.
 
+The client follows no redirect from the API or the session API. A 3xx is
+reported as an error that names the status, and nothing is sent to the
+address it names. The token goes only to `RYNOCRAWL_SESSION_URL`, over the
+pinned key. Behind a relay the client holds no token.
+
 To store the token in the keychain, run this once on each Mac. It makes one
 `op read`:
 
@@ -221,19 +230,27 @@ This may prompt for Touch ID, and the tool reports a timeout if the prompt is
 not answered. The client sends the service the value, its kind and the hosts
 of the item's websites. The kind is `password` for a password or concealed
 field, `code` for a one-time code, and `text` for anything else. The service
-types the value only into an https page and frame on one of those hosts, and
-a password only into a password field
-([Browser sessions](../docs/browser-sessions.md#secrets) has the rules).
+types the value only into an https page and frame on one of those hosts, or
+that host with `www.` added or taken away, and a password only into a password
+field ([Browser sessions](../docs/browser-sessions.md#secrets) has the rules).
+A page on a subdomain of an item's host is refused, and the error names the
+host to add to the item when it is the same login.
 
 - An item with no website cannot be typed anywhere.
 - A one-time code is taken from the field's `totp` key at the time of the
   read.
 - Every field but a username is typed concealed, and so is a username field
   of the concealed type. A concealed value appears as `[secret]` in tool
-  results until the session closes. Both the client and the service mask it,
-  in every form a reply can carry it in: as typed, JSON and YAML escaped, form
-  encoded, and percent-encoded with each of the browser's safe sets, in upper
-  and lower case.
+  results until the session closes. Both the client and the service mask it
+  in each of these spellings: as typed, JSON and YAML escaped, form encoded,
+  and percent-encoded with each of the browser's safe sets, in upper and lower
+  case. A page that writes it any other way, such as base64, shows it.
+- The client masks a reply at full length, then trims it to `maxChars`, and
+  never ends a trimmed reply inside a `[secret]`. Secrets that overlap or
+  touch in a reply become one `[secret]`.
+- A concealed value of fewer than 4 characters is refused, as the service
+  refuses it, and nothing is typed. A value that short cannot be masked
+  without masking ordinary text.
 - An item's notes, and any value of more than one line, are never typed.
 - The service types a secret at a person's pace and never pastes it. It
   refuses a value longer than one action has time to type, and types
@@ -312,6 +329,21 @@ each of these as a fault in the configuration between it and the service. It
 tells the model that the site is fine and not to retry. `--self-test` stops at
 the first such refusal, since every endpoint would be refused the same way.
 
+## Malformed messages
+
+The client answers a message it cannot take with a JSON-RPC error, and keeps
+serving. No message ends the process.
+
+| Code | When |
+|---|---|
+| -32700 | The line is not UTF-8, is not JSON, or nests deeper than 32 |
+| -32600 | The message is not a request |
+| -32601 | The client has no such method |
+| -32602 | `params` is not an object, or a tool call's `name` is not a string or names no tool |
+
+A notification, a message with no `id`, is never answered. A `tools/call`
+sent as one runs nothing.
+
 ## After a change to the API
 
 ```bash
@@ -338,9 +370,11 @@ or the internet. They cover:
 - the stdio handshake
 - the settings each mode requires
 - request bodies and the allowlist
-- error handling
+- error handling, and malformed JSON-RPC messages
+- redirects, which the client never follows
 - the internal-target guard
 - the TLS pin
 - the browser tools, with two client processes on one token
-- the masks, against every form of a typed secret
+- the masks, against each spelling of a typed secret, and their order with
+  the trim
 - the service's front-door refusals

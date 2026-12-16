@@ -225,8 +225,9 @@ def lower_hex(text):
 
 
 def secret_forms(value):
-    """Every form of value a reply could carry: as typed, as a URL or a form carries
-    it, and each of those as the aria snapshot's YAML escapes it."""
+    """The forms of value a reply is masked in: as typed, as a URL or a form carries
+    it, and each of those as the aria snapshot's YAML escapes it. A page that
+    writes the value another way, such as base64, is not masked."""
     urls = {
         value,
         quote_plus(value, safe="*").replace("~", "%7E"),  # a form field, GET or POST
