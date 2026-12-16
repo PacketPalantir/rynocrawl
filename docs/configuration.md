@@ -32,6 +32,9 @@ which is how Compose writes an unset `${VAR}`.
   runs goes in `DENY_ADDRS_FILE`.
 - The service needs `API_PORT`, `SESSION_PORT` or both. With neither set, it
   exits and names both.
+- Search needs `SEARXNG_URL`. Without it, search answers 501
+  `SEARCH_NOT_CONFIGURED` and the start line says that search is off. Scrape,
+  map, crawl and browser sessions never use SearXNG.
 - Run the container with a restart policy. The service exits when its event
   loop stalls (`WATCHDOG_S`), and the policy starts it again.
 
@@ -133,15 +136,15 @@ docker exec -u 0 rynocrawl nft list chain inet rynocrawl_guard output
 ```
 
 To print the rules that a set of settings gives, without loading them, pass
-the settings and `--print-rules`:
+the settings and `--print-rules`. This example sets `SEARXNG_URL`:
 
 ```bash
 docker run --rm -e SEARXNG_URL=http://192.0.2.10:8080 -e SESSION_DENY_ADDRS=198.51.100.7 \
   rynocrawl --print-rules
 ```
 
-`SEARXNG_URL`'s host must resolve. `nft -c -f` checks the printed rules, but
-`nft` needs `NET_ADMIN` even to check.
+When `SEARXNG_URL` is set, its host must resolve. `nft -c -f` checks the
+printed rules, but `nft` needs `NET_ADMIN` even to check.
 
 `EGRESS_RULES=off` runs the container without the rules. The entrypoint loads
 none and the service does not check for them. Started as root, the entrypoint
@@ -217,7 +220,7 @@ SIGINT.
 |---|---|---|---|
 | `API_PORT` | off | 1 to 65535 | Port for the API |
 | `API_HOSTS` | none | | Space-separated host names the API answers to, besides an IP address |
-| `SEARXNG_URL` | none | | Your SearXNG instance. Required when `API_PORT` is set |
+| `SEARXNG_URL` | none | | Your SearXNG instance, for search. Unset, search is off |
 | `UNATTENDED_CALLERS` | none | | Space-separated addresses and networks of callers that run with nobody watching |
 | `CRAWL_MAX_PAGES` | `10` | 1 or more | Maximum pages in one crawl |
 | `CRAWL_MAX_S` | `300` | 1 to 86400 | Maximum seconds for one crawl |
@@ -249,6 +252,12 @@ there. A refusal names the address the service saw.
 rynocrawl sends the caller's address to SearXNG in `X-Forwarded-For`, so
 SearXNG's rate limiter can tell callers apart. A 429 from SearXNG is passed
 back to the caller with its reason.
+
+With `SEARXNG_URL` unset, `POST /v2/search` checks the body as usual, then
+answers 501 `SEARCH_NOT_CONFIGURED`. The error tells the caller not to search
+by scraping a search engine's results pages through the service, since every
+caller shares its browser identity and exit address. `GET /` reports
+`"search": false`. The MCP client then offers no search tool.
 
 ## Pacing
 

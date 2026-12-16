@@ -60,13 +60,19 @@ async def on_startup():
         await runner.setup()
         running["api"] = runner
         await web.TCPSite(runner, "0.0.0.0", API_PORT).start()
-        searx = urlsplit(SEARXNG_URL)
-        log.info(
-            "API (Firecrawl's /v2 scrape, search, map, crawl) on :%d, search through %s://%s",
-            API_PORT,
-            searx.scheme,
-            searx.hostname if searx.port is None else "%s:%d" % (searx.hostname, searx.port),
-        )
+        if SEARXNG_URL:
+            searx = urlsplit(SEARXNG_URL)
+            log.info(
+                "API (Firecrawl's /v2 scrape, search, map, crawl) on :%d, search through %s://%s",
+                API_PORT,
+                searx.scheme,
+                searx.hostname if searx.port is None else "%s:%d" % (searx.hostname, searx.port),
+            )
+        else:
+            log.info(
+                "API (Firecrawl's /v2 scrape, map, crawl) on :%d, search is off: SEARXNG_URL is not set",
+                API_PORT,
+            )
 
 
 async def on_cleanup():
@@ -184,11 +190,6 @@ def main():
         sys.exit(
             "Neither API_PORT nor SESSION_PORT is set, so there is nothing to serve. Set API_PORT "
             "(such as 3002) for the API, SESSION_PORT (such as 3010) for browser sessions, or both."
-        )
-    if API_PORT and not SEARXNG_URL:
-        sys.exit(
-            "SEARXNG_URL is not set: the API on API_PORT searches through a SearXNG "
-            "instance, such as http://searxng:8080, and there is no default."
         )
     writable_data_dir()
     if not os.environ.get("CAMOUFOX_TIMEZONE", "").strip():

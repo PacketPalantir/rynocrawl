@@ -33,8 +33,10 @@ exits with an error that names it, and no addresses are built in.
   RYNOCRAWL_ORIGIN             the origin field of /v2 calls,  optional, rynocrawl-mcp
                                for the service's logs
 
-How long a call waits comes from the service: GET / on the API reports its
-limits, and a session reply its own. No wait here copies a service setting.
+The server reads GET / on the API once when it starts. It reports the
+service's limits, and whether it offers search: a service with no search
+backend gets no search tool. How long a call waits comes from those limits,
+and a session reply's own. No wait here copies a service setting.
 
 The service's API refuses a host name its API_HOSTS does not list, so
 RYNOCRAWL_API_URL names the service by its address.
@@ -310,23 +312,40 @@ ACT_RULE = (
 )
 
 # The etiquette is the point of both texts: every load leaves from one address
-# that other people depend on, and a site that bans it bans all of them.
-WEB_INSTRUCTIONS = (
-    "rynocrawl is a self-hosted service that reads the web through a real browser. "
-    "Four tools read the web: search, scrape, map and crawl. Firecrawl's hosted tools "
-    "(extract, agent, research, monitor, page actions) do not exist here. Use scrape when a "
-    "plain fetch fails: a 403, a bot wall, or a page that needs JavaScript. Every page load "
-    "leaves from one address with one browser identity, shared by everyone who uses the "
-    "service, and a ban lands on all of them: request each site once, never retry in a loop, "
-    "and stop at a 429. Search is rate limited, so send searches one at a time. "
+# that other people depend on, and a site that bans it bans all of them. The words
+# about search follow whether the service offers it (offers_search).
+WEB_TOOLS = {
+    True: "Four tools read the web: search, scrape, map and crawl. ",
+    False: "Three tools read the web: scrape, map and crawl. ",
+}
+WEB_RULES = (
+    "Firecrawl's hosted tools (extract, agent, research, monitor, page actions) do not exist "
+    "here. Use scrape when a plain fetch fails: a 403, a bot wall, or a page that needs "
+    "JavaScript. Every page load leaves from one address with one browser identity, shared by "
+    "everyone who uses the service, and a ban lands on all of them: request each site once, "
+    "never retry in a loop, and stop at a 429. "
 )
+SEARCH_RULE = {
+    True: "Search is rate limited, so send searches one at a time. ",
+    False: "This service has no search. Do not scrape a search engine's results pages in its place. ",
+}
 REFUSED_RULE = "Internal and private addresses are refused; read those with curl."
-INSTRUCTIONS = (
-    WEB_INSTRUCTIONS + "The browser_* "
-    "tools drive the same browser, with the same identity and exit, for a page that has to be "
-    "clicked, typed into or scrolled: open a session, act on the refs in its snapshot, close it "
-    "when done. " + ACT_RULE + " " + REFUSED_RULE
+SESSION_RULE = (
+    "The browser_* tools drive the same browser, with the same identity and exit, for a page "
+    "that has to be clicked, typed into or scrolled: open a session, act on the refs in its "
+    "snapshot, close it when done. " + ACT_RULE + " "
 )
+
+
+def web_instructions(search):
+    """What the client says about the four web tools, or three when search is off."""
+    return (
+        "rynocrawl is a self-hosted service that reads the web through a real browser. "
+        + WEB_TOOLS[search]
+        + WEB_RULES
+        + SEARCH_RULE[search]
+    )
+
 
 BROWSER_INSTRUCTIONS = (
     "The browser_* tools drive a real browser on a self-hosted Camoufox service: Firefox with "
@@ -448,26 +467,63 @@ def wait_ms_fits(a):
 # The service's /v2 limits, as GET / reports them (its api_limits()): a load's turn,
 # what a load takes besides twice its timeout and its waitFor, a PDF's read and the
 # conversion counted, what a screenshot adds to it, a whole crawl and a whole map, in
-# seconds, and the most URLs a map returns. Read by the first call that needs them;
-# until a read succeeds, the service's defaults.
+# seconds, and the most URLs a map returns. Read when the client starts, with the
+# search flag below, or else by the first call that needs them; until a read
+# succeeds, the service's defaults.
 API_LIMITS = {"queueS": 60, "loadS": 123, "shotS": 20, "crawlS": 300, "mapS": 100, "mapUrls": 5000}
 _api_limits: dict[str, float] = {}
 # Seconds a call waits past the service's own bound, for the reply to be made and sent.
 MARGIN_S = 30
+# Whether the service offers search, as its GET / said when this client started. It
+# decides the tool list and the instructions once, before the first tools/list. Search
+# stays on when GET / could not be read or did not say: every service before 0.2.0
+# offered it, and its GET / has no search field.
+_service: dict[str, bool] = {"search": True}
+# Seconds the client waits for that GET / before it answers initialize without it.
+START_READ_S = 10
+
+
+def read_root(timeout):
+    """GET / on the API: its body when it answers 200, else {}. Keeps the limits it reports.
+    A service that cannot be reached raises the ToolError a call would have."""
+    status, data = api("GET", "/", None, timeout)
+    if status != 200:
+        return {}
+    got = data.get("limits")
+    if isinstance(got, dict):
+        for k in API_LIMITS:
+            v = got.get(k)
+            if isinstance(v, (int, float)) and not isinstance(v, bool) and 0 < v < 10**7:
+                _api_limits[k] = v
+    return data
 
 
 def service_limits():
     """The service's /v2 limits, read once. A service that cannot be reached raises the
     ToolError the call would have; one that answers GET / without limits gets the defaults."""
     if not _api_limits:
-        status, data = api("GET", "/", None, 25)
-        got = data.get("limits") if status == 200 else None
-        if isinstance(got, dict):
-            for k in API_LIMITS:
-                v = got.get(k)
-                if isinstance(v, (int, float)) and not isinstance(v, bool) and 0 < v < 10**7:
-                    _api_limits[k] = v
+        read_root(25)
     return {**API_LIMITS, **_api_limits}
+
+
+def read_service():
+    """At start: whether the service offers search, and its limits, from one GET /.
+
+    Only "search": false in a 200 turns search off. A service that is down keeps it,
+    and the first call that needs the limits reads GET / again."""
+    try:
+        data = read_root(START_READ_S)
+    except ToolError as e:
+        print(f"rynocrawl-mcp: GET / at start: {e} Search stays on.", file=LOG, flush=True)
+        return
+    if data.get("search") is False:
+        _service["search"] = False
+        print("rynocrawl-mcp: search is off: the service's GET / says it has none", file=LOG, flush=True)
+
+
+def offers_search():
+    """Whether to offer the search tool and speak of search."""
+    return _service["search"]
 
 
 def wait_s(bound):
@@ -1876,22 +1932,25 @@ def offered():
 
     A browser-only client is another agent's: a browse token, which the service
     refuses a secret, on a host with no vault access. The full client offers
-    browser_type_secret only when it has a vault to read.
+    browser_type_secret only when it has a vault to read, and search only when the
+    service's GET / did not say it has none (read_service).
     """
     if PROFILE["browser_only"]:
         return [t for t in TOOLS if t["name"].startswith("browser_") and t["name"] != "browser_type_secret"]
+    tools = TOOLS if offers_search() else [t for t in TOOLS if t["name"] != "search"]
     if not SESSION_API:
-        return [t for t in TOOLS if not t["name"].startswith("browser_")]
+        return [t for t in tools if not t["name"].startswith("browser_")]
     if not SECRET_VAULT:
-        return [t for t in TOOLS if t["name"] != "browser_type_secret"]
-    return TOOLS
+        return [t for t in tools if t["name"] != "browser_type_secret"]
+    return tools
 
 
 def instructions():
     """What the client tells the agent at the start, for the tools it offers."""
     if PROFILE["browser_only"]:
         return BROWSER_INSTRUCTIONS
-    return INSTRUCTIONS if SESSION_API else WEB_INSTRUCTIONS + REFUSED_RULE
+    web = web_instructions(offers_search())
+    return web + SESSION_RULE + REFUSED_RULE if SESSION_API else web + REFUSED_RULE
 
 
 def browser_only(token_file=None, relay=None):
@@ -2138,6 +2197,8 @@ def main(argv):
             print(f"FAIL  {e}")
             return 1
     profile(mode, argv[-1])
+    if not PROFILE["browser_only"]:
+        read_service()
     for stream in (sys.stdin, sys.stdout):
         if isinstance(stream, io.TextIOWrapper):
             stream.reconfigure(encoding="utf-8")

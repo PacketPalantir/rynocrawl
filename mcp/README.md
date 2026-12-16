@@ -29,6 +29,19 @@ scrape, map and crawl when neither is. One without the other is refused at
 start. The keychain is macOS's. On any other system, give the token in a file
 with `--token-file`.
 
+## Search
+
+The two all-tools modes read the service's `GET /` once when they start, and
+wait up to 10 seconds for it. A service without a search backend answers
+`"search": false` there. The client then leaves out the `search` tool, and its
+instructions name three tools and tell the agent not to scrape a search
+engine's results pages instead. It notes this on stderr.
+
+The client keeps `search` when `GET /` cannot be reached, answers anything but
+200, or has no `search` field. A service older than 0.2.0 has none, and always
+offers search. The tool list is fixed when the client starts. A service
+without search answers a search with 501 `SEARCH_NOT_CONFIGURED`.
+
 ## Settings
 
 All settings are environment variables. A mode that is missing a required
@@ -55,11 +68,12 @@ setting exits with an error that names it. No addresses are built in.
 
 ## How long a call waits
 
-No wait in the client copies a service setting. The first scrape, map or crawl
-reads the service's limits from `GET /` ([API](../docs/api.md#get-)), and
-every later call waits by them: a scrape for its turn, twice its `timeout`, its
+No wait in the client copies a service setting. The client reads the
+service's limits from `GET /` ([API](../docs/api.md#get-)) when it starts,
+and every call waits by them: a scrape for its turn, twice its `timeout`, its
 `waitFor` and the rest of a load, a crawl for `CRAWL_MAX_S` and a map for
-`MAP_MAX_S`, each with 30 seconds to spare. A service that answers `GET /`
+`MAP_MAX_S`, each with 30 seconds to spare. If that read fails, the first
+scrape, map or crawl reads `GET /` again. A service that answers `GET /`
 without limits gets the defaults' waits, and is asked again on the next call.
 A session call waits for the service's `SESSION_ACTION_MAX_S` and 10 seconds,
 which every session reply carries. The first call of a process, before any

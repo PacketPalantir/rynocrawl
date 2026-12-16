@@ -162,11 +162,13 @@ problem at once.
 | 429 | `RATE_LIMITED` | The Pacer refused map's `robots.txt` or a crawl's first page |
 | 429 | `SEARCH_RATE_LIMITED` | SearXNG's limiter refused the search |
 | 500 | `SCRAPE_FAILED` | The browser failed for another reason |
+| 501 | `SEARCH_NOT_CONFIGURED` | A search, when `SEARXNG_URL` is not set |
 | 502 | none | Search could not reach SearXNG, or map's host does not resolve |
 
 The first three come from the gate, which refuses a request before its body is
 read. A PDF cannot be read when it is encrypted, broken, or takes longer than
-`PDF_MAX_S` to read.
+`PDF_MAX_S` to read. `SEARCH_NOT_CONFIGURED` comes after the body's checks, so
+a search with a bad body is still a 400.
 
 Each refusal writes a warning line to the service's log:
 
@@ -232,6 +234,7 @@ refusal and the log line each one writes.
 | `browser` | The browser's version |
 | `egress` | The state of the container's egress rules |
 | `limits` | The bounds a client needs to know how long to wait, below |
+| `search` | Whether search is on: `true` when `SEARXNG_URL` is set |
 
 | `limits` field | Meaning |
 |---|---|
@@ -246,8 +249,9 @@ refusal and the log line each one writes.
 A scrape answers within `queueS` + 2 × `timeout` + `waitFor` + `loadS`
 seconds, plus `shotS` when it asks for a screenshot. A crawl answers within
 `crawlS` and a map within `mapS`. Each takes a few seconds more to close the
-page and send the reply. The MCP client reads `limits`
-once and waits by them.
+page and send the reply. The MCP client reads `limits` and `search` once, when
+it starts, and waits by the limits. It offers no search tool when `search` is
+`false`.
 
 [Configuration](configuration.md#pacing) describes `pacer`, and
 [The egress rules](configuration.md#the-egress-rules) describes `egress`.

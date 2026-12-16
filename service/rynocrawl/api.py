@@ -39,11 +39,21 @@ def unattended(request):
 API_PORT = whole("API_PORT", 0, 0, 65535)
 
 
-# The SearXNG instance search asks, with no default: main() refuses to start the
-# API without it. Each request carries the caller's address as X-Forwarded-For,
-# so give an address that keeps it (a reverse proxy may replace the header) if
-# a limiter there should see who asked.
+# The SearXNG instance search asks, with no default. Unset, search is off: it
+# answers 501 SEARCH_NOT_CONFIGURED, and GET / says "search": false. Scrape, map,
+# crawl and sessions never use it. Each request carries the caller's address as
+# X-Forwarded-For, so give an address that keeps it (a reverse proxy may replace
+# the header) if a limiter there should see who asked.
 SEARXNG_URL = os.environ.get("SEARXNG_URL", "").rstrip("/")
+
+# Read by an agent that wanted to search. Without a search backend it may reach for
+# a search engine's results pages through scrape, and every caller shares the one
+# browser identity and exit address that the engine would block.
+SEARCH_OFF = (
+    "search is off: this service has no SEARXNG_URL. Do not scrape a search engine's "
+    "results pages through this service instead. Every caller shares one browser "
+    "identity and one exit address. A search engine's block lands on all of them."
+)
 
 
 CRAWL_MAX_PAGES = whole("CRAWL_MAX_PAGES", 10, 1)
@@ -236,6 +246,7 @@ async def api_root(request):
             "browser": browser.version,
             "egress": egress.status(),
             "limits": api_limits(),
+            "search": bool(SEARXNG_URL),
         }
     )
 
@@ -397,6 +408,10 @@ async def api_search(request):
             b.add("custom", ["sources", i], "only web results are offered here")
     origin = common(b)
     b.done()
+    # After the body's checks, so a bad body is a 400 here too, as --self-test expects.
+    # 501: the setting will not appear by waiting, and a 503 invites a retry.
+    if not SEARXNG_URL:
+        raise ApiError(501, SEARCH_OFF, code="SEARCH_NOT_CONFIGURED")
     params = {"q": query, "format": "json"}
     if lang:
         params["language"] = lang

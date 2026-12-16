@@ -30,8 +30,10 @@ caller written for Firecrawl needs no changes.
   - Markdown is generated here from the rendered page. Text no reader can see
     is dropped. Hidden text a reader could open is kept, unless it trips an
     injection rule (visible.py, document.py).
-  - Search goes to the SearXNG instance at SEARXNG_URL, which the API
-    requires. A 429 from SearXNG's limiter is passed on to the caller.
+  - Search goes to the SearXNG instance at SEARXNG_URL. A 429 from SearXNG's
+    limiter is passed on to the caller. Without SEARXNG_URL, search answers
+    501 SEARCH_NOT_CONFIGURED after the body's checks, and GET / says
+    "search": false. Scrape, map, crawl and sessions never use SearXNG.
 
 How a load behaves:
   - A User-Agent in the request headers is ignored, because overriding it would

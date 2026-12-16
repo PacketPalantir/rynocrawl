@@ -298,12 +298,18 @@ class Handshake(unittest.TestCase):
         self.assertFalse(out[5]["result"]["isError"])
         self.assertIn("1. A", out[5]["result"]["content"][0]["text"])
         self.assertEqual(out[6]["error"]["code"], -32602)
+        # GET / once at start, whose 404 here keeps search, then the search itself.
         self.assertEqual(
-            fake.seen, [("POST", "/v2/search", {"query": "q", "limit": 5, "origin": "test-client"})]
+            fake.seen,
+            [
+                ("GET", "/", None),
+                ("POST", "/v2/search", {"query": "q", "limit": 5, "origin": "test-client"}),
+            ],
         )
         # The service's front door refuses a POST that is not JSON, and any request with an Origin.
-        self.assertEqual(fake.headers[0]["Content-Type"], "application/json")
-        self.assertNotIn("Origin", fake.headers[0])
+        for headers in fake.headers:
+            self.assertEqual(headers["Content-Type"], "application/json")
+            self.assertNotIn("Origin", headers)
 
     def test_unknown_protocol_gets_newest(self):
         r: list[dict] = []
@@ -329,6 +335,99 @@ class Handshake(unittest.TestCase):
         for t in server.TOOLS:
             s = server.schema(t["params"])
             self.assertFalse(s["additionalProperties"], t["name"])
+
+
+class SearchFlag(unittest.TestCase):
+    """The client reads GET / once when it starts. When the service says search is off, the
+    search tool and the words about it are left out. A service that cannot be read, or that
+    does not say, keeps search: every service before 0.2.0 searched."""
+
+    def setUp(self):
+        self.fake = FakeAPI()
+        self.addCleanup(self.fake.close)
+
+    def start(self, root=None, url=None, then=()):
+        """A real client process, its GET / answered with root: (its instructions, its tool
+        names, the replies to the messages in then, by id)."""
+        if root is not None:
+            self.fake.routes[("GET", "/")] = root
+        msgs = [
+            {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18"}},
+            {"jsonrpc": "2.0", "method": "notifications/initialized"},
+            {"jsonrpc": "2.0", "id": 2, "method": "tools/list"},
+            *then,
+        ]
+        p = subprocess.run(
+            [sys.executable, "-I", str(HERE / "server.py")],
+            input="\n".join(json.dumps(m) for m in msgs) + "\n",
+            capture_output=True,
+            text=True,
+            env=env_with(RYNOCRAWL_API_URL=url or self.fake.url),
+            timeout=30,
+            check=False,
+        )
+        out = {r["id"]: r for r in map(json.loads, p.stdout.splitlines())}
+        names = [t["name"] for t in out[2]["result"]["tools"]]
+        return out[1]["result"]["instructions"], names, out, p.stderr
+
+    def search_call(self, n=3):
+        return {
+            "jsonrpc": "2.0",
+            "id": n,
+            "method": "tools/call",
+            "params": {"name": "search", "arguments": {"query": "q"}},
+        }
+
+    def test_search_off_leaves_the_tool_and_its_words_out(self):
+        said, names, out, err = self.start(
+            (200, {"status": "healthy", "search": False}), then=[self.search_call()]
+        )
+        self.assertEqual(names, ["scrape", "map", "crawl"])
+        self.assertIn("Three tools read the web: scrape, map and crawl.", said)
+        self.assertNotIn("Search is rate limited", said)
+        self.assertNotIn("search, scrape", said)
+        self.assertIn("results pages", said)
+        self.assertEqual(out[3]["error"]["code"], -32602)
+        self.assertIn("search is off", err)
+        self.assertEqual(self.fake.seen, [("GET", "/", None)])
+
+    def test_search_on_keeps_it(self):
+        said, names, _, _ = self.start((200, {"status": "healthy", "search": True}))
+        self.assertEqual(names, ["search", "scrape", "map", "crawl"])
+        self.assertIn("Four tools read the web: search, scrape, map and crawl.", said)
+        self.assertIn("Search is rate limited", said)
+
+    def test_a_service_that_does_not_say_keeps_search(self):
+        for root in (
+            (200, {"status": "healthy", "limits": {"crawlS": 300}}),
+            (200, {"status": "healthy", "search": "no"}),
+            (200, {"status": "healthy", "search": None}),
+            (503, {"status": "unhealthy", "search": False}),
+            (404, {"error": "no route"}),
+        ):
+            with self.subTest(root=root):
+                said, names, _, _ = self.start(root)
+                self.assertEqual(names, ["search", "scrape", "map", "crawl"])
+                self.assertIn("Search is rate limited", said)
+
+    def test_an_unreachable_service_keeps_search_and_still_starts(self):
+        said, names, _, err = self.start(url="http://127.0.0.1:9")
+        self.assertEqual(names, ["search", "scrape", "map", "crawl"])
+        self.assertIn("Search is rate limited", said)
+        self.assertIn("GET /", err)
+
+    def test_one_read_serves_the_flag_and_the_limits(self):
+        crawl = {
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {"name": "crawl", "arguments": {"url": PUBLIC}},
+        }
+        self.fake.routes[("POST", "/v2/crawl")] = (200, {"success": True, "data": []})
+        _, names, out, _ = self.start((200, {"search": False, "limits": {"crawlS": 900}}), then=[crawl])
+        self.assertNotIn("search", names)
+        self.assertFalse(out[3]["result"]["isError"])
+        self.assertEqual([k for k in self.fake.seen if k[0] == "GET"], [("GET", "/", None)])
 
 
 class BodyShaping(Base):

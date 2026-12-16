@@ -47,8 +47,9 @@ like one person reading, and websites see the same browser on every visit.
   containers. The image is built for x86-64 only. On ARM, including Apple
   Silicon, `docker build --platform linux/amd64` builds it under emulation,
   which is slow.
-- A [SearXNG](https://docs.searxng.org/) instance with the JSON format
-  enabled, for web search.
+- For web search, a [SearXNG](https://docs.searxng.org/) instance with the
+  JSON format enabled. Without one, search is off and the rest of the API
+  works.
 
 ## Quick start
 
@@ -73,9 +74,10 @@ docker run -d --name rynocrawl --init --shm-size 1g --restart unless-stopped \
 The API has no authentication, so this example publishes it on `127.0.0.1`
 only. The container starts as root to load its egress rules, then runs the
 service as uid 10001 with no capabilities. It needs the four capabilities
-above for that, and no `--user`. `SEARXNG_URL`'s host must resolve when the
-container starts. [docs/configuration.md](docs/configuration.md) explains the
-container, the data volume, the time zone and every other setting.
+above for that, and no `--user`. `SEARXNG_URL` turns on search. Its host must
+resolve when the container starts. Leave it out to run without search.
+[docs/configuration.md](docs/configuration.md) explains the container, the data
+volume, the time zone and every other setting.
 
 Check that the service is running, then scrape a page. Call the API by its
 IP address: it refuses a host name, such as `localhost`, unless the name is
@@ -110,10 +112,10 @@ not check.
 | Request | Description |
 |---|---|
 | `POST /v2/scrape` | Reads one page as `markdown`, `html`, `rawHtml` or `links` |
-| `POST /v2/search` | Searches the web through SearXNG |
+| `POST /v2/search` | Searches the web through SearXNG, when `SEARXNG_URL` is set |
 | `POST /v2/map` | Lists a site's pages from its sitemaps, or from the links on its start page |
 | `POST /v2/crawl` | Reads several pages of one site and returns them together |
-| `GET /` | Reports the service's health, the browser's version, the egress rules' state, the Pacer's counts and the API's limits |
+| `GET /` | Reports the service's health, the browser's version, the egress rules' state, the Pacer's counts, the API's limits and whether search is on |
 
 The API is compatible with Firecrawl's v2 API, with a few differences such as
 synchronous crawls. [docs/api.md](docs/api.md) lists them.
@@ -129,10 +131,11 @@ claude mcp add rynocrawl -s user \
   -- python3 -I /path/to/rynocrawl/mcp/server.py
 ```
 
-That gives search, scrape, map and crawl. With browser sessions enabled on the
-service, `RYNOCRAWL_SESSION_URL` and `RYNOCRAWL_SESSION_PIN` add the
-`browser_*` tools. [mcp/README.md](mcp/README.md) covers both, and where the
-client keeps the session token.
+That gives scrape, map and crawl, and search when the service has
+`SEARXNG_URL`. With browser sessions enabled on the service,
+`RYNOCRAWL_SESSION_URL` and `RYNOCRAWL_SESSION_PIN` add the `browser_*` tools.
+[mcp/README.md](mcp/README.md) covers both, and where the client keeps the
+session token.
 
 ## Documentation
 

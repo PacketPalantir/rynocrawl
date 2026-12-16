@@ -336,6 +336,40 @@ async def t_health(http, fx):
     expect(rc == 1 and "API_PORT" in err, "--health with no API_PORT: %s %r %r" % (rc, out, err))
 
 
+async def serve_entry(env, while_up=None):
+    """Start the service as the image does, wait for --health to pass, await while_up(),
+    then stop it with SIGTERM: its log. A service that exits first, never answers, or
+    stops other than cleanly fails the test, with its log."""
+    proc = await asyncio.create_subprocess_exec(
+        sys.executable, "-I", ENTRY, env=env, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT
+    )
+    try:
+        healthy = False
+        for _ in range(90):
+            if proc.returncode is not None:
+                break
+            rc, _out, _err = await run_child([ENTRY, "--health"], env)
+            if rc == 0:
+                healthy = True
+                break
+            await asyncio.sleep(1)
+        if healthy and while_up is not None:
+            await while_up()
+        if proc.returncode is None:
+            proc.send_signal(signal.SIGTERM)
+        out_b, _ = await asyncio.wait_for(proc.communicate(), 30)
+    finally:
+        if proc.returncode is None:
+            proc.kill()
+            await proc.wait()
+    log = out_b.decode()
+    expect(
+        healthy, "the service never answered --health, and exited %s:\n%s" % (proc.returncode, log[-2000:])
+    )
+    expect(proc.returncode == 0, "SIGTERM: exit %s, wanted 0:\n%s" % (proc.returncode, log[-2000:]))
+    return log
+
+
 async def t_entry(http, fx):
     """The service as the image starts it: both sites up, healthy, and a clean stop on SIGTERM.
     With neither port set it exits naming both."""
@@ -353,27 +387,33 @@ async def t_entry(http, fx):
         DATA_DIR="/tmp/gate-entry",
         WATCHDOG_S="30",
     )
-    proc = await asyncio.create_subprocess_exec(
-        sys.executable, "-I", ENTRY, env=env, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT
-    )
-    try:
-        healthy = False
-        for _ in range(90):
-            rc, _out, _err = await run_child([ENTRY, "--health"], env)
-            if rc == 0:
-                healthy = True
-                break
-            await asyncio.sleep(1)
-        expect(healthy, "the service never answered --health")
-        proc.send_signal(signal.SIGTERM)
-        out_b, _ = await asyncio.wait_for(proc.communicate(), 30)
-    finally:
-        if proc.returncode is None:
-            proc.kill()
-            await proc.wait()
-    log = out_b.decode()
-    expect(proc.returncode == 0, "SIGTERM: exit %s, wanted 0:\n%s" % (proc.returncode, log[-2000:]))
-    for want in ("session API on :%d" % session_port, "API (Firecrawl's", "on :%d" % api_port, "stopping"):
+    log = await serve_entry(env)
+    for want in (
+        "session API on :%d" % session_port,
+        "API (Firecrawl's",
+        "on :%d" % api_port,
+        "search through http://127.0.0.1:9",
+        "stopping",
+    ):
+        expect(want in log, "the service's log lacks %r:\n%s" % (want, log[-2000:]))
+
+
+async def t_entry_no_search(http, fx):
+    """The API with no SEARXNG_URL: it starts, its GET / says search is off, and its start
+    line says so."""
+    api_port = await free_port()
+    env = {k: v for k, v in without_ports().items() if k != "SEARXNG_URL"}
+    env.update(API_PORT=str(api_port), DATA_DIR="/tmp/gate-entry-no-search", WATCHDOG_S="30")
+    seen = {}
+
+    async def ask():
+        async with http.get("http://127.0.0.1:%d/" % api_port) as r:
+            seen["root"] = r.status, await r.json(content_type=None)
+
+    log = await serve_entry(env, ask)
+    status, body = seen["root"]
+    expect(status == 200 and body.get("search") is False, "GET / with no SEARXNG_URL: %s %s" % (status, body))
+    for want in ("API (Firecrawl's", "on :%d" % api_port, "search is off: SEARXNG_URL is not set"):
         expect(want in log, "the service's log lacks %r:\n%s" % (want, log[-2000:]))
 
 
@@ -412,6 +452,7 @@ async def main():
         ("--health", t_health),
         ("the watchdog", t_watchdog),
         ("the entry point", t_entry),
+        ("the entry point with no SEARXNG_URL", t_entry_no_search),
     ]
     return await harness.run(tests, api.api_app(), fx)
 

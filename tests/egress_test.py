@@ -29,6 +29,7 @@ and an image it built are removed when it ends.
 
 import contextlib
 import errno
+import http.client
 import importlib
 import io
 import ipaddress
@@ -239,6 +240,19 @@ def inside_procs():
     return {"pid1": proc_status(1)["Name"], "procs": out}
 
 
+def api_root(port):
+    """GET / on the API at 127.0.0.1:port: its status and body, or the errno that stopped it."""
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=30)
+    try:
+        conn.request("GET", "/")
+        reply = conn.getresponse()
+        return {"status": reply.status, "body": json.loads(reply.read() or b"null")}
+    except (OSError, http.client.HTTPException) as exc:
+        return {"errno": errno.errorcode.get(getattr(exc, "errno", None) or 0, type(exc).__name__)}
+    finally:
+        conn.close()
+
+
 def inside_listen():
     """The stand-in SearXNG: answer on two ports of this container's address and say which."""
     here = socket.gethostbyname(socket.gethostname())
@@ -277,6 +291,8 @@ def inside(argv):
         egress = service_egress()
         egress.require()
         print(json.dumps(egress.status()))
+    elif what == "root":
+        print(json.dumps(api_root(int(argv[1]))))
     else:
         sys.exit("egress_test.py --inside: no check named %s" % what)
 
@@ -592,6 +608,42 @@ def test_require_no_network():
     )
 
 
+def test_no_searxng():
+    """The service with no SEARXNG_URL: the rules load with no exception for SearXNG, and
+    the service starts under them, its GET / saying search is off."""
+    name = "rc-test-egress-%s-nosearch" % TAG
+    with slots(1):
+        docker(*run_args(name), "-d", "-e", "API_PORT=3002", world["image"])
+    try:
+        got: dict[str, Any] = {}
+        deadline = time.monotonic() + 180
+        while time.monotonic() < deadline:
+            if docker("inspect", "-f", "{{.State.Running}}", name).stdout.strip() != "true":
+                break
+            done = docker("exec", "-u", str(UID), name, *INSIDE, "root", "3002", check=False)
+            got = json.loads(done.stdout) if done.returncode == 0 else {"exec": done.stderr.strip()}
+            if got.get("status") == 200:
+                break
+            threading.Event().wait(2)  # the pause take_lock() uses; Semgrep refuses time.sleep
+        logs = docker("logs", name)
+        log = logs.stdout + logs.stderr
+        expect(
+            got.get("status") == 200,
+            "with no SEARXNG_URL the service never answered GET /: %s\n%s" % (got, log[-2000:]),
+        )
+        body = got["body"]
+        expect(body.get("search") is False, "GET / with no SEARXNG_URL: search is %r" % body.get("search"))
+        expect(body.get("egress", {}).get("state") == "on", "GET / egress: %s" % body.get("egress"))
+        chain = docker("exec", "-u", "0", name, "nft", "list", "chain", "inet", "rynocrawl_guard", "output")
+        expect(
+            'comment "searxng"' not in chain.stdout and 'comment "refused tcp"' in chain.stdout,
+            "the output chain with no SEARXNG_URL:\n%s" % chain.stdout,
+        )
+        expect("entrypoint: egress rules loaded" in log, "the rules were not loaded: %s" % log[-2000:])
+    finally:
+        docker("rm", "-f", name, check=False)
+
+
 # Each test from here reads the two containers start() left running.
 
 
@@ -713,6 +765,7 @@ ALONE = [
     ("EGRESS_RULES=off runs without rules, as the user", test_off),
     ("require() exits when the entrypoint was stepped around", test_require_without_rules),
     ("require() passes with no network", test_require_no_network),
+    ("with no SEARXNG_URL the rules load and the service starts", test_no_searxng),
 ]
 TOGETHER = [
     ("the command runs as 10001 with no capability", test_dropped),

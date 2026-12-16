@@ -996,6 +996,59 @@ async def t_search(http, fx, searx):
     SEARX["mode"] = "ok"
 
 
+async def search_flag(http):
+    """GET /'s search field."""
+    async with http.get(harness.API + "/") as r:
+        expect(r.status == 200, "GET / answered %s" % r.status)
+        return (await r.json()).get("search", "missing")
+
+
+async def t_search_off(http, fx, searx):
+    """With no SEARXNG_URL, search is a 501 that names the setting, after the body's
+    checks: a bad body is still a 400. SearXNG is never asked. GET / says which."""
+    got = await search_flag(http)
+    expect(got is True, "GET / with SEARXNG_URL set: search is %r" % got)
+    was, api.SEARXNG_URL = api.SEARXNG_URL, ""
+    asked = len(searx.requests)
+    try:
+        got = await search_flag(http)
+        expect(got is False, "GET / with no SEARXNG_URL: search is %r" % got)
+        for body in (
+            {"query": "x"},
+            {
+                "query": "rynocrawl test",
+                "limit": 2,
+                "tbs": "qdr:w",
+                "lang": "en",
+                "origin": "claude-code-mcp",
+            },
+        ):
+            st, b = await post(http, "/v2/search", body)
+            expect(
+                st == 501 and b.get("success") is False and b.get("code") == "SEARCH_NOT_CONFIGURED",
+                "a search with no SEARXNG_URL: %s %s" % (st, b),
+            )
+            said = b.get("error", "")
+            expect(
+                "SEARXNG_URL" in said and "results pages" in said,
+                "the 501 names neither the setting nor results pages: %s" % said,
+            )
+        # The MCP client's --self-test body: its one invalid field, reported alone.
+        body, invalid = SELF_TEST["search"]
+        st, b = await post(http, "/v2/search", body)
+        paths = [d["path"][:1] for d in b.get("details") or []]
+        expect(
+            st == 400 and paths == [[invalid]], "the self-test's search with no SEARXNG_URL: %s %s" % (st, b)
+        )
+        st, b = await post(http, "/v2/search", {"query": "x", "scrapeOptions": {}})
+        expect(st == 400, "a search with scrapeOptions and no SEARXNG_URL: %s %s" % (st, b))
+        st, b = await post(http, "/v2/search", None, raw="not json")
+        expect(st == 400, "a search that is not JSON, with no SEARXNG_URL: %s %s" % (st, b))
+    finally:
+        api.SEARXNG_URL = was
+    expect(len(searx.requests) == asked, "SearXNG was asked with no SEARXNG_URL")
+
+
 async def t_map(http, fx):
     st, b = await post(http, "/v2/map", {"url": site("/"), "limit": 100})
     expect(st == 200 and b["success"] is True, "map: %s %s" % (st, b))
@@ -1142,6 +1195,7 @@ async def main():
         ("prompt injection: flagged, and cut for the unattended", t_injection),
         ("the guard", lambda h, f: t_guard(h, f, inner)),
         ("search through SearXNG", lambda h, f: t_search(h, f, searx)),
+        ("search with no SEARXNG_URL", lambda h, f: t_search_off(h, f, searx)),
         ("map from sitemaps", t_map),
         ("a small synchronous crawl", t_crawl),
         ("an outcome line per load", t_outcome),
