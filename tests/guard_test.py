@@ -52,7 +52,7 @@ harness.load_service(
     }
 )
 
-from rynocrawl import api
+from rynocrawl import api, fetch
 
 # Public addresses to deny and allow. None is ever connected to: see Wired.
 FIRST, SECOND, THIRD = "93.184.216.34", "93.184.216.35", "93.184.216.36"
@@ -492,6 +492,59 @@ async def t_resolver(http, fx):
                 expect(g.dialled == [FIRST] and len(refused) == 1, "connected to %s" % g.dialled)
 
 
+async def t_check_capped(http, fx):
+    """Checks whose names never answer hold at most CHECK_LOOKUPS lookup threads, after
+    the checks have given up too: a place comes back when its lookup ends."""
+    was = fetch.check_lookups
+    fetch.check_lookups = asyncio.Semaphore(3)
+    try:
+        with own_check(), Resolver(wait=2.0) as names:
+            checks = [asyncio.create_task(fetch.check_target("http://slow%d.test/" % i)) for i in range(8)]
+            await asyncio.sleep(0.3)
+            for task in checks:
+                task.cancel()
+            await asyncio.gather(*checks, return_exceptions=True)
+            # Their lookups go on, and the next checks wait for them.
+            more = [asyncio.create_task(fetch.check_target("http://slow%d.test/" % i)) for i in range(8, 12)]
+            await asyncio.sleep(0.3)
+            expect(names.running <= 3, "%d lookups run, wanted 3 at most" % names.running)
+            for task in more:
+                task.cancel()
+            await asyncio.gather(*more, return_exceptions=True)
+            await asyncio.sleep(2.5)  # the three under way end by themselves
+            expect(names.most <= 3, "%d lookups ran at once, wanted 3 at most" % names.most)
+            for _ in range(3):
+                await asyncio.wait_for(fetch.check_lookups.acquire(), 1)
+            for _ in range(3):
+                fetch.check_lookups.release()
+    finally:
+        fetch.check_lookups = was
+
+
+async def t_check_alone(http, fx):
+    # Six callers' names resolve slowly, more than the shared pool's two threads.
+    # Each check has its own thread, so a name that resolves at once waits for none.
+    with own_check(), Resolver(wait=1.5) as names:
+        held = [asyncio.create_task(fetch.check_target("http://slow%d.test/" % i)) for i in range(6)]
+        try:
+            await asyncio.sleep(0.1)
+            started = time.monotonic()
+            why = await fetch.check_target("http://quick.test/")
+            waited = time.monotonic() - started
+            expect(why is None, "a name with a public address was refused: %s" % why)
+            expect(waited < 1.0, "a check waited %.2fs behind other callers' slow lookups" % waited)
+            expect(await asyncio.gather(*held) == [None] * 6, "a slow check failed")
+        finally:
+            # A check still waiting when the test fails would meet the harness's address check.
+            for task in held:
+                task.cancel()
+            await asyncio.gather(*held, return_exceptions=True)
+        expect(
+            all(name.startswith("check-dns") for name in names.threads),
+            "checks resolved on %s" % sorted(names.threads),
+        )
+
+
 async def drink(g, most):
     """GET /endless through the Guard. Returns the bytes that came and how it ended:
     "reset", "closed" for an orderly end, or "running" once more than most have come."""
@@ -616,6 +669,8 @@ async def main():
         ("a bad line, a missing file, and a read during a replace", t_deny_bad),
         ("a deny file that is missing or bad at start", t_deny_start),
         ("names resolve on the Guard's own threads, once", t_resolver),
+        ("a check's slow name holds up no other check", t_check_alone),
+        ("names that never answer hold a few threads at most", t_check_capped),
         ("an endless body is cut at the budget", t_endless),
         ("an endless page in the browser fails, and says why", t_endless_browser),
         ("the entrypoint reads the deny file as the Guard does", t_deny_parsers_agree),

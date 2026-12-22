@@ -1,6 +1,7 @@
 # Not a package: the service is built from service/ by its Dockerfile, and the
-# MCP client is one stdlib file. This file holds the CI tools, locked in
-# uv.lock, and their settings. `uv sync --locked --group dev` installs them.
+# MCP client is mcp/server.py and the stdlib-only package beside it. This file
+# holds the CI tools, locked in uv.lock, and their settings.
+# `uv sync --locked --group dev` installs them.
 [project]
 name = "rynocrawl"
 # uv needs a version, and this one never changes, so a release leaves uv.lock
@@ -52,12 +53,24 @@ max-complexity = 12
 # The service listens on every interface of its container: the port mapping
 # decides who reaches it, and the session port checks each caller's address.
 "service/rynocrawl/main.py" = ["S104"]
+# The handoff port listens the same way, and only while a handoff is live:
+# every request's source is checked against HANDOFF_SOURCES.
+"service/rynocrawl/handoff_port.py" = ["S104"]
+# The X server's own socket and lock, which it puts in /tmp under names X
+# fixes. The view only looks for them, and removes its own server's.
+"service/rynocrawl/vnc.py" = ["S108"]
 # openssl from PATH with a fixed argv: it makes and reads the session key.
 "service/rynocrawl/tls.py" = ["S603", "S607"]
-# op and /usr/bin/security with a fixed argv and no shell; op from PATH, where
-# its installer puts it. urlopen takes only the configured service addresses,
-# which main() checks are http or https before it serves anything.
-"mcp/server.py" = ["S310", "S603", "S607"]
+# The MCP client's entry point loads its package by path before it imports
+# from it.
+"mcp/server.py" = ["E402"]
+# urlopen takes only the configured service addresses, which main() checks are
+# http or https before it serves anything.
+"mcp/rynocrawl_mcp/service_api.py" = ["S310"]
+# op and /usr/bin/security with a fixed argv and no shell. op comes from PATH,
+# where its installer puts it.
+"mcp/rynocrawl_mcp/tokens.py" = ["S603", "S607"]
+"mcp/rynocrawl_mcp/vault.py" = ["S603", "S607"]
 # The service tests pass fake tokens and passwords (S105, S106, S107), keep
 # their data under /tmp inside the container (S108) and check the session
 # key's pin with openssl from PATH (S607). Each imports the service first,
@@ -88,3 +101,9 @@ warn_unused_ignores = true
 warn_redundant_casts = true
 # An ignore names the error it accepts, so a review sees what was let through.
 enable_error_code = ["ignore-without-code"]
+
+# jsonschema ships no type information, and its stubs are a package of their
+# own. mypy reads its source instead.
+[[tool.mypy.overrides]]
+module = ["jsonschema", "jsonschema.*"]
+follow_untyped_imports = true

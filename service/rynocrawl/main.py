@@ -1,5 +1,8 @@
 """Starting and stopping the service: the API and session sites, startup and
-cleanup, and the --smoke, --tls-pin and --health commands.
+cleanup, and the --smoke, --tls-pin, --handoff-cert and --health commands.
+
+The handoff port is not started here. handoff_port.py binds it for the first
+live handoff and closes it after the last.
 """
 
 import asyncio
@@ -17,14 +20,17 @@ import pypdf
 from aiohttp import web
 from camoufox.async_api import AsyncCamoufox
 
-from . import __version__, egress, guard, watchdog
+from . import __version__, egress, extract, guard, handoff, handoff_port, watchdog
 from .base import DATA_DIR, SEARXNG_URL, first_line, log, private_jars
-from .browser import holder, launch_options, sessions
+from .outcomes import token
+from .browser import IDENTITY, IDENTITY_WHY, holder, launch_options, sessions
 from .session_port import SESSION_CALLERS, SESSION_PORT, close_session, reap, session_app
-from .tls import tls_context, tls_pin
+from .tls import handoff_ca_file, handoff_context, handoff_fingerprint, tls_context, tls_pin
 from .injection import CUT_MARK, INJ_PATTERNS, injection_rules
-from .document import Shape, convert, pdf_text
+from .document import Shape, pdf_text
+from .conversion import convert
 from .api import API_PORT, api_app
+from .gate import API_KEYS
 from . import psl
 
 
@@ -52,6 +58,10 @@ async def on_startup():
             tls_pin(),
             ", ".join("%s (%s)" % (n, m) for n, (m, _) in SESSION_CALLERS.items()) or "nobody",
         )
+    if handoff.HANDOFF_PORT:
+        # Nothing listens yet. The certificate is made, or read, now, so a bad
+        # one stops the service here and a person can trust it before the first link.
+        await ready_handoff()
     if API_PORT:
         # A caller that hangs up stops its request: aiohttp cancels the handler,
         # and with it the load, which gives back its page slot and its site's turn.
@@ -73,6 +83,62 @@ async def on_startup():
                 "API (Firecrawl's /v2 scrape, map, crawl) on :%d, search is off: SEARXNG_URL is not set",
                 API_PORT,
             )
+        # Names alone: the hashes stay out of the log.
+        if API_KEYS:
+            log.info("API requires a key: %d set, for %s", len(API_KEYS), ", ".join(API_KEYS))
+        else:
+            log.info("API requires no key: API_KEYS is not set")
+        if extract.EXTRACT_URL:
+            model = urlsplit(extract.EXTRACT_URL)
+            log.info(
+                "json and summary formats through %s://%s, model %s%s",
+                model.scheme,
+                model.hostname if model.port is None else "%s:%d" % (model.hostname, model.port),
+                token(extract.EXTRACT_MODEL),
+                ", with the key in EXTRACT_KEY_FILE" if extract.EXTRACT_KEY else "",
+            )
+        else:
+            log.info("json and summary formats are off: EXTRACT_URL is not set")
+
+
+async def ready_handoff():
+    """Make or check the handoff's certificate and say how the handoff is set. Exits,
+    naming the settings, when the certificate and key cannot be served. This is
+    the one place the running service makes it, in a thread, since openssl runs."""
+    try:
+        await asyncio.to_thread(handoff_context)
+    except Exception as exc:
+        sys.exit(
+            "The handoff port's certificate cannot be served: %s. HANDOFF_TLS_CERT and "
+            "HANDOFF_TLS_KEY name the deployment's own; unset, the service makes one in %s."
+            % (first_line(exc), os.path.join(DATA_DIR, "handoff-tls"))
+        )
+    origin = handoff.HANDOFF_URL.origin if handoff.HANDOFF_URL else "-"
+    strangers = [n for n in handoff.HANDOFF_CALLERS if n not in SESSION_CALLERS]
+    if strangers:
+        log.warning(
+            "HANDOFF_CALLERS names %s, which SESSION_CALLERS does not: no such token can ask for a handoff",
+            ", ".join(strangers),
+        )
+    if handoff.HANDOFF_TLS:
+        log.info(
+            "handoff at %s on :%d over TLS, %s fingerprint %s, for %s; the port opens with "
+            "a handoff and closes after it",
+            origin,
+            handoff.HANDOFF_PORT,
+            "certificate" if handoff.HANDOFF_TLS_CERT else "its authority's",
+            handoff_fingerprint(),
+            ", ".join(handoff.HANDOFF_CALLERS),
+        )
+    else:
+        log.warning(
+            "HANDOFF_TLS is off: the handoff port :%d speaks plain HTTP, for a TLS proxy on this "
+            "host that serves %s. Anything else that can reach the port reads what a person types. "
+            "For %s; the port opens with a handoff and closes after it",
+            handoff.HANDOFF_PORT,
+            origin,
+            ", ".join(handoff.HANDOFF_CALLERS),
+        )
 
 
 async def on_cleanup():
@@ -80,6 +146,7 @@ async def on_cleanup():
         running["reaper"].cancel()
     for s in list(sessions.values()):
         await close_session(s, "the service stopped")
+    await handoff_port.door.down()
     for name in ("sessions", "api"):
         if name in running:
             await running[name].cleanup()
@@ -93,6 +160,7 @@ async def serve():
     for sig in (signal.SIGTERM, signal.SIGINT):
         loop.add_signal_handler(sig, stop.set)
     log.info("rynocrawl %s starting", __version__)
+    log.info("identity %s: %s", IDENTITY, IDENTITY_WHY)
     watchdog.start()
     try:
         await on_startup()
@@ -182,6 +250,9 @@ def main():
             )
         print(tls_pin())
         return
+    if "--handoff-cert" in sys.argv:
+        handoff_cert()
+        return
     psl.start()
     if "--smoke" in sys.argv:
         asyncio.run(smoke())
@@ -191,6 +262,7 @@ def main():
             "Neither API_PORT nor SESSION_PORT is set, so there is nothing to serve. Set API_PORT "
             "(such as 3002) for the API, SESSION_PORT (such as 3010) for browser sessions, or both."
         )
+    handoff_ports()
     writable_data_dir()
     if not os.environ.get("CAMOUFOX_TIMEZONE", "").strip():
         log.warning(
@@ -200,6 +272,60 @@ def main():
         )
     egress.require()
     asyncio.run(serve())
+
+
+def handoff_cert():
+    """--handoff-cert: print the SHA-256 fingerprint of the certificate a person's device
+    is asked to trust for the handoff port, alone on standard output, and what
+    it is the fingerprint of on standard error. For a certificate the service
+    made, that is the authority that signed it. Run inside the container, with
+    the service's own settings. It makes the certificate if there is none."""
+    if handoff.HANDOFF_URL is None:
+        sys.exit(
+            "HANDOFF_URL is not set, so there is no host to make the handoff's certificate "
+            "for. Run --handoff-cert with the service's own HANDOFF_* settings."
+        )
+    if not handoff.HANDOFF_TLS:
+        sys.exit(
+            "HANDOFF_TLS is off, so the handoff port serves no certificate: the TLS proxy in "
+            "front serves its own."
+        )
+    # Only the fingerprint is printed, for a script to read: not the line that
+    # says a certificate was made.
+    log.setLevel(logging.ERROR)
+    try:
+        handoff_context()
+    except Exception as exc:
+        sys.exit("The handoff port's certificate cannot be read or made: %s" % first_line(exc))
+    print(handoff_fingerprint())
+    if handoff.HANDOFF_TLS_CERT:
+        said = "This is the fingerprint of HANDOFF_TLS_CERT, the certificate the handoff port serves."
+    else:
+        said = (
+            "This is the fingerprint of the certificate authority the service made, at %s: the "
+            "certificate a device trusts. It can sign for %s alone and its key was kept nowhere. The "
+            "handoff port serves a certificate it signed, whose own fingerprint differs."
+            % (handoff_ca_file(), urlsplit(handoff.HANDOFF_URL.origin).hostname)
+        )
+    print(said, file=sys.stderr)
+
+
+def handoff_ports():
+    """Exit, naming the setting, when HANDOFF_PORT has no session port to hand off from,
+    or is another port's number."""
+    port = handoff.HANDOFF_PORT
+    if not port:
+        return
+    if not SESSION_PORT:
+        sys.exit(
+            "HANDOFF_PORT is set, and SESSION_PORT is not. A handoff is of a session, so it "
+            "needs the session port. Set SESSION_PORT, or unset HANDOFF_PORT."
+        )
+    if port in (SESSION_PORT, API_PORT):
+        sys.exit(
+            "HANDOFF_PORT is %d, which is %s too. The handoff needs a port of its own."
+            % (port, "SESSION_PORT" if port == SESSION_PORT else "API_PORT")
+        )
 
 
 def writable_data_dir():

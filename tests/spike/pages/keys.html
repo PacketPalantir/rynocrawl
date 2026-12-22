@@ -1,0 +1,17 @@
+<!doctype html><title>keys</title>
+<style>input { caret-color: transparent; width: 600px; font-size: 20px }</style>
+<input id=box autofocus>
+<script>
+// Camoufox runs page.evaluate in an isolated world, which cannot see this
+// script's globals: the log is kept in the DOM, which both worlds share.
+const n = Number(sessionStorage.getItem('loads') || 0) + 1;
+sessionStorage.setItem('loads', n);
+const log = {keys: [], blur: 0, wblur: 0, visEvents: [], loads: n};
+const save = () => { document.documentElement.dataset.log = JSON.stringify(log); };
+addEventListener('keydown', e => { log.keys.push(e.key); save(); }, true);
+const box = document.getElementById('box');
+box.addEventListener('blur', () => { log.blur++; save(); });
+addEventListener('blur', () => { log.wblur++; save(); });
+document.addEventListener('visibilitychange', () => { log.visEvents.push(document.visibilityState); save(); });
+save();
+</script>

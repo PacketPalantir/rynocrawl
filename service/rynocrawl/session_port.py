@@ -1,5 +1,5 @@
 """The session port on SESSION_PORT: who may open a session, the endpoints that
-drive one, and the reaper that closes idle ones.
+drive one, the agent's side of a handoff, and the reaper that closes idle ones.
 """
 
 import asyncio
@@ -13,13 +13,13 @@ import time
 
 from aiohttp import web
 
-from . import session_scan
-from .api import unattended
+from . import handoff, session_scan, tls
+from .callers import unattended
 from .base import ApiError, first_line, log, log_line, network_list, remote_ip, span, whole, write_json
 from .body import url_shape
 from .browser import holder, sessions
 from .gate import note
-from .loading import token
+from .outcomes import token
 from .session import (
     ACTION_TIMEOUT_MS,
     GOTO_TIMEOUT_MS,
@@ -196,6 +196,12 @@ async def close_session(s, why):
     ended[s.id] = (s.caller, why)
     while len(ended) > ENDED_KEPT:
         del ended[next(iter(ended))]
+    # Its handoff ends with it: the link, the cookie and the person's socket go
+    # before the context does.
+    try:
+        await handoff.close_for(s)
+    except Exception as exc:
+        log.warning("session %s: its handoff did not end cleanly: %s", s.tag, log_line(exc))
     saved = False
     if s.context is not None:
         if s.account and s.alive():
@@ -355,6 +361,14 @@ async def session_get(request):
             limits=limits(),
         )
     s = mine[0]
+    h = handoff.latest(s)
+    told = {"handoff": h.described()} if h is not None else {}
+    if s.unswept or (h is not None and h.live):
+        # Nothing of the page. While a person holds the session, where they are
+        # and what the page is titled are theirs until the handoff's end has
+        # masked what they typed. After an end whose sweep failed, the page may
+        # hold it unmasked.
+        return web.json_response({"id": s.id, **ages(s), **told, "limits": limits()})
     # The session's lock is not taken, so that a session in the middle of an
     # action still answers. What this caller is shown is this call's own.
     cut = unattended(request)
@@ -362,7 +376,7 @@ async def session_get(request):
         state = await asyncio.wait_for(s.state(snapshot=False, drain=False, cut=cut), STATE_S)
     except TimeoutError:
         raise ApiError(504, "the session's page did not answer in time", id=s.id, **ages(s)) from None
-    return web.json_response({**state, **ages(s), "limits": limits()})
+    return web.json_response({**state, **ages(s), **told, "limits": limits()})
 
 
 async def session_list(request):
@@ -392,9 +406,27 @@ async def session_action(request):
             code="SCREENSHOT_REFUSED",
         )
     s = find(caller, body.get("id"))
+    handed_off(s)
+    if s.lock.locked():
+        # Waiting would put this action's whole bound after the other's, past
+        # SESSION_ACTION_MAX_S from its request. Its client would give up on it
+        # first. The service would then click or submit for nobody.
+        raise ApiError(
+            409,
+            "another call on this session is still running; wait for its answer, then send this one",
+            code="SESSION_BUSY",
+            id=s.id,
+        )
     async with s.lock:
         if s.closed:
             find(caller, s.id)
+        # Again, for an action that queued for the lock behind a handoff call.
+        handed_off(s)
+        if not s.alive():
+            # Its browser died, and may have been relaunched since. A navigate,
+            # back, snapshot or tabs on a dead context raises nothing, so acted()
+            # would answer 200 for it.
+            await gone(s)
         s.used = time.monotonic()
         limit = bound(name, body)
         try:
@@ -405,25 +437,85 @@ async def session_action(request):
     return web.json_response(reply)
 
 
+async def swept_or_refused(s):
+    """Run the sweep on a session that needs it, and refuse to go on when it fails.
+
+    A session whose last handoff ended with its fields unread (Session.unswept)
+    may hold what the person typed unmasked. Each request tries the sweep
+    again, and the first that succeeds lets the session go on.
+
+    On a session a person has typed into (handoff.typed_into), a document that
+    came since the last sweep may hold a field the browser filled again with
+    what they typed. The sweep runs before each action, since a page can load
+    itself again between two of them and the action would then edit a field
+    nothing watches, and before each reply, for what the action itself
+    brought. A sweep that fails withholds the page, as one that fails at a
+    handoff's end does. A session whose browser is gone is left to say so
+    itself."""
+    if not (s.unswept or handoff.typed_into(s)) or s.closed or not s.alive():
+        return
+    try:
+        await handoff.sweep(s)
+    except Exception:
+        s.unswept = True
+        raise ApiError(
+            409,
+            "%s. Ask again, or close the session and open another" % handoff.UNSWEPT.capitalize(),
+            code="UNSWEPT",
+            id=s.id,
+            **ages(s),
+        ) from None
+
+
+def handed_off(s):
+    """Refuse an action on a session a person holds through a handoff. Its status and the
+    handoff's own two calls are all the agent has until the person is done."""
+    h = s.handoff()
+    if h is not None:
+        raise ApiError(
+            409,
+            "a person holds this session through a handoff (%s); wait for it with GET "
+            "/session/handoff, or cancel it" % h.state,
+            code="HANDOFF_LIVE",
+            handoff=h.described(),
+        )
+
+
+async def gone(s):
+    """Close a session whose browser is gone, and answer 410 for it. The session cannot
+    come back: its context, its pages and its handlers were the dead browser's."""
+    await close_session(s, "the browser restarted under it")
+    raise ApiError(410, "the browser restarted and the session went with it; open another") from None
+
+
+async def state_of(s, snapshot, cut):
+    """s.state(), for a reply to the agent, behind swept_or_refused(): the action may
+    have brought a document the sweep has not read."""
+    await swept_or_refused(s)
+    return await s.state(snapshot=snapshot, cut=cut)
+
+
 async def acted(s, name, body, caller, cut):
-    """Run one action and build its reply. cut is set for a caller no human watches."""
+    """Run one action and build its reply. cut is set for a caller no human watches.
+
+    The sweep before the action runs here, inside the action's bound."""
+    await swept_or_refused(s)
     try:
         extra = await ACTIONS[name](s, body) or {}
     except ApiError:
         raise
     except Failed as exc:
-        raise ApiError(422, str(exc), **(await s.state(snapshot=False, cut=cut))) from None
+        raise ApiError(422, str(exc), **(await state_of(s, False, cut))) from None
     except Exception as exc:
         if s.closed:
             find(caller, s.id)
         if not s.alive():
-            await close_session(s, "the browser restarted under it")
-            raise ApiError(410, "the browser restarted and the session went with it; open another") from None
+            await gone(s)
         # Masked before it is shortened, so a cut never leaves half a secret.
         why = first_line(s.scrub(str(exc)))
-        state = await s.state(snapshot=False, cut=cut)
+        state = await state_of(s, False, cut)
         raise ApiError(422, "%s failed: %s" % (name, why), **state) from None
-    reply = await s.state(snapshot=bool(body.get("snapshot", True)) and name != "screenshot", cut=cut)
+    reply = await state_of(s, bool(body.get("snapshot", True)) and name != "screenshot", cut)
     reply.update(extra)
     session_scan.scan_tabs(reply, cut)
     return reply
@@ -438,16 +530,26 @@ async def stopped(s, name, limit, cut):
     before the session's lock is let go, or the page would move under the next
     action, or under no action at all."""
     log.warning("session %s: %s was stopped after %ds", s.tag, name, limit)
+    closed = ApiError(
+        504,
+        "%s did not finish in %ds and the page stopped answering; the session was closed" % (name, limit),
+    )
     try:
         async with asyncio.timeout(STOPPED_S):
             await s.halt()
+    except Exception:
+        close_after(s, "its page stopped answering")
+        raise closed from None
+    # The sweep has SWEEP_S of its own, which is longer than STOPPED_S. One that fails
+    # or runs out is the 409 UNSWEPT any reply gives, and the session stays: its
+    # page answered the halt.
+    await swept_or_refused(s)
+    try:
+        async with asyncio.timeout(STOPPED_S):
             state = await s.state(snapshot=False, cut=cut)
     except Exception:
         close_after(s, "its page stopped answering")
-        raise ApiError(
-            504,
-            "%s did not finish in %ds and the page stopped answering; the session was closed" % (name, limit),
-        ) from None
+        raise closed from None
     raise ApiError(
         504, "%s did not finish in %ds and was stopped; the session is still open" % (name, limit), **state
     )
@@ -460,6 +562,10 @@ async def reap():
         now = time.monotonic()
         for s in list(sessions.values()):
             try:
+                if s.handoff() is not None:
+                    # The person's time is not the session's: the handoff has its
+                    # own limits, and gives the time back when it ends.
+                    continue
                 if now - s.opened > SESSION_MAX_S:
                     await close_session(s, "it reached the limit of %s" % span(SESSION_MAX_S))
                 elif now - s.used > SESSION_IDLE_S and not s.lock.locked():
@@ -468,11 +574,116 @@ async def reap():
                 log.warning("reaper: %s", log_line(exc))
 
 
+# -- the agent's side of a handoff --------------------------------------------------
+
+
+# The longest GET /session/handoff waits for the state to change, in seconds.
+HANDOFF_WAIT_MAX_S = 50
+
+
+def may_handoff(caller):
+    """Whether the token named caller may hand a session to a person: a grant per token,
+    since an address cannot say whether a person is there."""
+    return caller in handoff.HANDOFF_CALLERS
+
+
+def handoff_caller(request):
+    """The caller of a handoff request, which must hold a token HANDOFF_CALLERS names."""
+    caller, _ = authorize(request)
+    if not handoff.HANDOFF_PORT:
+        raise ApiError(501, "the handoff is off: this service has no HANDOFF_PORT", code="HANDOFF_OFF")
+    if not may_handoff(caller):
+        raise ApiError(
+            403,
+            "%s may not hand a session to a person; HANDOFF_CALLERS says which tokens may" % caller,
+            code="HANDOFF_REFUSED",
+        )
+    return caller
+
+
+async def session_handoff(request):
+    """POST /session/handoff {id, view, reason}: make a link a person opens to take the
+    session, and answer with it, its expiry and the port's certificate fingerprint.
+    {id, cancel: true} ends the session's handoff."""
+    caller = handoff_caller(request)
+    body = await read_body(request)
+    s = find(caller, body.get("id"))
+    if body.get("cancel") is True:
+        h = handoff.latest(s)
+        if h is None:
+            raise ApiError(404, "this session has had no handoff to cancel")
+        await h.end("cancelled")
+        return web.json_response({"id": s.id, **h.described()})
+    if "cancel" in body and body["cancel"] is not False:
+        raise ApiError(400, "`cancel` is true or false")
+    view = body.get("view", "live")
+    if not isinstance(view, str):
+        raise ApiError(400, "`view` is %s" % " or ".join(handoff.VIEW_MODULES))
+    reason = handoff.cleaned_reason(body.get("reason"))
+    # A new link ends the session's own unclaimed one, which does not count against the view's cap.
+    current = handoff.live_for(s)
+    cls = handoff.view_named(view, current if current is not None and current.state == "pending" else None)
+    # Behind the action in hand, if there is one, so the person never takes a
+    # page the agent is still acting on.
+    async with s.lock:
+        if s.closed:
+            find(caller, s.id)
+        h, link = await handoff.begin(s, cls, reason, remote_ip(request), unattended(request))
+    told = {**h.described(), "link": link, "fingerprint": tls.handoff_fingerprint()}
+    return web.json_response({"id": s.id, **told})
+
+
+async def session_handoff_state(request):
+    """GET /session/handoff?id=&wait=: the handoff's state, waited for up to wait seconds
+    while it is live: pending, open, or how it ended. An ended one comes with the
+    session's state, and a completed one with its snapshot, masked and scanned
+    as every reply's is."""
+    caller = handoff_caller(request)
+    s = find(caller, request.query.get("id"))
+    raw = request.query.get("wait", "0")
+    if not re.fullmatch(r"[0-9]{1,3}", raw) or int(raw) > HANDOFF_WAIT_MAX_S:
+        raise ApiError(400, "`wait` is a whole number of seconds from 0 to %d" % HANDOFF_WAIT_MAX_S)
+    h = handoff.latest(s)
+    if h is None:
+        raise ApiError(404, "this session has had no handoff; POST /session/handoff starts one")
+    await h.wait(int(raw))
+    # The one waited for may have been replaced by a new link meanwhile.
+    h = handoff.latest(s) or h
+    if h.live:
+        return web.json_response({"id": s.id, **h.described()})
+    cut = unattended(request)
+    async with s.lock:
+        if s.closed:
+            find(caller, s.id)
+        try:
+            await swept_or_refused(s)
+        except ApiError:
+            # How it ended is still the agent's to know. The page is not.
+            return web.json_response({"id": s.id, **h.described()})
+        limit = min(STATE_S + MARGIN_S, LIMIT_S)
+        try:
+            reply = await within(s, handed_back(s, h.state == "completed", cut), limit)
+        except TimeoutError:
+            raise ApiError(
+                504, "the session's page did not answer in time", id=s.id, handoff=h.described()
+            ) from None
+    return web.json_response({**reply, **h.described()})
+
+
+async def handed_back(s, snapshot, cut):
+    """The session's state after a handoff, as an action's reply carries it."""
+    reply = await state_of(s, snapshot, cut)
+    session_scan.scan_tabs(reply, cut)
+    return reply
+
+
 def session_app():
     app = web.Application(client_max_size=64 * 1024, middlewares=[api_errors])
     app.router.add_get("/session", session_get)
     app.router.add_get("/sessions", session_list)
     app.router.add_post("/session/open", session_open)
     app.router.add_post("/session/close", session_close)
+    app.router.add_post("/session/handoff", session_handoff)
+    app.router.add_get("/session/handoff", session_handoff_state)
     app.router.add_post("/session/{action}", session_action)
     return app

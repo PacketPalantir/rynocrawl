@@ -3,17 +3,20 @@
 # The GitHub Actions copy of .forgejo/workflows/quality.yml, which Forgejo runs.
 # The two differ only as .github/workflow-diffs/quality.yml.diff records: the
 # runner, the token's permissions and username, git's safe.directory, the
-# service job's source download, and the job token handed to install.sh for
-# `camoufox fetch`. The gate's copies check fails on any other difference.
+# service job's source download, the job token handed to install.sh for
+# `camoufox fetch`, which copy's change runs everything, the service-arm64
+# job, and the vnc job's needs. The gate's copies check fails on any other
+# difference.
 #
 # Runs on a GitHub-hosted Ubuntu runner, each job in a container named by
 # digest, so the runner's own image is never used. The workflow token can read
 # the repository and nothing else, and no step uses a secret.
 #
 # ruff, format, Semgrep and mypy judge the whole tree, each handed the tracked
-# files by name, so no exclude in the change's own config drops a file. secrets
-# and osv judge what the change adds, against BASE: the commit before the push,
-# or for a PR its merge base with main.
+# files by name after --, so no exclude in the change's own config drops a
+# file and no file named like an option is read as one. secrets and osv judge
+# what the change adds, against BASE: the commit before the push, or for a PR
+# its merge base with main.
 #   secrets   no credential in any commit the change adds (gitleaks)
 #   ruff      no lint, security or complexity finding
 #   format    every file is as `ruff format` leaves it
@@ -22,29 +25,36 @@
 #   hadolint  the Dockerfile passes at warning level
 #   osv       no known vulnerability the change adds to service/requirements.txt
 #             or uv.lock
-#   image     the service job runs on service/Dockerfile's base, digest and all,
-#             in both copies of this workflow
+#   image     the service and vnc jobs run on service/Dockerfile's base, digest
+#             and all, in both copies of this workflow
 #   copies    the two copies of each workflow, Forgejo's and GitHub's, differ
 #             only as .github/workflow-diffs/ records
 #   tests     the MCP client's tests pass
 # The weekly audit.yml reports every known vulnerability on main, new or not.
 #
 # A first job, changes, reads which files the change touches. The gate skips a
-# check that has nothing to check (secrets and image always run), and the
-# service job runs only for a change to service/ or tests/. A change to either
-# copy of this workflow runs everything.
+# check that has nothing to check (secrets, image and copies always run), and
+# the service job runs only for a change to service/ or tests/. A change to
+# this host's copy of this workflow runs everything. The other host's copy
+# never runs here, and the copies check holds it to this one.
 #
 # The service job, beside the gate, runs the service's own tests in the
-# service's runtime. It says why it is shaped as it is.
+# service's runtime. It says why it is shaped as it is. The vnc job, after it,
+# runs tests/vnc_test.py in the -vnc variant's runtime.
 #
 # Each check leaves 0 (clean), 1 (findings) or 2 (it did not run to the end:
 # a tool's crash, a failed download, a broken config). Most tools exit 1 for
 # both findings and their own failures, so each step says how it tells them
 # apart. The verdict fails on either and names which it was.
 #
+# A change can still steer a check through a file the check reads its
+# settings from, such as pyproject.toml's per-file-ignores. The verdict
+# names each one the change edits, for whoever reviews it.
+#
 # There are no `uses:` steps: uv's image, which the gate runs on, has no node.
 # The clone goes to github.server_url. Every tool is pinned: Python ones in
-# uv.lock, binaries and the rules by sha256.
+# uv.lock, binaries and the rules by sha256. The gate runs python3 with -I,
+# so no module in the checkout stands in for the standard library's.
 
 name: quality
 
@@ -60,9 +70,9 @@ permissions:
 jobs:
   # What the change touches. The gate skips each check whose files it leaves
   # alone, and the service job, which installs the browser, runs only for a
-  # change to the service or its tests. A change to either workflow runs
-  # everything. An output that is missing reads as "run", so a failure here
-  # never skips a check.
+  # change to the service or its tests. A change to this host's copy of this
+  # workflow runs everything. An output that is missing reads as "run", so a
+  # failure here never skips a check.
   changes:
     runs-on: ubuntu-24.04
     timeout-minutes: 5
@@ -142,7 +152,8 @@ jobs:
           all=false lint=false fmt=false semgrep=false mypy=false hadolint=false mcp=false service=false
           while IFS= read -r f; do
             case "$f" in
-              .forgejo/workflows/*|.github/workflows/*) all=true ;;
+              # The other host's copies run there. The copies check covers them here.
+              .github/workflows/quality.yml) all=true ;;
             esac
             case "$f" in
               *.py|*.pyi|pyproject.toml|uv.lock) lint=true fmt=true semgrep=true mypy=true ;;
@@ -236,6 +247,25 @@ jobs:
           git checkout -q --detach "$head"
           echo "$base" > "$GATE/base"
           echo "${EVENT} at $(git rev-parse --short HEAD), judged against $(git rev-parse --short "$base")"
+          # The files the change edits that a check reads its settings from.
+          # Each can turn a finding off from inside the change, so the verdict
+          # names them:
+          #   pyproject.toml, ruff.toml, .ruff.toml  ruff, the nearest at any depth
+          #   pyproject.toml, mypy.ini, .mypy.ini, setup.cfg  mypy
+          #   .hadolint.yaml, .hadolint.yml  hadolint
+          #   uv.lock, uv.toml, .python-version  uv: which tools run, on what
+          #   .gitleaks.toml, .gitleaksignore, osv-scanner.toml  read from BASE,
+          #     so they steer the change after this one
+          #   .forgejo/, .github/  this workflow, its copy, the copies check
+          git diff --name-only --no-renames -z "$base" "$head" > /tmp/changed
+          while IFS= read -r -d '' f; do
+            case "$f" in
+              .forgejo/* | .github/* | uv.lock | uv.toml | .python-version | mypy.ini | .mypy.ini \
+                | setup.cfg | .hadolint.yaml | .hadolint.yml | .gitleaks.toml | .gitleaksignore \
+                | osv-scanner.toml | pyproject.toml | */pyproject.toml | ruff.toml | */ruff.toml \
+                | .ruff.toml | */.ruff.toml) printf '%s\n' "$f" ;;
+            esac
+          done < /tmp/changed > "$GATE/settings"
 
       # Before Install, so no code from the change has run yet. Scans each
       # commit the change adds, so a secret added and removed again still
@@ -264,7 +294,7 @@ jobs:
           base="$(cat "$GATE/base")"
           mkdir -p /tmp/gitleaks/base
           url="https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz"
-          if ! { python3 -c 'import sys, urllib.request; urllib.request.urlretrieve(sys.argv[1], sys.argv[2])' \
+          if ! { python3 -I -c 'import sys, urllib.request; urllib.request.urlretrieve(sys.argv[1], sys.argv[2])' \
                    "$url" /tmp/gitleaks/gitleaks.tgz \
                  && echo "${GITLEAKS_SHA256}  /tmp/gitleaks/gitleaks.tgz" | sha256sum -c --quiet - \
                  && tar -xzf /tmp/gitleaks/gitleaks.tgz -C /tmp/gitleaks gitleaks \
@@ -317,7 +347,7 @@ jobs:
           HADOLINT_VERSION: v2.16.1
           HADOLINT_SHA256: a61d39d96e6567f80066a978f37374116392ebae7024f1e09130eb1c96402244
         run: |
-          get() { python3 -c 'import sys, urllib.request; urllib.request.urlretrieve(sys.argv[1], sys.argv[2])' "$1" "$2" \
+          get() { python3 -I -c 'import sys, urllib.request; urllib.request.urlretrieve(sys.argv[1], sys.argv[2])' "$1" "$2" \
                     && echo "$3  $2" | sha256sum -c --quiet -; }
           scrub() { env -u ACTIONS_RUNTIME_TOKEN -u ACTIONS_ID_TOKEN_REQUEST_TOKEN \
                       -u GITHUB_TOKEN -u GITEA_TOKEN -u FORGEJO_TOKEN "$@"; }
@@ -330,9 +360,13 @@ jobs:
             > "$GATE/copies.rc"
 
           # Each tool checks a file named to it even when the change's config
-          # excludes it (exclude, extend-exclude, .semgrepignore). Named
-          # nothing, ruff and Semgrep fall back to the whole directory and its
-          # excludes, so an empty list is a check that did not run.
+          # excludes it (exclude, extend-exclude, .semgrepignore), unless that
+          # config sets ruff's force-exclude, which the command line turns off
+          # again. Named nothing, ruff and Semgrep fall back to the whole
+          # directory and its excludes, so an empty list is a check that did
+          # not run. The files follow --, so a file named like an option is
+          # read as a file. An empty one named --severity=INFO would otherwise
+          # leave Semgrep only its INFO rules.
           mapfile -d '' py < <(git ls-files -z -- '*.py' '*.pyi')
           mapfile -d '' fmt < <(git ls-files -z -- '*.py' '*.pyi' '*.md')
           mapfile -d '' all < <(git ls-files -z)
@@ -345,7 +379,8 @@ jobs:
           rc=0
           if ! want "$RUN_LINT"; then skip ruff
           elif (( ${#py[@]} )); then
-            uv run --no-sync ruff check --ignore-noqa --output-format concise "${py[@]}" \
+            uv run --no-sync ruff check --ignore-noqa --output-format concise --config 'force-exclude = false' \
+              -- "${py[@]}" \
               > "$GATE/ruff.txt" 2>&1 || rc=$?
           else echo "git ls-files named no Python file" > "$GATE/ruff.txt"; rc=2; fi
           if (( rc == 1 )) && ! grep -qE '^Found [0-9]+ errors?\.$' "$GATE/ruff.txt"; then rc=2
@@ -360,7 +395,8 @@ jobs:
           rc=0
           if ! want "$RUN_FMT"; then skip format
           elif (( ${#fmt[@]} )); then
-            uv run --no-sync ruff format --check --output-format concise "${fmt[@]}" \
+            uv run --no-sync ruff format --check --output-format concise --config 'force-exclude = false' \
+              -- "${fmt[@]}" \
               > "$GATE/format.txt" 2>&1 || rc=$?
           else echo "git ls-files named no file to format" > "$GATE/format.txt"; rc=2; fi
           if [[ -e "$GATE/format.skipped" ]]; then rc=0
@@ -391,34 +427,38 @@ jobs:
                  /tmp/rules.tgz "$RULES_SHA256"; then
             mkdir -p /tmp/rules && tar -xzf /tmp/rules.tgz -C /tmp/rules --strip-components=1
             r=tmp.rules.python
-            scrub uv run --no-sync semgrep scan --metrics off --disable-version-check --quiet --error \
+            scrub uv run --no-sync semgrep scan --metrics off --disable-version-check --quiet --error --strict \
               --disable-nosem --json-output="$GATE/semgrep.json" \
               --exclude-rule "$r.lang.maintainability.is-function-without-parentheses" \
               --exclude-rule "$r.lang.maintainability.return-not-in-function" \
               --exclude-rule "$r.lang.security.audit.dangerous-subprocess-use-audit" \
               --exclude-rule "$r.django.security.injection.raw-html-format" \
               --exclude-rule "tmp.rules.dockerfile.security.last-user-is-root" \
-              --config /tmp/rules/python --config /tmp/rules/dockerfile "${all[@]}" \
+              --config /tmp/rules/python --config /tmp/rules/dockerfile -- "${all[@]}" \
               > "$GATE/semgrep.txt" 2>&1 || rc=$?
           else
             echo "the rules snapshot did not download or did not match its sha256" > "$GATE/semgrep.txt"; rc=2
           fi
           # Semgrep exits 1 for findings and so does a Python crash, so it
           # counts only with the JSON report Semgrep writes when it finishes.
+          # A pass is exit 0 and no finding in the report.
           n="$(python3 -I -c 'import json, sys; print(len(json.load(open(sys.argv[1]))["results"]))' \
                  "$GATE/semgrep.json" 2>/dev/null)" || n=""
           if [[ -e "$GATE/semgrep.skipped" ]]; then rc=0
-          elif [[ $rc == 0 && -n $n ]]; then rc=0
+          elif [[ $rc == 0 && $n == 0 ]]; then rc=0
           elif [[ $rc == 1 && $n =~ ^[1-9] ]]; then rc=1
           else rc=2; fi
           echo "$rc" > "$GATE/semgrep.rc"
 
+          # --disable-ignore-pragma, as ruff has --ignore-noqa: an accepted
+          # finding goes in .hadolint.yaml's ignored, with its reason, never in
+          # a comment in the Dockerfile.
           rc=0
           if ! want "$RUN_HADOLINT"; then skip hadolint
           elif get "https://github.com/hadolint/hadolint/releases/download/${HADOLINT_VERSION}/hadolint-linux-x86_64" \
                  /tmp/hadolint "$HADOLINT_SHA256"; then
             chmod +x /tmp/hadolint
-            /tmp/hadolint --no-color service/Dockerfile > "$GATE/hadolint.txt" 2>&1 || rc=$?
+            /tmp/hadolint --no-color --disable-ignore-pragma service/Dockerfile > "$GATE/hadolint.txt" 2>&1 || rc=$?
           else
             echo "hadolint did not download or did not match its sha256" > "$GATE/hadolint.txt"; rc=2
           fi
@@ -430,18 +470,20 @@ jobs:
           elif (( rc != 0 )); then rc=2; fi
           echo "$rc" > "$GATE/hadolint.rc"
 
-          # The service job tests the image's runtime only if it runs on the
-          # image's base: the same name and digest in the Dockerfile and in the
-          # service job of each copy of this workflow, Forgejo's and GitHub's.
+          # The service and vnc jobs test the image's runtime only if they run on
+          # the image's base: the same name and digest in the Dockerfile and in
+          # both jobs of each copy of this workflow, Forgejo's and GitHub's.
           from="$(awk '$1 == "FROM" { print $2; exit }' service/Dockerfile)"
           printf 'service/Dockerfile FROM                          %s\n' "$from" > "$GATE/image.txt"
           ok=1; seen=0
           for wf in .forgejo/workflows/quality.yml .github/workflows/quality.yml; do
             [[ -f "$wf" ]] || continue
             seen=$(( seen + 1 ))
-            job="$(awk '/^  service:$/ { s = 1 } s && $1 == "image:" { print $2; exit }' "$wf")"
-            printf '%-48s %s\n' "$wf, service job" "$job" >> "$GATE/image.txt"
-            [[ -n "$from" && "$from" == "$job" ]] || ok=0
+            for name in service vnc; do
+              job="$(awk -v at="  $name:" '$0 == at { s = 1 } s && $1 == "image:" { print $2; exit }' "$wf")"
+              printf '%-48s %s\n' "$wf, $name job" "$job" >> "$GATE/image.txt"
+              [[ -n "$from" && "$from" == "$job" ]] || ok=0
+            done
           done
           if (( ok && seen )); then echo 0; else echo 1; fi > "$GATE/image.rc"
 
@@ -477,7 +519,7 @@ jobs:
           if (( ${#locks[@]} == 0 )); then
             echo "service/requirements.txt and uv.lock unchanged" | tee "$GATE/osv.txt"; echo 0 > "$GATE/osv.rc"; exit 0
           fi
-          python3 -c 'import sys, urllib.request; urllib.request.urlretrieve(sys.argv[1], sys.argv[2])' \
+          python3 -I -c 'import sys, urllib.request; urllib.request.urlretrieve(sys.argv[1], sys.argv[2])' \
             "https://github.com/google/osv-scanner/releases/download/${OSV_VERSION}/osv-scanner_linux_amd64" /tmp/osv \
             && echo "${OSV_SHA256}  /tmp/osv" | sha256sum -c --quiet - \
             || { echo "osv-scanner did not download or did not match its sha256" > "$GATE/osv.txt"; exit 0; }
@@ -560,7 +602,7 @@ jobs:
             echo "service/requirements.txt did not install into /tmp/svc" | tee -a "$GATE/mypy.txt"; exit 0
           fi
           scrub uv run --no-sync mypy --cache-dir /tmp/mypy-cache --python-executable /tmp/svc/bin/python \
-            "${py[@]}" > "$GATE/mypy.txt" 2>&1 || rc=$?
+            -- "${py[@]}" > "$GATE/mypy.txt" 2>&1 || rc=$?
           # mypy exits 1 for type errors and 2 for its own failures (a crash, a
           # plugin it cannot load, a file it cannot parse). It exits 0 after an
           # option in its config it does not know or cannot read, which it
@@ -628,9 +670,14 @@ jobs:
           check mypy     "mypy: type errors"
           check hadolint "hadolint: service/Dockerfile"
           check osv      "osv: known vulnerabilities this change adds to service/requirements.txt or uv.lock"
-          check image    "image: the service job's container is not service/Dockerfile's base"
+          check image    "image: the service or vnc job's container is not service/Dockerfile's base"
           check copies   "copies: the workflow copies differ other than as .github/workflow-diffs/ records"
           check tests    "tests: mcp/test_server.py failed"
+          # The settings files change no result. They are named for the reviewer.
+          if [[ -s "$GATE/settings" ]]; then
+            section "settings: files this change edits that a check reads its settings from (read each before merging)" \
+              "$GATE/settings"
+          fi
           if [[ -s "$GATE/skipped" ]]; then
             printf '### skipped\n\nThe change touches nothing these check: %s\n\n' \
               "$(sort -u "$GATE/skipped" | paste -sd ' ' -)" >> "$report"
@@ -658,19 +705,21 @@ jobs:
   # outside the Guard; the tests make none.
   service:
     needs: changes
-    # Skipped unless the change touches the service, its tests or a workflow.
+    # Skipped unless the change touches the service, its tests or this host's
+    # copy of this workflow.
     if: ${{ !cancelled() && needs.changes.outputs.service != 'false' }}
     runs-on: ubuntu-24.04
     # Install takes about a minute, and a test file from half a minute to five.
     # Smoke, api_test.py and session_test.py take about 6 on GitHub's x86
     # runners, little less than under Rosetta on a Mac: the time is the tests'
-    # own waits, which a faster runner does not shorten. 40 minutes leaves
-    # room for about ten files. Each file has 10 of its own, so a hung one is
-    # reported and the rest still run. The files run in one job: a matrix
-    # would rename the `service` check that main's branch rules require, and
-    # install once per part.
-    timeout-minutes: 40
-    container:
+    # own waits, which a faster runner does not shorten. The files take about
+    # 55 minutes in all, and 90 leaves room for more. When a run nears 90,
+    # cut the slowest files' waits before raising it again. Each file has 10
+    # of its own, so a hung one is reported and the rest still run.
+    # The files run in one job: a matrix would rename the `service` check that
+    # main's branch rules require, and install once per part.
+    timeout-minutes: 90
+    container: &service-container
       # service/Dockerfile's FROM; the gate's image check fails if they differ.
       image: python:3.13-slim-bookworm@sha256:f0fa218d5b06f9b9235024fa061cde2cb141f726de52134471053d2d9b5324a3
       # As tests/run.sh runs the tests. Forgejo's runner drops --shm-size from
@@ -679,7 +728,7 @@ jobs:
     defaults:
       run:
         shell: bash
-    env:
+    env: &service-env
       GATE: /tmp/gate
       # The Dockerfile's ENV.
       PIP_DISABLE_PIP_VERSION_CHECK: "1"
@@ -694,10 +743,11 @@ jobs:
       # job has neither NET_ADMIN nor Docker. The Egress rules step parses the
       # rules instead.
       NOT_IN_CI: egress
-    steps:
+    steps: &service-steps
       # The image has no git, so the commit comes as GitHub's tarball of it,
       # the job token in a header only.
-      - name: Check out
+      - &checkout
+        name: Check out
         env:
           TOKEN: ${{ secrets.GITHUB_TOKEN }}
           API: ${{ github.api_url }}
@@ -737,7 +787,8 @@ jobs:
           exit 0
 
       # From here on, nothing resolves but the fixture names.
-      - name: Seal the network
+      - &seal
+        name: Seal the network
         run: |
           echo 2 > "$GATE/seal.rc"
           echo "127.0.0.1 site.test other.test inside.test denied.test" >> /etc/hosts
@@ -910,6 +961,153 @@ jobs:
             { printf '### skipped\n\n'; sort -u "$GATE/skipped" | sed 's/^/- /'; echo; } >> "$report"
           fi
           # For sizing the runner, which runs this job beside its others.
+          peak="$(cat "$GATE/anon.peak" 2>/dev/null)"
+          if [[ "$peak" =~ ^[0-9]+$ ]]; then peak="$(( peak / 1048576 )) MiB"; else peak=unknown; fi
+          kills="$(awk '$1 == "oom_kill" { print $2 }' /sys/fs/cgroup/memory.events 2>/dev/null)"
+          echo "memory in the tests: ${peak} anonymous at peak, sampled each second;" \
+               "${kills:-unknown} OOM kills; limit $(cat /sys/fs/cgroup/memory.max 2>/dev/null || echo unknown)"
+          echo "===== QUALITY REPORT BEGIN ====="
+          if (( fail )); then echo "Result: FAIL"; else echo "Result: PASS"; fi
+          echo
+          cat "$report"
+          echo "===== QUALITY REPORT END ====="
+          exit "$fail"
+
+  # The service job again, on GitHub's arm64 runner, so a change that breaks
+  # the arm64 image fails on its pull request, before a release tag builds
+  # it. Its container, environment and steps are the service job's, by YAML
+  # alias. The container's image is a multi-arch index, which the runner
+  # pulls for arm64. GitHub only, where arm64 runners are free for a public
+  # repository. It is not one of the checks main's branch rules require.
+  service-arm64:
+    needs: changes
+    # Skipped unless the change touches the service, its tests or this host's
+    # copy of this workflow.
+    if: ${{ !cancelled() && needs.changes.outputs.service != 'false' }}
+    runs-on: ubuntu-24.04-arm
+    # The service job's limit. The arm64 runner's time is not yet measured.
+    timeout-minutes: 90
+    container: *service-container
+    defaults:
+      run:
+        shell: bash
+    env: *service-env
+    steps: *service-steps
+
+  # The VNC view's tests, tests/vnc_test.py, in the -vnc variant: the service
+  # job's base image, with install.sh run as the Dockerfile runs it with
+  # --build-arg VNC=on. The service job runs the same file in the default
+  # install, where it tests only what needs no X server. The network is sealed
+  # as the service job seals it.
+  #
+  # The VNC view starts a second browser and wants 900 MB free, so this job has
+  # 3 GB. On GitHub each job has a runner of its own, so it runs beside the
+  # service job. The Forgejo copy runs it after the service job.
+  vnc:
+    needs: changes
+    # Skipped unless the change touches the service, its tests or this host's
+    # copy of this workflow.
+    if: ${{ !cancelled() && needs.changes.outputs.service != 'false' }}
+    runs-on: ubuntu-24.04
+    # Install takes about two minutes, and vnc_test.py has 10 of its own.
+    timeout-minutes: 30
+    container:
+      # The service job's image. The gate's image check fails if they differ.
+      image: python:3.13-slim-bookworm@sha256:f0fa218d5b06f9b9235024fa061cde2cb141f726de52134471053d2d9b5324a3
+      options: --tmpfs /dev/shm:rw,nosuid,nodev,exec,size=1g --memory 3g
+    defaults:
+      run:
+        shell: bash
+    env:
+      GATE: /tmp/gate
+      # The Dockerfile's ENV.
+      PIP_DISABLE_PIP_VERSION_CHECK: "1"
+      PYTHONDONTWRITEBYTECODE: "1"
+      PYTHONUNBUFFERED: "1"
+      # As in the service job: no NET_ADMIN, so no egress rules to check.
+      EGRESS_RULES: "off"
+    steps:
+      # The service job's checkout, by YAML alias.
+      - *checkout
+
+      # The -vnc variant's install, the Dockerfile's two runs of install.sh in
+      # order. --vnc on adds to the plain install and needs its camoufox user,
+      # wheels and browser. install.sh is the change's code, run as root: the
+      # job's tokens are scrubbed, all but one. Its `camoufox fetch` asks
+      # GitHub's API where the browser is, and GitHub-hosted runners share
+      # addresses, so an anonymous request often meets the API's rate limit.
+      # Camoufox reads GITHUB_TOKEN, so install.sh gets the job token, which can
+      # only read this public repository and expires with the job. The Forgejo
+      # copy needs none.
+      - name: Install
+        env:
+          FETCH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          echo 1 > "$GATE/install.rc"
+          rc=0
+          env -u ACTIONS_RUNTIME_TOKEN -u ACTIONS_ID_TOKEN_REQUEST_TOKEN -u GITHUB_TOKEN -u GITEA_TOKEN -u FORGEJO_TOKEN \
+              -u FETCH_TOKEN GITHUB_TOKEN="$FETCH_TOKEN" \
+            sh -c 'sh service/install.sh service/requirements.txt && sh service/install.sh --vnc on service/requirements.txt' \
+            > "$GATE/install.txt" 2>&1 || rc=$?
+          tail -n 30 "$GATE/install.txt"
+          (( rc == 0 )) && echo 0 > "$GATE/install.rc"
+          exit 0
+
+      # From here on, nothing resolves but the fixture names: the service
+      # job's seal, by YAML alias.
+      - *seal
+
+      # As the image runs it: user camoufox, the code from the checkout.
+      - name: Tests
+        run: |
+          echo 2 > "$GATE/tests-vnc.rc"
+          why=""
+          [[ -e tests/vnc_test.py ]] || why="the commit has no tests/vnc_test.py"
+          [[ "$(cat "$GATE/install.rc")" == 0 ]] || why="service/install.sh failed"
+          [[ "$(cat "$GATE/seal.rc")" == 0 ]] || why="the network is not sealed, and the tests never run with it open"
+          if [[ -n "$why" ]]; then echo "not run: $why" | tee "$GATE/tests-vnc.txt"; exit 0; fi
+          # For sizing the runner, as in the service job.
+          ( peak=0
+            while sleep 1; do
+              a="$(awk '$1 == "anon" { print $2 }' /sys/fs/cgroup/memory.stat 2>/dev/null)" || a=""
+              if [[ "$a" =~ ^[0-9]+$ ]] && (( a > peak )); then peak=$a; echo "$peak" > "$GATE/anon.peak"; fi
+            done ) > /dev/null 2>&1 &
+          sampler=$!
+          trap 'kill "$sampler" 2>/dev/null' EXIT
+          rc=0
+          runuser -u camoufox -- env -u ACTIONS_RUNTIME_TOKEN -u ACTIONS_ID_TOKEN_REQUEST_TOKEN -u GITHUB_TOKEN -u GITEA_TOKEN -u FORGEJO_TOKEN \
+            HOME=/home/camoufox SERVICE_FILE="$PWD/service/service.py" \
+            timeout --verbose -k 30 600 python -I tests/vnc_test.py > "$GATE/tests-vnc.txt" 2>&1 || rc=$?
+          if (( rc != 0 )); then
+            if grep -qE '^(all [0-9]+ passed|[0-9]+ of [0-9]+ failed)$' "$GATE/tests-vnc.txt"; then rc=1; else rc=2; fi
+          fi
+          echo "$rc" > "$GATE/tests-vnc.rc"
+          tail -n 60 "$GATE/tests-vnc.txt"
+          exit 0
+
+      - name: Verdict
+        if: ${{ !cancelled() }}
+        run: |
+          set +e -uo pipefail
+          fail=0
+          report="$GATE/report.md"
+          : > "$report"
+          section() {
+            printf '### %s\n\n```\n' "$1" >> "$report"
+            if [[ -s "$2" ]]; then head -n 150 "$2" >> "$report"
+            else echo "(no output here: the step stopped first or never ran; its log has the rest)" >> "$report"; fi
+            printf '```\n\n' >> "$report"
+          }
+          check() {
+            case "$(cat "$GATE/$1.rc" 2>/dev/null)" in
+              0) ;;
+              1) fail=1; section "$2" "$GATE/$1.txt" ;;
+              *) fail=1; section "$1: did not run to the end, so this is not a verdict on the code" "$GATE/$1.txt" ;;
+            esac
+          }
+          check install   "install: service/install.sh, then --vnc on, failed on the image's base"
+          check seal      "seal"
+          check tests-vnc "tests: tests/vnc_test.py failed"
           peak="$(cat "$GATE/anon.peak" 2>/dev/null)"
           if [[ "$peak" =~ ^[0-9]+$ ]]; then peak="$(( peak / 1048576 )) MiB"; else peak=unknown; fi
           kills="$(awk '$1 == "oom_kill" { print $2 }' /sys/fs/cgroup/memory.events 2>/dev/null)"

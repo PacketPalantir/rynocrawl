@@ -1,0 +1,550 @@
+# A release's image, published to GitHub's container registry when a v* tag
+# is pushed, for amd64 and arm64. Each architecture's image is built once, on
+# a runner of its own architecture, and checked there as image.yml checks the
+# amd64 image. Both are pushed and joined in one multi-arch image index for
+# the tag. From then on each is named by its digest: signed with cosign, with
+# build provenance and its SBOM attested to it.
+#
+#   build  one job for each architecture: amd64 on ubuntu-24.04 and arm64 on
+#          ubuntu-24.04-arm. Each checks the tag, builds its image from
+#          service/ at the tag, natively, and runs tests/image-check.sh
+#          against it with PLATFORM set (proofs, every test file, egress,
+#          scan). It writes the image's SBOM, and saves the image, its config
+#          digest and the SBOM for the jobs after it. Its token can only read
+#          the repository.
+#   push   loads both saved images. A version tag that already names an
+#          index of two other images, a finished release's, stops it there.
+#          It pushes each image in turn under the version tag. It reads back
+#          each image's manifest and checks, by config digest, that it is the
+#          image tested. It then points
+#          ghcr.io/packetpalantir/rynocrawl:<version> at an image index of the
+#          two manifests, and checks the index. Its token can write packages.
+#   sign   signs the index and each image in it with cosign, keyless. It
+#          then runs the cosign verify the README shows, on the tag, the
+#          index and each image, before any attestation exists. cosign verify
+#          passes on an attestation as well as on a signature. It then attests
+#          build provenance to the index and to each image, and each image's
+#          SBOM to that image. All are signed through GitHub's OIDC token on
+#          Sigstore's public instance, and pushed beside the images. Its token
+#          can write packages and attestations and request an OIDC token. It
+#          runs no code from the repository.
+#
+# Each job starts only once the jobs before it have passed, so a tag that
+# fails a check on either architecture publishes nothing. A failure after the
+# push leaves the images in the registry unsigned. Re-run the failed jobs
+# alone. Never re-run all jobs on a run that passed: the push job refuses the
+# new images it builds. The saved images and SBOMs are kept for 7 days.
+#
+# The tag must be v<major>.<minor>.<patch>, on main, at a commit whose
+# service/rynocrawl/__init__.py sets that version. The build job checks this
+# from the tag's own copy of this file. A tag on a commit whose copy drops the
+# checks is published all the same. The boundary is who may create a v* tag.
+# A tag ruleset leaves that to the repository's admins, as "GitHub repository
+# settings" in docs/development.md lists. The images are the default one. The
+# -vnc variant is not published.
+#
+# GitHub only: there is no .forgejo copy, and .github/workflow-diffs/check.py
+# names this file as GitHub's alone. Like image.yml, the build and push jobs
+# use the GitHub-hosted runner's own Docker, which the runner label names but
+# does not pin. The tag's code runs on the runner itself, with Docker, which is
+# root on it.
+#
+# Every `uses:` is pinned to a full commit, with its release in a comment.
+# docs/development.md lists what each one does.
+
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions: {}
+
+env:
+  IMAGE: ghcr.io/packetpalantir/rynocrawl
+
+jobs:
+  build:
+    # A fork's tag builds nothing.
+    if: github.repository == 'PacketPalantir/rynocrawl'
+    name: build (${{ matrix.arch }})
+    strategy:
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    # The amd64 build took about 20 minutes on its runner. image.yml's checks
+    # take about 30 under Rosetta on a Mac. The SBOM, the save and the upload
+    # add a few more. The arm64 runner's time is not yet measured.
+    timeout-minutes: 90
+    permissions:
+      contents: read
+    defaults:
+      run:
+        shell: bash
+    env:
+      ARCH: ${{ matrix.arch }}
+    outputs:
+      version: ${{ steps.tag.outputs.version }}
+    steps:
+      # image.yml's checkout, without the token, at the tag. The tag must be
+      # the commit the run is for, and on main.
+      - name: Check out the tag
+        id: tag
+        env:
+          SERVER: ${{ github.server_url }}
+          REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+          SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          [[ "$TAG" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]] \
+            || { echo "${TAG} is not v<major>.<minor>.<patch>, so nothing is published"; exit 1; }
+          version="${TAG#v}"
+          git init -q .
+          echo "server: ${SERVER%/}"
+          git remote add origin "${SERVER%/}/${REPO}.git"
+          git fetch -q origin "+refs/tags/${TAG}:refs/tags/${TAG}" "+refs/heads/main:refs/remotes/origin/main"
+          commit="$(git rev-parse "refs/tags/${TAG}^{commit}")"
+          # github.sha names the commit. For an annotated tag it may name the tag object.
+          [[ "$SHA" == "$commit" || "$SHA" == "$(git rev-parse "refs/tags/${TAG}")" ]] \
+            || { echo "${TAG} is ${commit}, and the run is for ${SHA}: the tag moved"; exit 1; }
+          git merge-base --is-ancestor "$commit" origin/main \
+            || { echo "${TAG} is ${commit}, which is not on main"; exit 1; }
+          git checkout -q --detach "$commit"
+          grep -qxF "__version__ = \"${version}\"" service/rynocrawl/__init__.py \
+            || { echo "service/rynocrawl/__init__.py at ${TAG} does not set version ${version}"; exit 1; }
+          echo "${TAG} at $(git rev-parse --short HEAD), version ${version}"
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
+          echo "commit=${commit}" >> "$GITHUB_OUTPUT"
+
+      # The build image-check.sh makes, by buildx, for this job's architecture
+      # on a runner of the same architecture, so nothing runs under emulation.
+      # It is named locally as <version>-<arch>, so the push job can load both
+      # images side by side. As in image.yml, install.sh's `camoufox fetch`
+      # gets the job token as the build secret GITHUB_TOKEN, and every other
+      # token is scrubbed. The labels link the package to this repository and
+      # name the version and commit. BuildKit attaches no provenance or SBOM of
+      # its own: the sign job attests both to the pushed digest.
+      - name: Build the image
+        id: build
+        env:
+          FETCH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          SERVER: ${{ github.server_url }}
+          REPO: ${{ github.repository }}
+          VERSION: ${{ steps.tag.outputs.version }}
+          COMMIT: ${{ steps.tag.outputs.commit }}
+        run: |
+          set -euo pipefail
+          docker version --format 'docker {{.Server.Version}}, {{.Server.Os}}/{{.Server.Arch}}'
+          docker buildx version
+          server="$(docker version --format '{{.Server.Arch}}')"
+          [[ "$server" == "$ARCH" ]] || { echo "the runner's Docker is ${server}, and this job builds ${ARCH}"; exit 1; }
+          env -u ACTIONS_RUNTIME_TOKEN -u ACTIONS_ID_TOKEN_REQUEST_TOKEN -u GITHUB_TOKEN -u GITEA_TOKEN -u FORGEJO_TOKEN \
+              -u FETCH_TOKEN GITHUB_TOKEN="$FETCH_TOKEN" \
+            docker buildx build --platform "linux/${ARCH}" --build-arg VNC=off \
+              --provenance=false --sbom=false \
+              --secret id=GITHUB_TOKEN,env=GITHUB_TOKEN \
+              --label "org.opencontainers.image.source=${SERVER%/}/${REPO}" \
+              --label "org.opencontainers.image.version=${VERSION}" \
+              --label "org.opencontainers.image.revision=${COMMIT}" \
+              --label "org.opencontainers.image.description=A self-hosted browser service with a Firecrawl-compatible API" \
+              --load -t "${IMAGE}:${VERSION}-${ARCH}" service/
+          id="$(docker image inspect --format '{{.Id}}' "${IMAGE}:${VERSION}-${ARCH}")"
+          [[ "$id" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "the image's ID is '${id}'"; exit 1; }
+          echo "${IMAGE}:${VERSION}-${ARCH} is ${id}"
+          echo "id=${id}" >> "$GITHUB_OUTPUT"
+
+      # image.yml's checks, against the image just built, for its platform:
+      # the proofs, every test file under the entrypoint, tests/egress_test.py
+      # and the scan. The build ran the smoke check. No step needs a token.
+      - name: Check the image
+        env:
+          VERSION: ${{ steps.tag.outputs.version }}
+        run: |
+          env -u ACTIONS_RUNTIME_TOKEN -u ACTIONS_ID_TOKEN_REQUEST_TOKEN -u GITHUB_TOKEN -u GITEA_TOKEN -u FORGEJO_TOKEN \
+            PLATFORM="linux/${ARCH}" tests/image-check.sh "${IMAGE}:${VERSION}-${ARCH}"
+
+      # Syft's release archive for the job's architecture, checked against its
+      # sha256 here. The version and both sha256 move together, by hand, each
+      # sha256 from that release's checksums file. Syft reads the image from
+      # the local Docker, which the docker: scheme makes it do. It never pulls
+      # and does not look for a newer Syft. It runs with every token scrubbed,
+      # as the image's check does. The SBOM goes to the sign job alone.
+      - name: Write the SBOM
+        env:
+          VERSION: ${{ steps.tag.outputs.version }}
+          SYFT_VERSION: 1.57.2
+          SYFT_SHA256_AMD64: ad92bd3ec1b94a3df01d4d0aec199afa9c42b72e86da436ff5f837914d32706b
+          SYFT_SHA256_ARM64: 8efe605309c98798e1ee0cffdcf8c05ca26819b4cd44c0b03650f1e963e9bdb6
+        run: |
+          set -euo pipefail
+          case "$ARCH" in
+            amd64) want="$SYFT_SHA256_AMD64" ;;
+            arm64) want="$SYFT_SHA256_ARM64" ;;
+            *) echo "no sha256 is pinned for Syft ${SYFT_VERSION}'s linux_${ARCH} build"; exit 1 ;;
+          esac
+          syft="$RUNNER_TEMP/syft"
+          mkdir -p "$syft"
+          curl -fsSL -o "$syft/syft.tar.gz" \
+            "https://github.com/anchore/syft/releases/download/v${SYFT_VERSION}/syft_${SYFT_VERSION}_linux_${ARCH}.tar.gz"
+          echo "${want}  ${syft}/syft.tar.gz" | sha256sum -c --quiet - \
+            || { echo "Syft ${SYFT_VERSION}'s linux_${ARCH} archive does not match its sha256"; exit 1; }
+          tar -xzf "$syft/syft.tar.gz" -C "$syft" syft
+          echo "Syft ${SYFT_VERSION}, linux_${ARCH}, sha256 ${want}"
+          env -u ACTIONS_RUNTIME_TOKEN -u ACTIONS_ID_TOKEN_REQUEST_TOKEN -u GITHUB_TOKEN -u GITEA_TOKEN -u FORGEJO_TOKEN \
+              SYFT_CHECK_FOR_APP_UPDATE=false \
+            "$syft/syft" scan "docker:${IMAGE}:${VERSION}-${ARCH}" -o spdx-json \
+            > "$RUNNER_TEMP/rynocrawl-${ARCH}.spdx.json"
+
+      # The image's config digest names its content the same way in Docker's
+      # own image store, in the containerd image store and in the registry.
+      # The image's ID is one or the other store's form. The save is checked
+      # against the ID the build made, and the config digest is kept for the
+      # push job, which checks the registry's copy against it.
+      - name: Save the image
+        env:
+          VERSION: ${{ steps.tag.outputs.version }}
+          ID: ${{ steps.build.outputs.id }}
+        run: |
+          set -euo pipefail
+          tarball="$RUNNER_TEMP/rynocrawl-image-${ARCH}.tar.gz"
+          docker save "${IMAGE}:${VERSION}-${ARCH}" | gzip -1 > "$tarball"
+          python3 -I - "$tarball" "$ID" > "$RUNNER_TEMP/rynocrawl-image-${ARCH}.config" <<'EOF'
+          import json, sys, tarfile
+          found = {}
+          with tarfile.open(sys.argv[1], "r|gz") as tar:
+              for member in tar:
+                  if member.name in ("index.json", "manifest.json"):
+                      found[member.name] = json.load(tar.extractfile(member))
+          config = "sha256:" + found["manifest.json"][0]["Config"].rsplit("/", 1)[-1].removesuffix(".json")
+          ids = {config} | {m["digest"] for m in found.get("index.json", {}).get("manifests", [])}
+          if sys.argv[2] not in ids:
+              sys.exit("the saved image is %s, and the build made %s" % (sorted(ids), sys.argv[2]))
+          print(config)
+          EOF
+          config="$(cat "$RUNNER_TEMP/rynocrawl-image-${ARCH}.config")"
+          [[ "$config" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "the saved image's config is '${config}'"; exit 1; }
+          echo "${IMAGE}:${VERSION}-${ARCH} has config ${config}"
+          ls -l "$tarball" "$RUNNER_TEMP/rynocrawl-${ARCH}.spdx.json"
+
+      - name: Upload the image
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          path: ${{ runner.temp }}/rynocrawl-image-${{ matrix.arch }}.tar.gz
+          archive: false
+          retention-days: 7
+          if-no-files-found: error
+
+      - name: Upload the image's config digest
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          path: ${{ runner.temp }}/rynocrawl-image-${{ matrix.arch }}.config
+          archive: false
+          retention-days: 7
+          if-no-files-found: error
+
+      - name: Upload the SBOM
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          path: ${{ runner.temp }}/rynocrawl-${{ matrix.arch }}.spdx.json
+          archive: false
+          retention-days: 7
+          if-no-files-found: error
+
+  push:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      packages: write
+    defaults:
+      run:
+        shell: bash
+    outputs:
+      digest: ${{ steps.push.outputs.digest }}
+      digest-amd64: ${{ steps.push.outputs.digest-amd64 }}
+      digest-arm64: ${{ steps.push.outputs.digest-arm64 }}
+    steps:
+      - name: Download the amd64 image
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: rynocrawl-image-amd64.tar.gz
+          path: ${{ runner.temp }}/image
+
+      - name: Download the amd64 image's config digest
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: rynocrawl-image-amd64.config
+          path: ${{ runner.temp }}/image
+
+      - name: Download the arm64 image
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: rynocrawl-image-arm64.tar.gz
+          path: ${{ runner.temp }}/image
+
+      - name: Download the arm64 image's config digest
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: rynocrawl-image-arm64.config
+          path: ${{ runner.temp }}/image
+
+      # Docker loads an image of either architecture. It runs neither here.
+      # The push step checks each one by its config digest.
+      - name: Load the images
+        run: |
+          set -euo pipefail
+          for arch in amd64 arm64; do
+            docker load -i "$RUNNER_TEMP/image/rynocrawl-image-${arch}.tar.gz"
+            rm -f "$RUNNER_TEMP/image/rynocrawl-image-${arch}.tar.gz"
+          done
+
+      # First, the step reads what the version tag names. Re-running every job
+      # of a release that passed builds new images. This check stops them
+      # before the push.
+      #
+      # Each image is pushed under the version tag in turn. The tag then names
+      # the image's manifest, or with the containerd image store an index that
+      # holds it. Either way the manifest for linux/<arch> is kept, by digest,
+      # once the registry's copy shows the config digest of the image its build
+      # job tested. The tag then moves to an image index of the two manifests,
+      # which names each one's platform. Until then it names one image, for
+      # the minutes the job takes. The -<arch> names are local, and no tag of
+      # the registry keeps them.
+      - name: Push the images and the index
+        id: push
+        env:
+          TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          ACTOR: ${{ github.actor }}
+          VERSION: ${{ needs.build.outputs.version }}
+        run: |
+          set -euo pipefail
+          # The digest a reference names, from the registry.
+          digest_of() {
+            docker buildx imagetools inspect --format '{{json .Manifest}}' "$1" \
+              | python3 -I -c 'import json, sys; print(json.load(sys.stdin)["digest"])'
+          }
+          # The linux/<arch> manifest's digest, given what a reference names and its digest.
+          platform_manifest() {
+            docker buildx imagetools inspect --raw "$1" | python3 -I -c '
+          import json, sys
+          doc, digest, arch = json.load(sys.stdin), sys.argv[1], sys.argv[2]
+          if "manifests" in doc:
+              found = [m["digest"] for m in doc["manifests"]
+                       if (m.get("platform") or {}).get("os") == "linux"
+                       and (m.get("platform") or {}).get("architecture") == arch]
+              digest = found[0] if len(found) == 1 else ""
+          print(digest)
+          ' "$2" "$3"
+          }
+          # The config digest of the image a manifest's reference names.
+          config_of() {
+            docker buildx imagetools inspect --raw "$1" \
+              | python3 -I -c 'import json, sys; print(json.load(sys.stdin).get("config", {}).get("digest", ""))'
+          }
+          printf '%s' "$TOKEN" | docker login ghcr.io -u "$ACTOR" --password-stdin
+          declare -A tested
+          for arch in amd64 arm64; do
+            tested[$arch]="$(cat "$RUNNER_TEMP/image/rynocrawl-image-${arch}.config")"
+            [[ "${tested[$arch]}" =~ ^sha256:[0-9a-f]{64}$ ]] \
+              || { echo "the ${arch} build job saved the config '${tested[$arch]}'"; exit 1; }
+          done
+          # What the version tag names before the first push. A tag the
+          # registry does not have yet is a first push. A tag on one image is
+          # left by a push job that stopped part way. A tag on an index of two
+          # images is a finished release's. It is pushed again only with the
+          # same two images. Anything else, or an error from the registry,
+          # pushes nothing.
+          if top="$(digest_of "${IMAGE}:${VERSION}" 2> "$RUNNER_TEMP/tag.err")"; then
+            held="$(docker buildx imagetools inspect --raw "${IMAGE}@${top}" \
+              | python3 -I -c 'import json, sys; print(len(json.load(sys.stdin).get("manifests", [])))')"
+            case "$held" in
+              0|1) echo "${IMAGE}:${VERSION} names one image, ${top}, which this push replaces" ;;
+              2)
+                for arch in amd64 arm64; do
+                  digest="$(platform_manifest "${IMAGE}@${top}" "$top" "$arch")"
+                  config=""
+                  if [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then config="$(config_of "${IMAGE}@${digest}")"; fi
+                  [[ "$config" == "${tested[$arch]}" ]] || {
+                    echo "${IMAGE}:${VERSION} names ${top}, a finished release's index, whose linux/${arch} image has config '${config}'."
+                    echo "The ${arch} build job tested ${tested[$arch]}. Nothing is pushed."
+                    exit 1
+                  }
+                done
+                echo "${IMAGE}:${VERSION} names ${top}, an index of the images tested" ;;
+              *) echo "${IMAGE}:${VERSION} names ${top}, which holds ${held} manifests. Nothing is pushed."; exit 1 ;;
+            esac
+          elif grep -qF "${IMAGE}:${VERSION}: not found" "$RUNNER_TEMP/tag.err"; then
+            echo "${IMAGE}:${VERSION} is not in the registry yet"
+          else
+            cat "$RUNNER_TEMP/tag.err"
+            echo "The registry did not say what ${IMAGE}:${VERSION} names. Nothing is pushed."
+            exit 1
+          fi
+          refs=()
+          for arch in amd64 arm64; do
+            docker tag "${IMAGE}:${VERSION}-${arch}" "${IMAGE}:${VERSION}"
+            docker push "${IMAGE}:${VERSION}"
+            top="$(digest_of "${IMAGE}:${VERSION}")"
+            [[ "$top" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "${IMAGE}:${VERSION} names '${top}'"; exit 1; }
+            digest="$(platform_manifest "${IMAGE}@${top}" "$top" "$arch")"
+            [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]] \
+              || { echo "${IMAGE}@${top} holds no one manifest for linux/${arch}"; exit 1; }
+            config="$(config_of "${IMAGE}@${digest}")"
+            [[ "$config" == "${tested[$arch]}" ]] \
+              || { echo "${IMAGE}@${digest} has config '${config}', and the ${arch} build job tested ${tested[$arch]}"; exit 1; }
+            echo "the ${arch} image is ${IMAGE}@${digest}, config ${config}"
+            echo "digest-${arch}=${digest}" >> "$GITHUB_OUTPUT"
+            refs+=("${IMAGE}@${digest}")
+          done
+          docker buildx imagetools create -t "${IMAGE}:${VERSION}" "${refs[@]}"
+          index="$(digest_of "${IMAGE}:${VERSION}")"
+          [[ "$index" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "${IMAGE}:${VERSION} names '${index}'"; exit 1; }
+          # The index holds the two manifests and nothing else, each for its platform.
+          docker buildx imagetools inspect --raw "${IMAGE}@${index}" | python3 -I -c '
+          import json, sys
+          doc = json.load(sys.stdin)
+          want = {"amd64": sys.argv[1].split("@")[1], "arm64": sys.argv[2].split("@")[1]}
+          held = doc.get("manifests", [])
+          got = {(m.get("platform") or {}).get("architecture"): m["digest"] for m in held
+                 if (m.get("platform") or {}).get("os") == "linux"}
+          if len(held) != 2 or got != want:
+              sys.exit("the index holds %s, and the pushed images are %s" % (held, want))
+          ' "${refs[@]}"
+          echo "${IMAGE}:${VERSION} is ${IMAGE}@${index}, the index of ${refs[*]}"
+          echo "digest=${index}" >> "$GITHUB_OUTPUT"
+
+  sign:
+    needs: [build, push]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      packages: write
+      id-token: write
+      attestations: write
+    defaults:
+      run:
+        shell: bash
+    env:
+      VERSION: ${{ needs.build.outputs.version }}
+      DIGEST: ${{ needs.push.outputs.digest }}
+      DIGEST_AMD64: ${{ needs.push.outputs.digest-amd64 }}
+      DIGEST_ARM64: ${{ needs.push.outputs.digest-arm64 }}
+    steps:
+      # cosign and the attestations read the registry's credentials from
+      # Docker's config.
+      - name: Log in to the registry
+        env:
+          TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          ACTOR: ${{ github.actor }}
+        run: printf '%s' "$TOKEN" | docker login ghcr.io -u "$ACTOR" --password-stdin
+
+      # The installer's own cosign release, which it checks against a sha256
+      # written in the action.
+      - name: Install cosign
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+
+      # Keyless: Fulcio certifies a key for this workflow's identity, from the
+      # job's OIDC token, and Rekor logs the signature. --recursive signs the
+      # index and each image it holds, so a digest of either architecture
+      # verifies as well as the index's.
+      - name: Sign the index and its images
+        run: cosign sign --yes --recursive "${IMAGE}@${DIGEST}"
+
+      # The README's check, as a user runs it: on the tag, which a user on
+      # either architecture pulls, then on the index and each image by
+      # digest. cosign verify passes on any Sigstore bundle attached to a
+      # digest, an attestation among them. It runs before the attestations,
+      # where only the signatures can pass it. A re-run of this job also
+      # finds the attestations an earlier attempt pushed. The summary gives
+      # the reference for the release's notes.
+      - name: Verify
+        env:
+          SERVER: ${{ github.server_url }}
+          REPO: ${{ github.repository }}
+          REF: ${{ github.ref }}
+        run: |
+          set -euo pipefail
+          for ref in "${IMAGE}:${VERSION}" "${IMAGE}@${DIGEST}" "${IMAGE}@${DIGEST_AMD64}" "${IMAGE}@${DIGEST_ARM64}"; do
+            cosign verify \
+              --certificate-identity "${SERVER%/}/${REPO}/.github/workflows/release.yml@${REF}" \
+              --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+              "$ref" > /dev/null
+            echo "${ref} is signed by ${REPO}'s release.yml at ${REF}"
+          done
+          {
+            echo "### ${IMAGE}:${VERSION}"
+            echo
+            echo "For the release's notes, the image index:"
+            echo
+            echo '```'
+            echo "${IMAGE}:${VERSION}@${DIGEST}"
+            echo '```'
+            echo
+            echo "| Platform | Image |"
+            echo "|---|---|"
+            echo "| linux/amd64 | \`${IMAGE}@${DIGEST_AMD64}\` |"
+            echo "| linux/arm64 | \`${IMAGE}@${DIGEST_ARM64}\` |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      # SLSA build provenance, the attest action's default, for the index and
+      # for each image.
+      - name: Attest build provenance to the index
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-name: ${{ env.IMAGE }}
+          subject-digest: ${{ needs.push.outputs.digest }}
+          push-to-registry: true
+          # Storage records are for organisations' repositories.
+          create-storage-record: false
+
+      - name: Attest build provenance to the amd64 image
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-name: ${{ env.IMAGE }}
+          subject-digest: ${{ needs.push.outputs.digest-amd64 }}
+          push-to-registry: true
+          create-storage-record: false
+
+      - name: Attest build provenance to the arm64 image
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-name: ${{ env.IMAGE }}
+          subject-digest: ${{ needs.push.outputs.digest-arm64 }}
+          push-to-registry: true
+          create-storage-record: false
+
+      - name: Download the amd64 SBOM
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: rynocrawl-amd64.spdx.json
+          path: ${{ runner.temp }}/sbom
+
+      - name: Download the arm64 SBOM
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: rynocrawl-arm64.spdx.json
+          path: ${{ runner.temp }}/sbom
+
+      # Each SBOM describes one image, so each goes to its own image's digest.
+      - name: Attest the amd64 SBOM
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-name: ${{ env.IMAGE }}
+          subject-digest: ${{ needs.push.outputs.digest-amd64 }}
+          sbom-path: ${{ runner.temp }}/sbom/rynocrawl-amd64.spdx.json
+          push-to-registry: true
+          create-storage-record: false
+
+      - name: Attest the arm64 SBOM
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-name: ${{ env.IMAGE }}
+          subject-digest: ${{ needs.push.outputs.digest-arm64 }}
+          sbom-path: ${{ runner.temp }}/sbom/rynocrawl-arm64.spdx.json
+          push-to-registry: true
+          create-storage-record: false

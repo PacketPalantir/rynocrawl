@@ -1,0 +1,8 @@
+/* The handoff's VNC view, beside handoff.css: noVNC draws the session's browser
+   in #screen, scaled to fit the stage. */
+
+#screen {
+  position: absolute;
+  inset: 0;
+  background: var(--stage);
+}

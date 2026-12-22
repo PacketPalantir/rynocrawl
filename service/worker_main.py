@@ -16,10 +16,12 @@ so no job's deadline pays for an import.
 import base64
 import importlib
 import json
+import logging
 import os
 import re
 import struct
 import sys
+import warnings
 from typing import BinaryIO
 
 # -I keeps a script's own directory off sys.path. A job that needs the service's
@@ -118,7 +120,19 @@ def document(payload):
     return maker.document(result, payload["source"], shape, tuple(read) if read else None)
 
 
-JOBS = {"regex": regex, "pdf": pdf, "document": document}
+def schema(payload):
+    """A json format's schema, checked when its request arrives (rynocrawl/replies.py).
+    Only this child and the reply child load jsonschema."""
+    return importlib.import_module("rynocrawl.replies").schema_job(payload)
+
+
+def reply(payload):
+    """A model's reply, checked against its schema and scanned (rynocrawl/replies.py). It
+    is a job of its own, so a slow schema at the arrival check never holds it up."""
+    return importlib.import_module("rynocrawl.replies").reply_job(payload)
+
+
+JOBS = {"regex": regex, "pdf": pdf, "document": document, "schema": schema, "reply": reply}
 
 
 def preload(job):
@@ -128,6 +142,8 @@ def preload(job):
         importlib.import_module("rynocrawl.pdf")
     elif job == "document":
         importlib.import_module("rynocrawl.document")
+    elif job in ("schema", "reply"):
+        importlib.import_module("rynocrawl.replies")
 
 
 def first_line(exc):
@@ -135,6 +151,13 @@ def first_line(exc):
 
 
 def main():
+    # The child shares the service's stderr. A job's libraries log and warn
+    # with text from the file they read, as pypdf quotes a PDF's own strings.
+    # With no logging set up here, Python's last resort would print those
+    # lines into the service's log, newlines and all. So nothing a job logs
+    # or warns is printed. An import that fails still prints its traceback.
+    logging.disable(logging.CRITICAL)
+    warnings.simplefilter("ignore")
     # Answers go out on the pipe that was stdout. What a job prints goes to
     # stderr, where the service cannot mistake it for an answer.
     Answers.pipe = os.fdopen(os.dup(1), "wb")

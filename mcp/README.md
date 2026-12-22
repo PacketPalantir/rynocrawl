@@ -3,7 +3,14 @@
 `server.py` connects an assistant such as Claude Code to rynocrawl, a
 self-hosted browser for AI agents. It offers search, scrape, map and crawl,
 and a `browser_*` tool for each action in a browser session. It is an MCP
-server in a single file that uses only the Python standard library.
+server that uses only the Python standard library.
+
+The client is this directory, copied whole. `server.py` is its entry point,
+and the `rynocrawl_mcp/` package beside it holds the code. `server.py` loads
+the package from its own directory by path, so it runs under `python3 -I` and
+under any file name. A `server.py` copied without the package stops at start
+and names the directory it is missing. `rynocrawl_mcp/__init__.py` lists what
+each module holds.
 
 It requires Python 3.11 or later. On macOS, use a `python3` from Homebrew or
 python.org, because Apple's `/usr/bin/python3` is version 3.9.
@@ -57,6 +64,8 @@ setting exits with an error that names it. No addresses are built in.
 | `RYNOCRAWL_KEYCHAIN_SERVICE` | The keychain service that holds the token. Defaults to `rynocrawl-session` |
 | `RYNOCRAWL_SECRET_VAULT` | The only 1Password vault that `browser_type_secret` may read |
 | `RYNOCRAWL_ORIGIN` | The name the client gives the service in each `/v2` request's `origin` field, for the service's logs. Defaults to `rynocrawl-mcp` |
+| `RYNOCRAWL_HANDOFF` | `on` offers `browser_handoff` and `browser_handoff_wait`. Defaults to `off` |
+| `RYNOCRAWL_API_KEY_FILE` | The absolute path of a file that holds the `/v2` API's key, for a service with `API_KEYS` set. Unset, the client sends no key |
 
 - Name the API by its IP address. The service refuses a host name that is
   not listed in its `API_HOSTS`.
@@ -66,6 +75,45 @@ setting exits with an error that names it. No addresses are built in.
   and the server notes this on stderr.
 - `RYNOCRAWL_ORIGIN` is up to 64 letters, digits, dots, hyphens and
   underscores. The server and `--self-test` modes check it.
+- Set `RYNOCRAWL_HANDOFF=on` only for a client a person attends, who can open
+  the link. Behind a relay the handoff tools are never offered, whatever it
+  says. A relay serves an agent that runs alone.
+- `RYNOCRAWL_API_KEY_FILE` is read by the two all-tools modes and
+  `--self-test`. [The API key](#the-api-key) describes it.
+
+## The API key
+
+A service with `API_KEYS` set requires a key on every `/v2` call.
+[Configuration](../docs/configuration.md#api-keys) shows how to make one.
+Write the key alone on one line in a file only you can read. Name the file
+in `RYNOCRAWL_API_KEY_FILE`:
+
+```bash
+(umask 077 && printf '%s\n' "$KEY" > ~/.config/rynocrawl-api.key)
+claude mcp add rynocrawl -s user \
+  -e RYNOCRAWL_API_URL=http://192.0.2.10:3002 \
+  -e RYNOCRAWL_API_KEY_FILE="$HOME/.config/rynocrawl-api.key" \
+  -- /opt/homebrew/bin/python3 -I /path/to/rynocrawl/mcp/server.py
+```
+
+- The client sends the key as `Authorization: Bearer <key>` on `/v2` calls
+  alone. `GET /` and the session API never receive it.
+- It reads the file on every `/v2` call, so a new key in it needs no
+  restart. To change the key, write the new one to a file in the same
+  directory and `mv` it over the old one. A call then never reads a
+  half-written file.
+- The key never appears on the command line, in a reply or in the client's
+  log. An error never quotes the file's contents.
+- The setting must be an absolute path. An error about the setting, or about
+  a file the client cannot open, names the setting and does not quote its
+  value, in case it holds the key itself. An error about a file the client
+  opened names the file.
+- A key is at most 4096 characters: letters, digits and `-._~+/`, with
+  trailing `=` signs allowed. A file that holds anything else is refused
+  before a request is sent.
+- With the setting unset, the client sends no key.
+- A 401 from `/v2` names the setting and the file. It tells the model not to
+  retry. `--self-test` stops at the first one.
 
 ## How long a call waits
 
@@ -79,6 +127,11 @@ without limits gets the defaults' waits, and is asked again on the next call.
 A session call waits for the service's `SESSION_ACTION_MAX_S` and 10 seconds,
 which every session reply carries. The first call of a process, before any
 reply, waits 150 seconds, enough at the service's default of 140.
+`browser_handoff_wait` waits up to 2 minutes, as polls of up to 50 seconds
+each. A poll waits 40 seconds more for the service to check the page once
+the handoff ends, so the call can take about 160 seconds in all. Claude Code
+allows a tool call far longer by default. An MCP host with a shorter limit
+per call needs it raised.
 
 ## Adding it to Claude Code
 
@@ -93,7 +146,7 @@ claude mcp get rynocrawl     # Status: Connected
 ```
 
 A running session keeps the server and environment it started with. To pick
-up a change to `server.py` or its settings, start a new session or reconnect
+up a change to the client or its settings, start a new session or reconnect
 with `/mcp`.
 
 ## Tools
@@ -154,6 +207,8 @@ sessions on the service and issue a token.
 | `browser_tabs` | Lists, selects or closes tabs |
 | `browser_screenshot` | Returns a JPEG of the current tab |
 | `browser_close` | Ends this conversation's session. `force` ends a session this conversation opened and lost |
+| `browser_handoff` | Gives the user a link to finish the session's page in their own browser. `cancel` takes the session back |
+| `browser_handoff_wait` | Waits for the user to hand the session back, and returns the handoff's state |
 
 - Every action returns a snapshot of the page, which the client trims to
   `maxChars`.
@@ -162,6 +217,9 @@ sessions on the service and issue a token.
   `browser_snapshot`. The tool stays listed.
 - The server keeps the session ID in memory, so each conversation can drive
   only the session it opened.
+- When the server's stdin closes, or it gets SIGTERM, it closes its session
+  before it exits, so a restart does not leave the token a session short. A
+  session a person holds through a handoff is left open for them.
 - A token may have several sessions open at once, the service's
   `SESSION_MAX_PER_CALLER`, 3 by default. Conversations that share a token
   each have their own. An `account` is open in one session at a time.
@@ -175,14 +233,26 @@ sessions on the service and issue a token.
   defaults: 5 minutes idle and 30 in all.
 - `browser_close` with `force` ends a session only when this conversation's
   `browser_open` got no answer, the session started while that open was in
-  flight, and it is the token's only open session. A session another
-  conversation opened is never ended here.
+  flight, it is the token's only open session, and it has had no handoff. A
+  session another conversation opened is never ended here.
 - The tool descriptions tell the model to submit a sign-up, post, purchase or
   message only when the user has asked for it. The service cannot enforce
   this.
 - URLs passed to `browser_open` and `browser_navigate` go through the same
   guard as scrape URLs. The service checks again inside the browser, on every
   connection the page makes.
+- `browser_press` with Control+c, Control+x or Control+v copies, cuts or
+  pastes with the session's own clipboard, which holds plain text up to 2000
+  characters. The page sees no clipboard event.
+- The handoff tools are offered with `RYNOCRAWL_HANDOFF=on`, and the service
+  must name the session's token in its `HANDOFF_CALLERS`.
+  `browser_handoff` needs a `reason`, a line of up to 500 characters the
+  person reads above the page, unless it cancels. Its `view` is `live`, the
+  session's own tab, or `vnc`, a whole browser where the service offers it.
+  Until the person hands the session back, every other `browser_*` tool
+  answers that a person holds it.
+  [Browser sessions](../docs/browser-sessions.md#handing-a-session-to-a-person)
+  describes the handoff on the service.
 
 ### The pin
 
@@ -203,7 +273,9 @@ docker exec -u 10001 <container> python -I /app/service.py --tls-pin
 The server reads its token from the macOS keychain, under the service named in
 `RYNOCRAWL_KEYCHAIN_SERVICE` and the account `claude-code`. It never calls
 `op` for the token. With `--token-file <path>`, it reads the token from that
-file at each call, so a rotation needs no restart. Keep the file 0600.
+file on the first call, and again after any 401. A new token in the file is
+read once the service refuses the old one, with no restart. Keep the file
+0600.
 
 The client follows no redirect from the API or the session API. A 3xx is
 reported as an error that names the status, and nothing is sent to the
@@ -261,7 +333,7 @@ host to add to the item when it is the same login.
 
 ## Another agent's browser
 
-With `--browser-only`, the same file serves as a browser client for another
+With `--browser-only`, the same client serves as a browser client for another
 agent, such as one running on a server without a keychain:
 
 ```bash
@@ -270,7 +342,8 @@ RYNOCRAWL_SESSION_URL=https://rynocrawl.example:3010 RYNOCRAWL_SESSION_PIN='sha2
 ```
 
 - It offers every `browser_*` tool except `browser_type_secret`, and no other
-  tools.
+  tools. The handoff tools come with `RYNOCRAWL_HANDOFF=on`, as in the other
+  modes.
 - Its server name is `camoufox`, and its instructions mention no scrape tools.
 - It reads the token file on the first call and again after any 401.
 - The file holds the 64-character hex token and should have mode 0600.
@@ -329,6 +402,10 @@ each of these as a fault in the configuration between it and the service. It
 tells the model that the site is fine and not to retry. `--self-test` stops at
 the first such refusal, since every endpoint would be refused the same way.
 
+A service with `API_KEYS` set refuses a `/v2` call without a key it holds,
+with a 401 `UNAUTHORIZED`. The client reports it the same way.
+[The API key](#the-api-key) covers the setting.
+
 ## Malformed messages
 
 The client answers a message it cannot take with a JSON-RPC error, and keeps
@@ -356,7 +433,8 @@ value fails validation, so nothing is searched or loaded.
 
 The service reports every problem at once, so a field it no longer accepts
 appears as an unrecognised key. Each line reads `ok`, or `FAIL` with the
-field name. After a failure, update `ALLOW` and `SELF_TEST` in `server.py`.
+field name. After a failure, update `ALLOW` and `SELF_TEST` in
+`rynocrawl_mcp/settings.py`.
 
 ## Tests
 
@@ -378,3 +456,5 @@ or the internet. They cover:
 - the masks, against each spelling of a typed secret, and their order with
   the trim
 - the service's front-door refusals
+- the API key: sent on `/v2` calls alone, only when set, and never in a reply
+  or the log

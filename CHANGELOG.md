@@ -3,6 +3,239 @@
 Each release is tagged `v<version>` on the commit that sets its version.
 [Releases](docs/development.md#releases) describes how a release is cut.
 
+## 0.3.0 - 2026-12-22
+
+A person can take over an agent's browser session, finish a page the agent
+cannot, such as a bot wall's challenge, and hand it back. Scrapes gain the
+`json` and `summary` formats through a model the operator chooses. The API can
+require a key. Each release publishes signed images for amd64 and arm64 to
+GHCR.
+
+### The handoff
+
+- An agent whose token is in `HANDOFF_CALLERS` hands its session to a person
+  with `POST /session/handoff`. The person opens a one-time link, finishes the
+  page in their own browser and presses Hand back. `GET /session/handoff`
+  long-polls the handoff's state. A session has three handoffs.
+- `HANDOFF_PORT` turns the handoff on, with `HANDOFF_URL`, `HANDOFF_SOURCES`
+  and `HANDOFF_CALLERS`. The port listens only while a handoff is live, over
+  TLS 1.3. `HANDOFF_OPEN_S` (600), `HANDOFF_IDLE_S` (180) and `HANDOFF_TTL_S`
+  (900) bound the link, the person's idle time and the whole handoff. A
+  missing or conflicting setting stops the service at start and names it.
+- Without `HANDOFF_TLS_CERT`, the service makes a certificate authority whose
+  name constraints permit `HANDOFF_URL`'s host alone. Its key is never written
+  to a file. Each device trusts it once, and `--handoff-cert` prints its
+  fingerprint.
+- The live view, `view: live`, streams the session's own tab and relays
+  clicks, scrolling, keys and pastes. It draws the text cursor that headless
+  Firefox leaves out.
+- The VNC view, `view: vnc`, moves the session into a headed Camoufox with the
+  same fingerprint, which the person drives through noVNC. It needs the `-vnc`
+  image and `HANDOFF_VNC=on`. `HANDOFF_VNC_MAX` (1) caps how many run at once,
+  and one starts only with 900 MB of memory free. Browser policies turn off
+  developer tools, `about:config`, file dialogs and `file:` pages. At the end,
+  the session is back in the headless browser on a blank tab, with a note
+  naming the page the person finished on.
+- The person's page shows the agent's reason and the site, a clock to the next
+  limit and Hand back. Each way a handoff ends has its own card. Copy and cut
+  go to the person's own clipboard. The page follows the device's light or
+  dark setting.
+- What the person types reaches the agent as `[secret]`: each field they typed
+  into, every run of typing or paste of four characters or more, and password
+  and one-time-code fields. A secret the agent typed with `type_secret` keeps a
+  handoff from starting while it shows. One that comes into view during a
+  handoff ends it as `failed`.
+- A link holds 32 random bytes, kept only as their hash and spent by the
+  first claim. The claim sets a cookie bound to the claiming address. Five
+  refused claims in a minute from one address refuse any more from it.
+- When a site walls a session of a `HANDOFF_CALLERS` token, the Pacer holds
+  the site for that session for `HANDOFF_GRACE_S` (90 seconds), so the agent
+  can ask a person. A handoff that leaves the page clear frees the site with
+  no cooldown. From a cleared wall, only the wall vendor's cookies go into the
+  site's jar.
+- The refusals are 501 `HANDOFF_OFF`, 403 `HANDOFF_REFUSED`, 409
+  `HANDOFF_LIVE`, 429 `HANDOFF_LIMIT`, 409 `SECRET_SHOWN`, 409 `VIEW_OFF` and
+  409 `VIEW_REFUSED`. While a person holds the session, every action answers
+  409 `HANDOFF_LIVE`.
+- A handoff writes a `handoff` log line, and its outcome line carries
+  `via=handoff`.
+
+### The service
+
+- `/v2/scrape` takes the `json` and `summary` formats, made by a model the
+  operator runs or rents through an OpenAI-compatible API. `EXTRACT_URL` and
+  `EXTRACT_MODEL` turn them on, and `EXTRACT_KEY_FILE` names a file holding
+  the provider's key. `EXTRACT_MAX_CHARS` (100000) caps the page text sent,
+  `EXTRACT_TIMEOUT_S` (60) bounds one call, and `EXTRACT_PER_MINUTE` (6) and
+  `EXTRACT_PER_HOUR` (60) limit calls across the service.
+- A `json` format takes a JSON Schema, a prompt or both. The model reads the
+  page's markdown as an unattended caller gets it, inside a marker drawn at
+  random for each call. Its reply must be JSON, match the schema and pass the
+  page's injection rules. A request over a limit answers 429
+  `EXTRACT_RATE_LIMITED` before its page loads. A failed call answers 502
+  `EXTRACT_FAILED` or 504 `EXTRACT_TIMEOUT`. A page still behind a bot wall
+  gets no call.
+- `onlyMainContent` takes the main content from the page's `main`, its single
+  `article`, a container named as the content, or the body, in that order. A
+  candidate left too small once its chrome is stripped gives way to the next.
+  Blocks named as page furniture, such as share bars, related stories and
+  comment sections, are dropped, as are divs and lists made mostly of links.
+  The names and thresholds come from Trafilatura 2.4.0.
+- `includeTags` keeps the elements it names whatever they are, `nav`,
+  `footer`, `aside`, `form` and `body` included. Before, such an element could
+  come back empty.
+- Markdown keeps the spaces and blank lines inside fenced code. A `<br>` is a
+  backslash at the end of its line.
+- A JSON, text, XML or feed response is decoded by the charset its
+  `Content-Type` names. A latin-1 or ASCII name is read as windows-1252, as a
+  browser reads it. Before, every such response was read as UTF-8.
+- A PDF, text or JSON response over 10 MB is read from the browser. Before,
+  each was a 500. XML over 10 MB is a 422 `FILE_UNREADABLE`.
+- XML without a stylesheet renders without Firefox's pretty-printed tree, so a
+  large sitemap no longer crashes its tab.
+- Map takes `timeout`, up to 300000 ms, as the limit for the whole map. Its
+  `warning` says when the start page gave no links because its load failed or
+  its site answered with an error.
+- A crawl's path patterns end at `CRAWL_MAX_S`. A crawl whose pattern worker
+  fails keeps the pages it loaded and answers with a `warning`. Before, it
+  answered 500.
+- Map and crawl handle links off the event loop, so a page with very many
+  links stalls no other request. Target checks resolve hosts at most 32 at
+  once, and a nameserver that never answers holds up only its own check.
+- A browser whose Playwright driver dies is relaunched at the next load or
+  session. Before, loads failed until `RECYCLE_AFTER`.
+- The identity:
+  - WebGL is off for every identity. A Linux identity reads its canvas back
+    the same on every read.
+  - With `CAMOUFOX_IDENTITY` unset, the identity is `preset:macos` in a Mac's
+    Docker VM and `preset:linux` elsewhere. The start log names the identity
+    and why.
+  - Presets are drawn only from those whose screen holds the browser's 1280
+    by 806 window. A macOS preset's GPU fits the CPU. A stored preset that
+    does not fit is drawn again, and the log says why.
+  - On arm64, a Linux identity reports `Linux x86_64`, as Firefox on Linux
+    does on any CPU.
+- A click lands at a random point near the middle of its target, on a part
+  nothing covers. `type` and `type_secret` hold each key for a time of its
+  own.
+- A site's jar keeps at most 256 KB of localStorage, dropping the largest
+  items first. An account's jar keeps its localStorage whole.
+- Browser sessions:
+  - A call on a session that is already running one answers 409
+    `SESSION_BUSY` and does nothing. Before, it waited and could act after
+    its client had given up.
+  - An action on a session whose browser died closes the session and answers
+    410.
+  - Every file picker is refused, and the next reply says the page asked for
+    a file.
+  - `press` handles copy, cut and paste on a clipboard of the session's own,
+    up to 2000 characters of plain text. The page sees none of those keys.
+    Nothing is copied from a password field or a page showing a typed secret.
+
+### Security
+
+- `API_KEYS` adds an optional key to the API, as space-separated
+  `name:sha256` entries. Every request but `GET /` and `HEAD /` then needs
+  `Authorization: Bearer <key>`, checked before the body is read. A missing or
+  wrong key is a 401 `UNAUTHORIZED`. A malformed entry, a key or name given
+  twice, or an empty `API_KEYS` stops the service at start. No error or log
+  line holds a key or a hash.
+- With `API_KEYS` set, `GET /` without a key answers `service`, `status`,
+  `version`, `limits` and `search` alone.
+- A refusal's log line writes its path still percent-encoded, without the
+  query, at most 100 characters. Before, a decoded path let a caller write a
+  log line of its own.
+- The `html` format drops every `on*` attribute, and every `javascript:`,
+  `data:` or `vbscript:` address, read as a browser reads the scheme. Before,
+  `java<tab>script:` passed.
+- A compressed text, JSON, XML or PDF response is measured unpacked before it
+  is read, and refused unread past `FILE_MAX_BYTES`.
+- Each session has its own clipboard. Before, every session shared the
+  browser's, so one token's copy could be pasted in another token's session.
+- Worker processes no longer write their libraries' logs to the service's
+  log. Before, a PDF's own strings could appear there shaped as a service
+  line.
+- The egress rules let the service reach `EXTRACT_URL`'s address and port
+  while it is set. The `json` and `summary` formats send page text to that
+  model, a signed-in page's included.
+
+### The MCP client
+
+- `browser_handoff` and `browser_handoff_wait` are offered with
+  `RYNOCRAWL_HANDOFF=on`. `browser_handoff` takes `reason`, `view` and
+  `cancel`. `browser_handoff_wait` waits up to 120 seconds for the person.
+  When the handoff completes, it shows the page as the service masked it,
+  with the notes of the reply that ended it.
+- `RYNOCRAWL_API_KEY_FILE` names a file holding the `/v2` key, sent as
+  `Authorization: Bearer`. The file is read on every call, so a key replaced
+  with `mv` needs no restart. No error quotes the file.
+- When its stdin closes or it gets SIGTERM, the client closes its browser
+  session, unless a person holds it.
+- `browser_close` with `force` never ends a session that has had a handoff.
+- A 409 `SESSION_BUSY` tells the model another call is running on the
+  session. A failed action's error names the action once.
+- The client is the whole `mcp/` directory. `server.py` loads the
+  `rynocrawl_mcp/` package beside it, under `python3 -I` and under any file
+  name. A `server.py` copied alone stops at start and names what is missing.
+  `ALLOW` and `SELF_TEST` are set in `rynocrawl_mcp/settings.py`.
+
+### Images and releases
+
+- A `v*` tag publishes `ghcr.io/packetpalantir/rynocrawl:<version>`, an index
+  of an amd64 image and an arm64 image, each built and tested on a runner of
+  its own architecture. A tag that fails a check on either publishes nothing.
+- The index and both images are signed keyless with cosign through Sigstore.
+  Each carries SLSA build provenance, and each image an SPDX SBOM made by
+  Syft. The README's `cosign verify` checks the release workflow's identity at
+  the tag.
+- The image builds natively on arm64, Apple Silicon included. The lock files
+  hold Camoufox's build and every wheel for both architectures.
+- `docker build --build-arg VNC=on` builds the `-vnc` variant for the VNC
+  view. It adds TigerVNC's X server, noVNC 1.7.0 pinned by sha256, and the
+  view's browser policies. Releases publish the default image alone.
+- The README lists what the published image carries and under which
+  licences.
+- The quick start and the Compose example pin a release's image by digest and
+  run it with a read-only root and tmpfs mounts for `/tmp` and the font
+  caches.
+- Releases build without Docker's layer cache, so each takes Debian's latest
+  security fixes. The docs say to build from source with `--no-cache`.
+
+### Documentation
+
+- `docs/configuration.md` covers API keys, the `json` and `summary` formats,
+  the handoff and its certificate, the identity on a Mac and on arm64, the
+  jar's localStorage cap and a read-only root.
+- `docs/browser-sessions.md` covers handing a session to a person, what the
+  person sees, each view's keys and clipboard, and `SESSION_BUSY`.
+- `docs/api.md` covers the new formats, how the main content is picked, text
+  decoding, map's `timeout` and the 401.
+- `SECURITY.md` puts a way past `API_KEYS` in scope, and lists the handoff's
+  controls and their known limits.
+- `docs/development.md` covers the release workflow, checking a release's
+  image, and building and testing for arm64.
+
+### Upgrading from 0.2.0
+
+No setting is renamed or removed, and no default changes. Every new setting is
+optional. Some behaviour a 0.2.0 deployment relies on does change:
+
+- Copy the client's whole `mcp/` directory. Edits to `ALLOW` or `SELF_TEST`
+  move to `rynocrawl_mcp/settings.py`.
+- On a Mac's Docker with `CAMOUFOX_IDENTITY` unset, the service presents a new
+  macOS identity. Set `CAMOUFOX_IDENTITY=preset:linux` to keep the Linux one.
+  Under Docker Desktop on an Intel Mac, set `preset:macos` for a Mac identity.
+- A stored preset whose screen cannot hold the window, or a macOS preset whose
+  GPU does not fit the CPU, is drawn again at first start. Sites see a new
+  machine once.
+- WebGL is off and a Linux identity's canvas reads back exactly, so a site
+  that fingerprinted 0.2.0's browser sees a change.
+- Map honours `timeout`.
+- A second call on a busy session answers 409 and no longer waits.
+- The main content, markdown and `html` output change as described above.
+- Log parsers meet new `extract` and `handoff` lines, `via=handoff` on outcome
+  lines, and refusal paths left percent-encoded.
+
 ## 0.2.0 - 2026-12-15
 
 Two outside reviews of 0.1.1 found the defects this release fixes. Its three

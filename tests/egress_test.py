@@ -9,11 +9,13 @@ the docker command, because it has to start containers:
 It builds an image from this checkout's service/ (the layers of
 rynocrawl-test:base come from the build cache), or tests the image EGRESS_IMAGE
 names and leaves it alone. ONLY=<text> runs only the tests whose names contain
-the text.
+the text. PLATFORM is the platform it builds for and runs the containers as,
+linux/amd64 by default. An arm64 image runs with PLATFORM=linux/arm64.
 
 Nothing leaves the machine. The containers sit on a Docker network made with
 --internal, which has no way out, and beside the image under test runs a second
-container that stands in for SearXNG: two listening ports and nothing else. The
+container that stands in for SearXNG and for the json format's model: three
+listening ports and nothing else. The
 one under test starts as root with NET_ADMIN, SETUID, SETGID and SETPCAP, as
 the image is meant to run, and with Docker's init as PID 1.
 
@@ -48,7 +50,7 @@ from typing import Any
 
 UID = 10001
 CAPS = ("NET_ADMIN", "SETUID", "SETGID", "SETPCAP")
-SEARCH_PORT, OTHER_PORT = 8888, 8889
+SEARCH_PORT, OTHER_PORT, MODEL_PORT = 8888, 8889, 8890
 # Documentation addresses, so a deny list entry here names nobody.
 DENY_ENV = "203.0.113.7"
 DENY_FILE = b"# a comment\n198.51.100.0/25  # and another\n2001:db8:7::/48\n"
@@ -254,10 +256,11 @@ def api_root(port):
 
 
 def inside_listen():
-    """The stand-in SearXNG: answer on two ports of this container's address and say which."""
+    """The stand-in SearXNG and model: answer on three ports of this container's address
+    and say which."""
     here = socket.gethostbyname(socket.gethostname())
     socks = []
-    for port in (SEARCH_PORT, OTHER_PORT):
+    for port in (SEARCH_PORT, OTHER_PORT, MODEL_PORT):
         s = socket.socket()
         s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         s.bind((here, port))
@@ -308,6 +311,8 @@ SEARCH = "rc-test-egress-%s-search" % TAG
 SUBJECT = "rc-test-egress-%s-subject" % TAG
 LOCK = "/tmp/rc-test.lock"
 MAX_RUNNING = int(os.environ.get("MAX_RUNNING", "3"))
+# The platform each container runs as, and the build is for: tests/run.sh's PLATFORM.
+PLATFORM = os.environ.get("PLATFORM", "").strip() or "linux/amd64"
 INSIDE = ["python", "-I", "/src/tests/egress_test.py", "--inside"]
 
 world: dict[
@@ -388,7 +393,7 @@ def slots(n):
 
 
 def run_args(name, *, caps=CAPS, network="none", verb="run"):
-    args = [verb, "--name", name, "--platform", "linux/amd64", "--network", network, "--cap-drop", "ALL"]
+    args = [verb, "--name", name, "--platform", PLATFORM, "--network", network, "--cap-drop", "ALL"]
     for cap in caps:
         args += ["--cap-add", cap]
     return [*args, "--security-opt", "no-new-privileges", "-v", "%s:/src:ro" % CHECKOUT]
@@ -452,9 +457,7 @@ def build():
     if not image:
         image = "rynocrawl-egress-test:%s" % TAG
         print("building %s from %s/service" % (image, CHECKOUT), flush=True)
-        docker(
-            "build", "--platform", "linux/amd64", "-t", image, os.path.join(CHECKOUT, "service"), timeout=3600
-        )
+        docker("build", "--platform", PLATFORM, "-t", image, os.path.join(CHECKOUT, "service"), timeout=3600)
         world["built"] = image
     world["image"] = image
 
@@ -473,7 +476,7 @@ def deny_tar():
 
 
 def start():
-    """The internal network, the stand-in SearXNG on it, and the container under test."""
+    """The internal network, the stand-in SearXNG and model on it, and the container under test."""
     image = world["image"]
     docker("network", "create", "--internal", NET)
     world["net"] = True
@@ -493,6 +496,8 @@ def start():
         wait_for_line(SEARCH, "LISTENING")
         env = (
             "SEARXNG_URL=http://%s:%d" % (SEARCH, SEARCH_PORT),
+            "EXTRACT_URL=http://%s:%d/v1" % (SEARCH, MODEL_PORT),
+            "EXTRACT_MODEL=stand-in",
             "SESSION_DENY_ADDRS=%s" % DENY_ENV,
             "DENY_ADDRS_FILE=/etc/deny/deny-addrs",
         )
@@ -580,6 +585,12 @@ def test_bad_settings():
             "SEARXNG_URL=http://nowhere.invalid:8080",
             "SEARXNG_URL's host nowhere.invalid does not resolve",
         ),
+        ("badmodel", "EXTRACT_URL=ftp://model.test/v1", "EXTRACT_URL is not an http or https URL"),
+        (
+            "nomodel",
+            "EXTRACT_URL=http://nowhere.invalid:8080/v1",
+            "EXTRACT_URL's host nowhere.invalid does not resolve",
+        ),
     ):
         rc, log = once(name, "-e", env, world["image"], "true")
         expect(rc == 78 and step in log, "with %s it ended %d: %s" % (env, rc, log))
@@ -609,8 +620,8 @@ def test_require_no_network():
 
 
 def test_no_searxng():
-    """The service with no SEARXNG_URL: the rules load with no exception for SearXNG, and
-    the service starts under them, its GET / saying search is off."""
+    """The service with no SEARXNG_URL and no EXTRACT_URL: the rules load with no exception
+    for either, and the service starts under them, its GET / saying search is off."""
     name = "rc-test-egress-%s-nosearch" % TAG
     with slots(1):
         docker(*run_args(name), "-d", "-e", "API_PORT=3002", world["image"])
@@ -636,8 +647,10 @@ def test_no_searxng():
         expect(body.get("egress", {}).get("state") == "on", "GET / egress: %s" % body.get("egress"))
         chain = docker("exec", "-u", "0", name, "nft", "list", "chain", "inet", "rynocrawl_guard", "output")
         expect(
-            'comment "searxng"' not in chain.stdout and 'comment "refused tcp"' in chain.stdout,
-            "the output chain with no SEARXNG_URL:\n%s" % chain.stdout,
+            'comment "searxng"' not in chain.stdout
+            and 'comment "extract"' not in chain.stdout
+            and 'comment "refused tcp"' in chain.stdout,
+            "the output chain with no SEARXNG_URL or EXTRACT_URL:\n%s" % chain.stdout,
         )
         expect("entrypoint: egress rules loaded" in log, "the rules were not loaded: %s" % log[-2000:])
     finally:
@@ -710,6 +723,17 @@ def test_search_exception():
     expect(counter("refused tcp") > before, "the reject counter stayed at %d" % before)
 
 
+def test_model_exception():
+    """EXTRACT_URL's address and port connect, and the rule that lets them carries its comment."""
+    got = as_user("tcp", world["search"], str(MODEL_PORT))
+    expect(got["errno"] == "" and got["banner"] == "stand-in %d\n" % MODEL_PORT, "the model's port: %s" % got)
+    expect(
+        'ip daddr %s tcp dport %d accept comment "extract"' % (world["search"], MODEL_PORT)
+        in as_root("nft", "list", "chain", "inet", "rynocrawl_guard", "output"),
+        "no rule for EXTRACT_URL's resolved address",
+    )
+
+
 def test_udp_refused():
     before = counter("refused other")
     got = as_user("udp", world["search"], str(SEARCH_PORT))
@@ -765,7 +789,7 @@ ALONE = [
     ("EGRESS_RULES=off runs without rules, as the user", test_off),
     ("require() exits when the entrypoint was stepped around", test_require_without_rules),
     ("require() passes with no network", test_require_no_network),
-    ("with no SEARXNG_URL the rules load and the service starts", test_no_searxng),
+    ("with no SEARXNG_URL or EXTRACT_URL the rules load and the service starts", test_no_searxng),
 ]
 TOGETHER = [
     ("the command runs as 10001 with no capability", test_dropped),
@@ -774,6 +798,7 @@ TOGETHER = [
     ("require() reports on, with the chain's rule count", test_require),
     ("the gateway on 80 is refused at once and counted", test_gateway_refused),
     ("SearXNG's address and port connect, its other port does not", test_search_exception),
+    ("EXTRACT_URL's address and port connect", test_model_exception),
     ("UDP to a private address is refused and counted", test_udp_refused),
     ("Docker's resolver still answers under the rules", test_dns_still_answers),
     ("the deny sets hold SESSION_DENY_ADDRS and the deny file", test_deny_set),

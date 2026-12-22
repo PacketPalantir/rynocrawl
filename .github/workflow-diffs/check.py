@@ -3,11 +3,12 @@
 Forgejo runs .forgejo/workflows and GitHub runs .github/workflows, and every
 workflow is kept in both. Where they must differ (runner labels, git's
 username and safe.directory, the service job's source download, the token
-`camoufox fetch` gets on GitHub), the difference is recorded beside this file
-as <workflow>.diff: the lines a zero-context diff of the Forgejo copy against
-the GitHub copy shows, without its @@ lines, so a difference that only moves
-is no change. The gate fails when a copy changes in a way its record does not
-show: a change made to one copy and not the other.
+`camoufox fetch` gets on GitHub, which copy's change runs everything), the
+difference is recorded beside this file as <workflow>.diff: the lines a
+zero-context diff of the Forgejo copy against the GitHub copy shows, without
+its @@ lines, so a difference that only moves is no change. The gate fails
+when a copy changes in a way its record does not show: a change made to one
+copy and not the other.
 
     python3 .github/workflow-diffs/check.py           # check
     python3 .github/workflow-diffs/check.py --write   # record the copies as they are
@@ -41,6 +42,7 @@ HEADER = (
 # found in .forgejo/workflows too fails the check.
 GITHUB_ONLY = {
     "image.yml": "it builds the image on the runner's own Docker, and Forgejo's runner gives a job none",
+    "release.yml": "it publishes the release image to GitHub's registry, signed through GitHub's OIDC token",
 }
 
 

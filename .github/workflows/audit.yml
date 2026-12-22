@@ -59,7 +59,7 @@ jobs:
       - name: osv-scanner
         run: |
           set -euo pipefail
-          python3 -c 'import sys, urllib.request; urllib.request.urlretrieve(sys.argv[1], sys.argv[2])' \
+          python3 -I -c 'import sys, urllib.request; urllib.request.urlretrieve(sys.argv[1], sys.argv[2])' \
             "https://github.com/google/osv-scanner/releases/download/${OSV_VERSION}/osv-scanner_linux_amd64" /tmp/osv
           echo "${OSV_SHA256}  /tmp/osv" | sha256sum -c --quiet -
           chmod +x /tmp/osv

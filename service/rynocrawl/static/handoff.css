@@ -1,0 +1,604 @@
+/* What both of the handoff's pages share: the lockup's cream, ink and orange,
+   the header, the splash while the view opens, the end's card and the notes.
+   live.css and vnc.css add what each view's screen needs. */
+
+:root {
+  --bg: #f2ece0;
+  --raised: #fbf8f2;
+  --stage: #e3dbcb;
+  --ink: #141317;
+  --muted: #5f5950;
+  --line: #d4c9b6;
+  --accent: #ff6c2f;
+  --accent-ink: #141317;
+  --warn-bg: #ffe3a1;
+  --warn-ink: #4a3200;
+  --warn-line: #e3b143;
+  --insecure: #b3261e;
+  --toast-bg: #141317;
+  --toast-ink: #f2ece0;
+  --shadow: 0 18px 40px rgba(20, 19, 23, 0.14), 0 2px 6px rgba(20, 19, 23, 0.08);
+  --veil: rgba(227, 219, 203, 0.72);
+  color-scheme: light dark;
+}
+
+/* The dark lockup and mark carry the dark --bg as their own background. */
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #141317;
+    --raised: #1d1c21;
+    --stage: #0a090c;
+    --ink: #f2ece0;
+    --muted: #a69f93;
+    --line: #2f2d33;
+    --warn-bg: #3b2c06;
+    --warn-ink: #ffd778;
+    --warn-line: #7d5c12;
+    --insecure: #ff8a80;
+    --toast-bg: #f2ece0;
+    --toast-ink: #141317;
+    --shadow: 0 18px 40px rgba(0, 0, 0, 0.5), 0 2px 6px rgba(0, 0, 0, 0.4);
+    --veil: rgba(10, 9, 12, 0.72);
+  }
+}
+
+html,
+body {
+  height: 100%;
+}
+
+body {
+  display: flex;
+  flex-direction: column;
+  margin: 0;
+  font: 15px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif;
+  color: var(--ink);
+  background: var(--bg);
+  -webkit-font-smoothing: antialiased;
+}
+
+[hidden] {
+  display: none !important;
+}
+
+svg.icon {
+  width: 1em;
+  height: 1em;
+  flex: none;
+}
+
+/* -- the header ------------------------------------------------------------- */
+
+.bar {
+  display: flex;
+  gap: 0.75rem;
+  align-items: center;
+  padding: 0.55rem 0.9rem;
+  background: var(--bg);
+  border-bottom: 1px solid var(--line);
+}
+
+.mark,
+.mark img {
+  display: block;
+  flex: none;
+  width: 34px;
+  height: 34px;
+  border-radius: 7px;
+}
+
+/* The tab's scheme and host, read from its own address. */
+.where {
+  display: flex;
+  gap: 0.45rem;
+  align-items: center;
+  min-width: 0;
+  margin: 0;
+  padding: 0.32rem 0.7rem;
+  font: 600 0.92rem/1.3 ui-monospace, "SF Mono", Menlo, monospace;
+  background: var(--raised);
+  border: 1px solid var(--line);
+  border-radius: 8px;
+}
+
+.where .icon {
+  color: var(--muted);
+}
+
+.where span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.where .open-lock {
+  display: none;
+}
+
+.where.insecure {
+  color: var(--insecure);
+  border-color: var(--insecure);
+}
+
+.where.insecure .icon {
+  color: var(--insecure);
+}
+
+.where.insecure .lock {
+  display: none;
+}
+
+.where.insecure .open-lock {
+  display: block;
+}
+
+.spacer {
+  flex: 1;
+}
+
+.clock {
+  display: flex;
+  gap: 0.4rem;
+  align-items: center;
+  margin: 0;
+  padding: 0.3rem 0.7rem;
+  font-size: 0.86rem;
+  color: var(--muted);
+  white-space: nowrap;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  transition: background 0.2s, color 0.2s, border-color 0.2s;
+}
+
+.clock b {
+  font-weight: 650;
+  font-variant-numeric: tabular-nums;
+  color: var(--ink);
+}
+
+.clock.warn {
+  color: var(--warn-ink);
+  background: var(--warn-bg);
+  border-color: var(--warn-line);
+}
+
+.clock.warn b {
+  color: var(--warn-ink);
+}
+
+.hand-back {
+  display: flex;
+  flex: none;
+  gap: 0.45rem;
+  align-items: center;
+  padding: 0.5rem 1.05rem;
+  font: inherit;
+  font-weight: 700;
+  color: var(--accent-ink);
+  background: var(--accent);
+  border: 0;
+  border-radius: 9px;
+  box-shadow: 0 1px 0 rgba(20, 19, 23, 0.25);
+  cursor: pointer;
+}
+
+.hand-back:hover {
+  filter: brightness(1.06);
+}
+
+.hand-back:focus-visible {
+  outline: 2px solid var(--ink);
+  outline-offset: 2px;
+}
+
+.hand-back:disabled {
+  color: var(--muted);
+  background: var(--line);
+  box-shadow: none;
+  filter: none;
+  cursor: default;
+}
+
+.loading .clock,
+.ended .clock,
+.ended .bar .hand-back {
+  visibility: hidden;
+}
+
+/* A link that was never opened here: no page and no handoff, only the card. */
+.bare .where,
+.bare .clock,
+.bare .bar .hand-back {
+  display: none;
+}
+
+/* The agent's reason, and how the keys work. */
+.why {
+  display: flex;
+  gap: 0.6rem;
+  align-items: baseline;
+  padding: 0.45rem 0.9rem 0.5rem;
+  font-size: 0.9rem;
+  background: var(--bg);
+  border-bottom: 1px solid var(--line);
+}
+
+.label {
+  flex: none;
+  font-size: 0.72rem;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--muted);
+}
+
+.why q {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  quotes: "\201C" "\201D";
+}
+
+.why .hint {
+  margin-left: auto;
+  padding-left: 1rem;
+  white-space: nowrap;
+  color: var(--muted);
+}
+
+kbd {
+  padding: 0 0.3rem;
+  font: 600 0.8rem/1.4 system-ui, -apple-system, sans-serif;
+  background: var(--raised);
+  border: 1px solid var(--line);
+  border-bottom-width: 2px;
+  border-radius: 4px;
+}
+
+.mac-only {
+  display: none;
+}
+
+.mac .mac-only {
+  display: inline;
+}
+
+.loading .why,
+.ended .why,
+.bare .why {
+  display: none;
+}
+
+.warning {
+  display: none;
+  gap: 0.5rem;
+  align-items: center;
+  justify-content: center;
+  padding: 0.45rem 0.9rem;
+  font-size: 0.92rem;
+  font-weight: 600;
+  color: var(--warn-ink);
+  background: var(--warn-bg);
+  border-bottom: 1px solid var(--warn-line);
+}
+
+.idle-warn .warning {
+  display: flex;
+}
+
+/* -- the stage: the view's screen, and what covers it ------------------------ */
+
+.stage {
+  position: relative;
+  display: grid;
+  flex: 1;
+  place-items: center;
+  min-height: 0;
+  overflow: hidden;
+  background: var(--stage);
+}
+
+.loading #screen,
+.bare #screen {
+  opacity: 0;
+}
+
+.ended #screen {
+  opacity: 0.35;
+  filter: grayscale(0.7) blur(1px);
+  transition: opacity 0.3s, filter 0.3s;
+}
+
+.cover {
+  position: absolute;
+  inset: 0;
+  z-index: 2;
+  display: grid;
+  place-items: center;
+  padding: 1.5rem;
+  opacity: 0;
+  visibility: hidden;
+  transition: opacity 0.45s ease, visibility 0s linear 0.45s;
+}
+
+.cover.on {
+  opacity: 1;
+  visibility: visible;
+  transition: opacity 0.2s ease;
+}
+
+.cover.veiled {
+  background: var(--veil);
+  -webkit-backdrop-filter: blur(2px);
+  backdrop-filter: blur(2px);
+}
+
+.card {
+  box-sizing: border-box;
+  width: min(460px, 100%);
+  padding: 1.75rem 1.75rem 1.4rem;
+  text-align: center;
+  background: var(--bg);
+  border: 1px solid var(--line);
+  border-radius: 16px;
+  box-shadow: var(--shadow);
+}
+
+.lockup,
+.lockup img {
+  display: block;
+  width: 210px;
+  height: auto;
+  margin: -0.6rem auto 0.4rem;
+}
+
+.lockup img {
+  margin: 0;
+}
+
+.card h1,
+.card h2 {
+  margin: 0.3rem 0 0.25rem;
+  font-size: 1.3rem;
+  line-height: 1.25;
+  letter-spacing: -0.01em;
+}
+
+.card p {
+  margin: 0.35rem 0;
+}
+
+.on-site {
+  color: var(--muted);
+}
+
+.chip {
+  display: inline-block;
+  padding: 0.05rem 0.5rem;
+  font: 600 0.9rem/1.5 ui-monospace, "SF Mono", Menlo, monospace;
+  color: var(--ink);
+  background: var(--raised);
+  border: 1px solid var(--line);
+  border-radius: 6px;
+}
+
+.reason {
+  margin: 1rem 0 1.1rem;
+  padding: 0.65rem 0.9rem;
+  text-align: left;
+  overflow-wrap: anywhere;
+  background: var(--raised);
+  border: 1px solid var(--line);
+  border-left: 3px solid var(--accent);
+  border-radius: 8px;
+}
+
+.reason .label {
+  display: block;
+  margin-bottom: 0.15rem;
+  font-size: 0.7rem;
+}
+
+.fine {
+  margin-top: 1rem;
+  font-size: 0.8rem;
+  color: var(--muted);
+}
+
+/* The splash's steps. */
+.steps {
+  margin: 1rem 0 0;
+  padding: 0;
+  text-align: left;
+  list-style: none;
+}
+
+.steps li {
+  display: grid;
+  grid-template-columns: 22px 1fr auto;
+  gap: 0.6rem;
+  align-items: center;
+  padding: 0.3rem 0;
+  color: var(--muted);
+}
+
+.steps .dot {
+  box-sizing: border-box;
+  justify-self: center;
+  width: 18px;
+  height: 18px;
+  border: 2px solid var(--line);
+  border-radius: 50%;
+}
+
+.steps li.done {
+  color: var(--ink);
+}
+
+.steps li.done .dot {
+  display: grid;
+  place-items: center;
+  background: var(--accent);
+  border-color: var(--accent);
+}
+
+.steps li.done .dot::after {
+  width: 5px;
+  height: 9px;
+  margin-top: -2px;
+  content: "";
+  border: solid var(--accent-ink);
+  border-width: 0 2px 2px 0;
+  transform: rotate(45deg);
+}
+
+.steps li.now {
+  font-weight: 650;
+  color: var(--ink);
+}
+
+.steps li.now .dot {
+  border-top-color: var(--accent);
+  animation: spin 0.9s linear infinite;
+}
+
+.steps .eta {
+  font-size: 0.82rem;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+  color: var(--muted);
+}
+
+@keyframes spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+progress {
+  display: block;
+  width: 100%;
+  height: 5px;
+  margin-top: 0.9rem;
+  overflow: hidden;
+  background: var(--line);
+  border: 0;
+  border-radius: 99px;
+  -webkit-appearance: none;
+  appearance: none;
+}
+
+progress::-webkit-progress-bar {
+  background: var(--line);
+  border-radius: 99px;
+}
+
+progress::-webkit-progress-value {
+  background: var(--accent);
+  border-radius: 99px;
+  transition: width 0.5s linear;
+}
+
+progress::-moz-progress-bar {
+  background: var(--accent);
+  border-radius: 99px;
+}
+
+/* The end's card. */
+.big-icon {
+  display: grid;
+  place-items: center;
+  width: 54px;
+  height: 54px;
+  margin: 0.2rem auto 0.6rem;
+  color: var(--ink);
+  background: var(--raised);
+  border: 1px solid var(--line);
+  border-radius: 50%;
+}
+
+.big-icon svg {
+  display: none;
+  width: 26px;
+  height: 26px;
+}
+
+.big-icon[data-icon="done"] {
+  color: var(--accent-ink);
+  background: var(--accent);
+  border-color: var(--accent);
+}
+
+.big-icon[data-icon="done"] .i-done,
+.big-icon[data-icon="clock"] .i-clock,
+.big-icon[data-icon="back"] .i-back,
+.big-icon[data-icon="link"] .i-link {
+  display: block;
+}
+
+.end-lockup {
+  display: none;
+}
+
+.bare .end-lockup {
+  display: block;
+}
+
+.bare .big-icon {
+  display: none;
+}
+
+.actions {
+  display: flex;
+  gap: 0.5rem;
+  justify-content: center;
+  margin-top: 1rem;
+}
+
+/* A note, such as a key that is not passed on. */
+.toast {
+  position: absolute;
+  bottom: 1.1rem;
+  left: 50%;
+  z-index: 3;
+  max-width: min(560px, calc(100% - 2rem));
+  margin: 0;
+  padding: 0.5rem 0.9rem;
+  font-size: 0.9rem;
+  color: var(--toast-ink);
+  background: var(--toast-bg);
+  border-radius: 9px;
+  box-shadow: var(--shadow);
+  opacity: 0;
+  transform: translate(-50%, 6px);
+  transition: opacity 0.2s, transform 0.2s;
+  pointer-events: none;
+}
+
+.toast.on {
+  opacity: 1;
+  transform: translate(-50%, 0);
+}
+
+@media (max-width: 760px) {
+  .why .hint,
+  .clock .word {
+    display: none;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .steps li.now .dot {
+    border-color: var(--accent);
+    animation: none;
+  }
+
+  .cover,
+  .cover.on,
+  .toast,
+  .ended #screen,
+  progress::-webkit-progress-value {
+    transition: none;
+  }
+}

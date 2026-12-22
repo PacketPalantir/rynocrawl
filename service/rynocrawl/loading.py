@@ -1,5 +1,5 @@
-"""One page load and its outcome: input like a person's, waiting out a challenge,
-taking a PDF or a download, and rendering a scrape.
+"""One page load: how it is asked for (Load), input like a person's, waiting out a
+challenge, taking a download, and rendering a scrape.
 """
 
 import asyncio
@@ -9,16 +9,17 @@ import random
 import re
 import time
 from dataclasses import dataclass, field, replace
-from urllib.parse import urlsplit
 
 from playwright.async_api import TimeoutError as PlaywrightTimeout
 
 from . import urls
-from .base import log, megabytes, registrable_domain, whole, write_json
+from .base import log, megabytes, registrable_domain, whole, write_site_jar
 from .browser import CLOSE_S, MAX_PAGES, holder, pages
 from .pacing import Refused
-from .visible import TooLarge, page_html
 from .psl import is_suffix
+from .outcomes import wall_of
+from .reading import FILE_MAX_BYTES, TITLE_S, FileProblem, header_size, is_raw, raw_text, rendered, take_file
+from .screenshot import add_shot
 
 
 CHALLENGE_WAIT_MS = whole("CHALLENGE_WAIT_MS", 15000, 0, 3_600_000)
@@ -26,21 +27,6 @@ CHALLENGE_WAIT_MS = whole("CHALLENGE_WAIT_MS", 15000, 0, 3_600_000)
 
 # 0 skips the wait for the network to go quiet.
 SETTLE_MS = whole("SETTLE_MS", 3000, 0, 3_600_000)
-
-
-# The largest file (a PDF, a gzipped sitemap, a JSON or text response) the API
-# reads from a load.
-FILE_MAX_BYTES = whole("FILE_MAX_BYTES", 20 * 1024 * 1024, 0, 2**40)
-
-
-# The largest rendered page, as HTML, a load hands on.
-PAGE_MAX_BYTES = whole("PAGE_MAX_BYTES", 10 * 1024 * 1024, 0, 2**40)
-
-
-# Seconds one question to a page may take: its title, its HTML, a response's
-# body. A page whose script never yields answers none of them.
-TITLE_S = 5
-READ_S = 15
 
 
 # Seconds before a request's timeout runs out at which its work is stopped, so
@@ -66,20 +52,6 @@ SALVAGE_S = 0.5
 # each navigation step alone. Nothing stops a load by it now: it is kept for
 # LOAD_BASE_S.
 HARD_MARGIN_S = 45
-
-
-# The tallest full-page screenshot, in pixels. A taller page is cut at it.
-# Firefox takes none taller than 32767.
-SCREENSHOT_MAX_HEIGHT = whole("SCREENSHOT_MAX_HEIGHT", 16000, 1, 32767)
-
-
-# The largest screenshot a scrape returns, as JPEG. A larger one is left out.
-SCREENSHOT_MAX_BYTES = whole("SCREENSHOT_MAX_BYTES", 10 * 1024 * 1024, 1, 2**40)
-
-
-# Seconds a screenshot may take, within its request's deadline. GET / reports it
-# as shotS.
-SHOT_S = 20
 
 
 # What a load took besides its navigation steps and its waitFor while timeout
@@ -129,6 +101,11 @@ class LoadFailed(Exception):
         self.navigations = navigations
 
 
+class NoBrowser(RuntimeError):
+    """A load that never had a browser: its wait for one ran out of time, or the launch
+    failed. No request was made, so the site saw nothing."""
+
+
 @dataclass(frozen=True)
 class Shot:
     """A screenshot a scrape asked for: the whole page or the window, its JPEG
@@ -146,7 +123,9 @@ class Load:
     Times are in milliseconds. timeout is the whole request's: deadline is the
     monotonic time it runs out, less the reply's margin, and render() counts it
     from the load's start when the caller set none. capped says the deadline
-    is the end of the crawl the load is part of, which came first. jar is the
+    is the end of the crawl the load is part of, which came first. started is
+    when a scrape's request arrived, a monotonic time, when work before the load
+    came out of its timeout (the json format's schema check). jar is the
     site's cookie file, kept across loads;
     proxy the port of the Guard the load goes through. files is the API's: XML
     stays raw, a PDF or a download comes back as bytes. The visitor wanders and
@@ -160,6 +139,7 @@ class Load:
     timeout: int = 30000
     deadline: float | None = None
     capped: bool = False
+    started: float | None = None
     wait_after_load: int = 0
     jar: str | None = None
     proxy: int | None = None
@@ -222,15 +202,6 @@ async def title_of(page):
         return ""
 
 
-async def within(reading, what):
-    """What reading returns, given READ_S to return it."""
-    try:
-        return await asyncio.wait_for(reading, READ_S)
-    except TimeoutError:
-        # Worded as Playwright words its own, so UNREACHABLE maps it to a 504.
-        raise RuntimeError("Timeout %dms exceeded while reading %s" % (READ_S * 1000, what)) from None
-
-
 def challenged(response, title):
     status = response.status if response is not None else None
     return status in CHALLENGE_STATUS or bool(CHALLENGE_TITLE.search(title or ""))
@@ -264,142 +235,6 @@ async def wait_out(page, doc_of, human, spare=None):
         with contextlib.suppress(Exception):
             await page.wait_for_load_state("networkidle", timeout=settle)
     return began
-
-
-# Signs that a bot-wall vendor fronts a page: (vendor, response headers, cookie
-# name prefixes, frame hosts). Names only, never a value. What the outcome log
-# calls the wall is a guess from these, and nothing acts on it.
-WALL_SIGNS = (
-    ("cloudflare", ("cf-ray", "cf-mitigated"), ("__cf_bm", "cf_clearance"), ("challenges.cloudflare.com",)),
-    ("akamai", (), ("_abck", "bm_sz", "ak_bmsc"), ()),
-    ("datadome", ("x-datadome",), ("datadome",), ("captcha-delivery.com",)),
-    ("human", (), ("_px",), ("px-cloud.net", "px-cdn.net", "perimeterx.net")),
-    ("imperva", ("x-iinfo",), ("incap_ses_", "visid_incap_"), ()),
-    ("kasada", ("x-kpsdk-ct",), (), ()),
-    ("aws-waf", ("x-amzn-waf-action",), ("aws-waf-token",), ()),
-)
-
-
-def on_host(host, suffix):
-    return host == suffix or host.endswith("." + suffix)
-
-
-async def wall_of(page, doc):
-    """The vendors whose signs the page carries, joined with "+", or "-" for none."""
-    try:
-        headers = set((await doc.all_headers()).keys()) if doc is not None else set()
-        cookies = [c["name"] for c in await page.context.cookies([page.url])]
-        frames = [(urlsplit(f.url).hostname or "").lower() for f in page.frames]
-    except Exception:  # a page that closed or navigated away leaves no signs to read
-        return "-"
-    found = [
-        vendor
-        for vendor, names, prefixes, hosts in WALL_SIGNS
-        if headers & set(names)
-        or any(c.startswith(p) for c in cookies for p in prefixes)
-        or any(on_host(f, h) for f in frames for h in hosts)
-    ]
-    return "+".join(found) or "-"
-
-
-def judged(result):
-    """passed, cleared or walled, from a loaded page's result."""
-    if result.get("blocked"):
-        return "walled"
-    return "cleared" if result.get("challenged") else "passed"
-
-
-def failed_as(text):
-    """timeout or error, for a load that raised text."""
-    return "timeout" if "imeout" in text or "TIMEOUT" in text else "error"
-
-
-def token(text):
-    """text as one logfmt-safe word: "10.0.0.5 (mcp) unattended" becomes 10.0.0.5/mcp/unattended,
-    and "10.0.0.5 (-)", a body that named no origin, 10.0.0.5."""
-    words = (re.sub(r"[^\w.@:+-]", "", w) for w in str(text or "").split())
-    return "/".join(w for w in words if w and w != "-")[:100] or "-"
-
-
-def log_outcome(site, via, caller, ms, seen):
-    """One line per page load, for counting outcomes by site in Loki.
-
-    seen is a loaded page's result, with "blocked", "challenged", "status" and
-    "wall", which judged() makes passed, cleared (a challenge that cleared
-    within the wait) or walled (still a challenge after it). For a load that
-    reached no page it is the word: a refusal's kind, such as cooling (refused
-    while the site is left alone after a block), timeout, error, or cancelled
-    (stopped from outside: its caller hung up, or its crawl or map ran out of
-    time). The line carries the registrable domain only: no path, query or
-    page text.
-    """
-    if isinstance(seen, str):
-        result, status, wall = seen, None, "-"
-    else:
-        result, status, wall = judged(seen), seen.get("status"), seen.get("wall")
-    log.info(
-        "outcome site=%s result=%s wall=%s status=%s via=%s caller=%s ms=%d",
-        token(site),
-        result,
-        wall or "-",
-        "-" if status is None else status,
-        via,
-        token(caller),
-        ms,
-    )
-
-
-class FileProblem(Exception):
-    """A file the API cannot read: too large, encrypted, broken, or not a PDF. Answered 422."""
-
-
-def header_size(headers):
-    try:
-        return int(headers.get("content-length") or 0)
-    except ValueError:
-        return 0
-
-
-async def wire_size(doc):
-    """The bytes of a response's body as they crossed the network, by the browser's
-    count, or 0 when it cannot say. A response with no Content-Length has no
-    other size before it is read.
-
-    A compressed body is counted compressed. Playwright hands a body over whole
-    and unpacked, with no way to read part of one, so a compressed body is
-    measured only once it is in memory. What bounds that is the Guard's
-    LOAD_MAX_BYTES on the connection and the container's memory."""
-    try:
-        sizes = await asyncio.wait_for(doc.request.sizes(), TITLE_S)
-        return int(sizes.get("responseBodySize") or 0)
-    except Exception:  # a response that never finished has no count
-        return 0
-
-
-async def take_file(doc):
-    """A PDF the browser showed in its viewer: the main response's own bytes, so no second request."""
-    if doc is None:
-        return None
-    headers = await doc.all_headers()
-    ctype = headers.get("content-type") or ""
-    if "application/pdf" not in ctype.lower():
-        return None
-    size = header_size(headers) or await wire_size(doc)
-    if size > FILE_MAX_BYTES:
-        raise FileProblem(
-            "the PDF is %s; this service reads files up to %s" % (megabytes(size), megabytes(FILE_MAX_BYTES))
-        )
-    body = await within(doc.body(), "the PDF")
-    if len(body) > FILE_MAX_BYTES:
-        raise FileProblem("the PDF is over %s" % megabytes(FILE_MAX_BYTES))
-    return {
-        "content": "",
-        "body": body,
-        "url": doc.url,
-        "status": doc.status,
-        "contentType": ctype,
-        "blocked": False,
-    }
 
 
 async def take_download(doc, downloads, how):
@@ -519,7 +354,7 @@ async def salvage(exc, seen, url, how):
     if "Download is starting" in str(exc):
         return await take_download(seen.doc, seen.downloads, how)
     try:
-        found = await take_file(seen.doc)
+        found = await take_file(seen.doc, seen.page)
     except FileProblem:
         raise
     except Exception:  # no bytes to read; the load's own error stands
@@ -527,36 +362,6 @@ async def salvage(exc, seen, url, how):
     if found is not None:
         return found
     raise LoadFailed(exc, seen.navigations or [url]) from exc
-
-
-async def raw_text(doc, headers):
-    """A JSON or text response's own text, within FILE_MAX_BYTES."""
-    over = "the response is %s; this service reads text up to " + megabytes(FILE_MAX_BYTES)
-    size = header_size(headers) or await wire_size(doc)
-    if size > FILE_MAX_BYTES:
-        raise FileProblem(over % megabytes(size))
-    body = await within(doc.body(), "the response")
-    if len(body) > FILE_MAX_BYTES:
-        raise FileProblem(over % megabytes(len(body)))
-    return body.decode("utf-8", "replace")
-
-
-async def rendered(page):
-    """The page's HTML, within PAGE_MAX_BYTES. The page says how large its HTML is
-    before any of it is read, and one over the limit is refused unread."""
-    over = "the page is %s of HTML; this service reads pages up to " + megabytes(PAGE_MAX_BYTES)
-    try:
-        content = await within(page_html(page, PAGE_MAX_BYTES), "the page")
-    except TooLarge as exc:
-        raise FileProblem(over % megabytes(exc.size)) from None
-    # What did cross is measured here as well.
-    # A character is at most four bytes, so most pages are never encoded to be measured.
-    size = len(content)
-    if size <= PAGE_MAX_BYTES < size * 4:
-        size = len(content.encode("utf-8", "replace"))
-    if size > PAGE_MAX_BYTES:
-        raise FileProblem(over % megabytes(size))
-    return content
 
 
 async def outcome(page, doc, files, began=False):
@@ -574,7 +379,7 @@ async def outcome(page, doc, files, began=False):
         content_type = headers.get("content-type")
         lowered = (content_type or "").lower()
         if "application/json" in lowered or "text/plain" in lowered or (files and is_raw(lowered)):
-            content = await raw_text(doc, headers)
+            content = await raw_text(doc, headers, page)
             landed = doc.url
     if content is None:
         content = await rendered(page)
@@ -587,92 +392,6 @@ async def outcome(page, doc, files, began=False):
         "challenged": began,
         "wall": wall,
     }
-
-
-def pixels(v, fallback):
-    """v, a size the page reported, as whole pixels when it is a number of at least 1,
-    else fallback."""
-    if isinstance(v, (int, float)) and not isinstance(v, bool) and v >= 1:
-        return int(min(v, 10**7))
-    return fallback
-
-
-PAGE_HEIGHT = (
-    "Math.max(document.documentElement ? document.documentElement.scrollHeight : 0,"
-    " document.body ? document.body.scrollHeight : 0)"
-)
-
-
-async def take_shot(page, shot, notes):
-    """photograph()'s JPEG, each change to what was asked for added to notes."""
-    if shot.viewport:
-        window = page.viewport_size or {}
-        here = (pixels(window.get("width"), 1280), pixels(window.get("height"), 720))
-        screen = await page.evaluate("[screen.width, screen.height]")
-        if not isinstance(screen, list) or len(screen) != 2:
-            screen = here  # a screen it cannot read is taken to be the window
-        fit = tuple(
-            min(asked, pixels(seen, now))
-            for asked, seen, now in zip(shot.viewport, screen, here, strict=True)
-        )
-        if fit != shot.viewport:
-            notes.append(
-                "the screenshot is %dx%d: the viewport asked for, %dx%d, is larger than the "
-                "browser's screen" % (*fit, *shot.viewport)
-            )
-        await page.set_viewport_size({"width": fit[0], "height": fit[1]})
-    await page.evaluate("window.scrollTo({top: 0, left: 0, behavior: 'instant'})")
-    clip = None
-    if shot.full_page:
-        width = pixels((page.viewport_size or {}).get("width"), 1280)
-        tall = pixels(await page.evaluate(PAGE_HEIGHT), 1)
-        height = min(tall, SCREENSHOT_MAX_HEIGHT)
-        if tall > height:
-            notes.append(
-                "the full-page screenshot was cut at %d of the page's %d pixels, this service's limit"
-                % (height, tall)
-            )
-        clip = {"x": 0, "y": 0, "width": width, "height": height}
-    return await page.screenshot(
-        type="jpeg", quality=shot.quality, full_page=shot.full_page, clip=clip, timeout=SHOT_S * 1000
-    )
-
-
-async def photograph(page, shot):
-    """(A JPEG of the loaded page as shot asks, or None; what the caller is told of it).
-
-    Called once the page has been read and its jar saved, so a resize the page's
-    scripts can see changes neither. A viewport larger than the identity's
-    screen is shrunk to the screen: a window larger than its screen is a sign of
-    automation, and a site could report it against the shared identity. A full
-    page is cut at the window's width and at SCREENSHOT_MAX_HEIGHT.
-    """
-    notes: list[str] = []
-    try:
-        data = await asyncio.wait_for(take_shot(page, shot, notes), SHOT_S)
-    except TimeoutError:
-        log.info("screenshot took longer than %ds", SHOT_S)
-        return None, notes + ["no screenshot: the browser took longer than %d s" % SHOT_S]
-    except Exception as exc:  # a page that closed or navigated away has nothing to show
-        log.info("screenshot failed: %s", type(exc).__name__)
-        return None, notes + ["no screenshot: the browser could not take one"]
-    if len(data) > SCREENSHOT_MAX_BYTES:
-        return None, notes + [
-            "no screenshot: it was %s as JPEG, and this service returns up to %s"
-            % (megabytes(len(data)), megabytes(SCREENSHOT_MAX_BYTES))
-        ]
-    return data, notes
-
-
-async def add_shot(page, result, shot):
-    """Put in result the screenshot shot asks for, when it asks for one, as
-    "screenshot", and what the caller is told of it as "shotNotes". A file has none."""
-    if shot is None:
-        return
-    if result.get("body") is not None:
-        result["shotNotes"] = ["no screenshot: the response was a file"]
-        return
-    result["screenshot"], result["shotNotes"] = await photograph(page, shot)
 
 
 async def load(page, url, how):
@@ -702,7 +421,7 @@ async def load(page, url, how):
     if seen.doc is None:
         seen.doc = first
     if how.files:
-        found = await take_file(seen.doc)
+        found = await take_file(seen.doc, page)
         if found is not None:
             return found
     began = await wait_out(page, seen.current, how.humanlike, lambda: how.spare)
@@ -790,7 +509,7 @@ async def visit(browser, url, how):
         if how.jar:
             if not result["blocked"]:
                 # In a thread: a jar can be large, and writing it must not hold the loop.
-                await asyncio.to_thread(write_json, how.jar, await context.storage_state())
+                await asyncio.to_thread(write_site_jar, how.jar, await context.storage_state())
             elif how.judge and os.path.exists(how.jar):
                 os.remove(how.jar)
         await add_shot(page, result, how.shot)
@@ -840,7 +559,8 @@ async def render(url, how, deadline=None):
 
     With a deadline (a monotonic time), a load that cannot have a page slot by
     then is refused as busy, so it never waits without bound holding its site's
-    turn.
+    turn. A load that gets no browser in its time, or whose launch fails, raises
+    NoBrowser, in the words of its timeout or of the launch's failure.
 
     With a jar, the context starts from the site's saved cookies and storage and
     saves them back afterwards. A blocked page saves nothing, and discards the
@@ -876,7 +596,9 @@ async def render(url, how, deadline=None):
         try:
             browser = await asyncio.wait_for(holder.begin(), max(how.left, 0.001))
         except TimeoutError:
-            raise out_of_time(how, "waiting for the browser") from None
+            raise NoBrowser(str(out_of_time(how, "waiting for the browser"))) from None
+        except Exception as exc:
+            raise NoBrowser(str(exc)) from exc
     except BaseException:
         pages.release()
         raise
@@ -894,12 +616,3 @@ async def render(url, how, deadline=None):
         log.warning("load of %s stopped at its timeout of %dms", registrable_domain(url), how.timeout)
         raise out_of_time(how, "loading: the load was stopped")
     return task.result()
-
-
-def is_raw(ctype):
-    """A response passed through as text: JSON, plain text, XML and feeds, not XHTML."""
-    lowered = (ctype or "").lower()
-    return "xhtml" not in lowered and any(
-        t in lowered
-        for t in ("application/json", "text/plain", "application/xml", "text/xml", "+xml", "+json")
-    )

@@ -36,7 +36,7 @@ harness.load_service(
 )
 
 import rynocrawl
-from rynocrawl import api, gate, guard, injection, loading, pacing
+from rynocrawl import api, callers, gate, guard, injection, pacing, screenshot
 
 import pypdf
 from aiohttp import web
@@ -671,12 +671,12 @@ async def t_screenshot(http, fx):
     expect(set(d) == {"screenshot", "metadata"}, "only the screenshot was asked for: %s" % list(d))
     full = jpeg_size(jpeg_of(d, "the full page"))
     expect(full[0] == width and full[1] >= 6000, "the full page is %dx%d" % full)
-    old = loading.SCREENSHOT_MAX_HEIGHT
-    loading.SCREENSHOT_MAX_HEIGHT = 2000
+    old = screenshot.SCREENSHOT_MAX_HEIGHT
+    screenshot.SCREENSHOT_MAX_HEIGHT = 2000
     try:
         d = await scrape(http, site("/tall"), formats=["screenshot@fullPage"])
     finally:
-        loading.SCREENSHOT_MAX_HEIGHT = old
+        screenshot.SCREENSHOT_MAX_HEIGHT = old
     cut = jpeg_size(jpeg_of(d, "the cut full page"))
     expect(cut == (width, 2000), "the cut full page is %dx%d" % cut)
     expect("cut at 2000 of the page's" in d.get("warning", ""), "the cut did not warn: %s" % d)
@@ -704,12 +704,12 @@ async def t_screenshot_limits(http, fx):
     high = jpeg_of(await scrape(http, site("/tall"), formats=[{"type": "screenshot", "quality": 95}]), "q95")
     expect(len(low) < len(high), "quality 5 is %d bytes and 95 is %d" % (len(low), len(high)))
 
-    old = loading.SCREENSHOT_MAX_BYTES
-    loading.SCREENSHOT_MAX_BYTES = 1000
+    old = screenshot.SCREENSHOT_MAX_BYTES
+    screenshot.SCREENSHOT_MAX_BYTES = 1000
     try:
         d = await scrape(http, site("/article"), formats=["markdown", "screenshot"])
     finally:
-        loading.SCREENSHOT_MAX_BYTES = old
+        screenshot.SCREENSHOT_MAX_BYTES = old
     expect(
         d["screenshot"] == "" and "no screenshot: it was" in d.get("warning", "") and d["markdown"],
         "a screenshot over its byte cap: %s" % {k: d.get(k) for k in ("screenshot", "warning")},
@@ -720,17 +720,17 @@ async def t_screenshot_limits(http, fx):
         "a PDF's screenshot: %s" % {k: d.get(k) for k in ("screenshot", "warning")},
     )
 
-    api.UNATTENDED_CALLERS = guard.networks("127.0.0.1/32")
+    callers.UNATTENDED_CALLERS = guard.networks("127.0.0.1/32")
     try:
         b = await scrape(http, site("/article"), want=403, formats=["markdown", "screenshot"])
         d = await scrape(http, site("/article"), formats=["markdown"])
     finally:
-        api.UNATTENDED_CALLERS = []
+        callers.UNATTENDED_CALLERS = []
     expect(b.get("code") == "SCREENSHOT_REFUSED", "an unattended caller's screenshot: %s" % b)
     expect("screenshot" not in d, "an unattended caller's markdown carried a screenshot: %s" % list(d))
     async with http.get(harness.API + "/") as r:
         limits = (await r.json())["limits"]
-    expect(limits.get("shotS") == loading.SHOT_S, "GET / limits lack shotS: %s" % limits)
+    expect(limits.get("shotS") == screenshot.SHOT_S, "GET / limits lack shotS: %s" % limits)
 
 
 async def t_refusal_lines(http, fx):
@@ -745,13 +745,13 @@ async def t_refusal_lines(http, fx):
     log = harness.service_log()
     catch = Catch()
     log.addHandler(catch)
-    api.UNATTENDED_CALLERS = guard.networks("127.0.0.1/32")
+    callers.UNATTENDED_CALLERS = guard.networks("127.0.0.1/32")
     try:
         # Twice in a row from one caller: one line, so a caller in a loop cannot fill the log.
         for _ in range(2):
             b = await scrape(http, site("/article"), want=403, formats=["screenshot"])
             expect(b.get("code") == "SCREENSHOT_REFUSED", "an unattended caller's screenshot: %s" % b)
-        api.UNATTENDED_CALLERS = []
+        callers.UNATTENDED_CALLERS = []
         # A body error whose reply quotes what the caller sent.
         st, b = await post(http, "/v2/crawl", {"url": site("/article"), "includePaths": ["(s3cret"]})
         expect(st == 400 and "s3cret" in json.dumps(b), "a bad crawl pattern: %s %s" % (st, b))
@@ -763,7 +763,7 @@ async def t_refusal_lines(http, fx):
         expect(st == 429, "the limiter's 429: %s %s" % (st, b))
     finally:
         SEARX["mode"] = "ok"
-        api.UNATTENDED_CALLERS = []
+        callers.UNATTENDED_CALLERS = []
         log.removeHandler(catch)
     shots = [line for line in lines if "SCREENSHOT_REFUSED" in line]
     expect(
@@ -794,7 +794,8 @@ async def t_refusal_memory(http, fx):
             lines.append(record.getMessage())
 
     def refuse(key):
-        request = types.SimpleNamespace(method="POST", path="/v2/scrape", remote="192.0.2.1")
+        path = types.SimpleNamespace(raw_path="/v2/scrape")
+        request = types.SimpleNamespace(method="POST", rel_url=path, remote="192.0.2.1")
         gate.note(request, gate.ApiError(403, "refused", code="HOST_REFUSED"), key=key)
 
     log = harness.service_log()
@@ -894,14 +895,14 @@ async def t_injection(http, fx):
     for want in want_keep:
         expect(want in md, "markdown lacks %r:\n%s" % (want, md))
 
-    api.UNATTENDED_CALLERS = guard.networks("127.0.0.1/32")
+    callers.UNATTENDED_CALLERS = guard.networks("127.0.0.1/32")
     try:
         d = await scrape(http, site("/inject"), formats=["markdown", "html", "rawHtml"])
         p = await scrape(http, site("/inject.pdf"))
         SEARX["mode"] = "inject"
         st, s = await post(http, "/v2/search", {"query": "x"})
     finally:
-        api.UNATTENDED_CALLERS = []
+        callers.UNATTENDED_CALLERS = []
         SEARX["mode"] = "ok"
     inj, md, html_out = d["metadata"].get("injection") or {}, d["markdown"], d["html"]
     for gone in (

@@ -7,7 +7,7 @@ API of its own.
 
 | Request | What it does |
 |---|---|
-| `POST /v2/scrape` | Loads one page, and returns it as Markdown, HTML, raw HTML, links or a screenshot |
+| `POST /v2/scrape` | Loads one page, and returns it as Markdown, HTML, raw HTML, links or a screenshot, or as what a model makes of it |
 | `POST /v2/search` | Searches the web through SearXNG, when `SEARXNG_URL` is set |
 | `POST /v2/map` | Lists a site's pages from its sitemaps, or from the links on its start page |
 | `POST /v2/crawl` | Loads several pages of one site, and returns them together |
@@ -57,7 +57,12 @@ Every request needs:
 - no `Origin` header
 - `Content-Type: application/json` on every POST, with or without a charset
 
-rynocrawl's MCP client sends all three. The refusals are listed
+With `API_KEYS` set, every request but `GET /` and `HEAD /` also needs a key
+in `API_KEYS`, as `Authorization: Bearer <key>`.
+[Configuration](configuration.md#api-keys) says how to make one.
+
+rynocrawl's MCP client sends all of these. It sends the key when
+`RYNOCRAWL_API_KEY_FILE` names one. The refusals are listed
 [below](#refusals).
 
 A POST's body is one JSON object of at most 1 MB. A larger body answers 413.
@@ -85,7 +90,7 @@ asks for.
 | Field | Default | What rynocrawl does with it |
 |---|---|---|
 | `url` | required | The page to load: `http` or `https`, a host that is a dotted name or an IP address, at most 8192 characters |
-| `formats` | `["markdown"]` | What to return: any of `markdown`, `html`, `rawHtml`, `links` and `screenshot`, each a name or `{"type": <name>}` |
+| `formats` | `["markdown"]` | What to return: any of `markdown`, `html`, `rawHtml`, `links`, `screenshot`, `json` and `summary`, each a name or `{"type": <name>}`. `json` is an object, as [json and summary](#json-and-summary) describes |
 | `onlyMainContent` | `true` | Keeps the page's main content. `false` keeps the whole page |
 | `includeTags` | none | Up to 50 CSS selectors. Only the elements they match are kept |
 | `excludeTags` | none | Up to 50 CSS selectors. The elements they match are dropped |
@@ -101,23 +106,83 @@ something to say.
 | Key | What it holds |
 |---|---|
 | `markdown` | The kept part of the page, as Markdown |
-| `html` | The kept part as cleaned HTML: scripts, styles, frames and text no reader can see are removed, and links are absolute |
+| `html` | The kept part as cleaned HTML: scripts, event handlers, styles, frames and text no reader can see are removed, and links are absolute |
 | `rawHtml` | The rendered page, as the browser holds it after the load |
 | `links` | Every link on the whole page: absolute, `http` or `https`, without its fragment, each once |
 | `screenshot` | A `data:image/jpeg;base64,` URL that holds the image, as [Screenshots](#screenshots) describes |
+| `json` | What the model made of the page: an object that matches the schema, or that the prompt shaped |
+| `summary` | A few sentences on the page, by the model |
 | `metadata` | What the page says about itself, and what the load found, below |
 | `warning` | Notes on the answer, joined by `; ` |
 
 `links` lists the whole page whatever `onlyMainContent`, `includeTags` and
 `excludeTags` keep. An image held in a `data:` URL is left out of `markdown`
-and `html`.
+and `html`. A link, area, form or button whose address has the scheme
+`javascript:`, `data:` or `vbscript:` loses that address. The scheme is read
+as a browser reads it, with tabs and newlines dropped.
 
-By default, rynocrawl keeps only the page's `main` element or its single
-`article`, and the whole body when it has neither. Menus, sidebars, dialogs,
-footers, small forms and cookie banners are dropped. Send
-`"onlyMainContent": false` to get the whole page. `excludeTags` drops its
+By default, rynocrawl keeps only the page's main content. It takes the first
+of these that the page has:
+
+1. its `main` element, else an element with `role="main"`
+2. its single `article`, or the first of several when that one holds four
+   times the text of any other
+3. a container whose class or id names it as the content, such as
+   `entry-content` or `article-body`
+4. the whole body
+
+A candidate too small to be the content is passed over. So is one that is
+too small once its cookie banner, menus and the like are dropped, and the
+whole body is kept. A `main` that holds several articles is a feed. One that
+is not a feed wins over it.
+
+The names come in three kinds, tried in turn: an article's body, such as
+`entry-content`, then a story's, such as `story-body`, then the page's
+content, such as `content-main`. A named container must hold four times the
+text of any other with the same kind of name. Several alike in size are a
+listing's entries. The whole body is then kept. When a container of a later
+kind holds four times the text of the one picked, the next kind is tried. A
+named container keeps the page's first `h1` with it.
+
+Menus, sidebars, dialogs, footers, small forms and cookie banners are dropped
+from what is kept. So are blocks whose class or id names page furniture:
+share bars, related stories, newsletters, bylines, tags, ads, teasers and
+comment sections. A span or paragraph inside a paragraph, or a span with
+text beside it, is part of a sentence and stays, whatever its name.
+
+Divs and lists made mostly of links go too, as a list of other stories does.
+A short one is under 100 characters, or under 300 when it is the last of its
+siblings. These go:
+
+- a short one whose links hold over 80 percent of its text, or have no text
+  at all
+- a short one with two or more links, over 80 percent of them under ten
+  characters, that hold over half of its text
+- a short div with three or more children and a link, when it holds no
+  paragraph
+- one whose single link is over 100 characters and holds over 90 percent of
+  its text
+- a longer one with more than four links, averaging under 100 characters,
+  that hold over 90 percent of its text, unless each link stands alone in a
+  paragraph of its own
+
+A div or list that holds an image and one link, or an image and links with no
+text, stays: a linked figure, its caption, a gallery. A paragraph is not
+tested for its links. A block that holds the `h1`, a single article or half
+the text stays.
+
+The named blocks and the blocks of links go in passes: the furniture names,
+the comment sections, then the link test twice. A pass drops nothing when it
+would leave less than a seventh of the text the main content held before the
+first. The names and the link-density test come from
+[Trafilatura](https://github.com/adbar/trafilatura).
+
+Send `"onlyMainContent": false` to get the whole page. `excludeTags` drops its
 elements first. With `includeTags`, the elements it matches are the kept
-part, and `onlyMainContent` drops menus and the like from inside them.
+part, whatever they are: a `nav`, a `footer` or the `body` itself.
+`onlyMainContent` drops menus and the like from inside them. The furniture
+names and the link test apply to the main content rynocrawl picks,
+never to the elements `includeTags` names.
 
 ### Metadata
 
@@ -131,7 +196,7 @@ part, and `onlyMainContent` drops menus and the like from inside them.
 | `statusCode` | The status of the last main-frame document |
 | `contentType` | The response's `Content-Type` |
 | `error` | Why, when `statusCode` is not 200, such as `Not Found` |
-| `injection` | The prompt-injection rules the page tripped, as [Prompt-injection screening](#prompt-injection-screening) describes |
+| `injection` | The prompt-injection rules the page and a model's output tripped, as [Prompt-injection screening](#prompt-injection-screening) describes |
 
 Every `<meta>` with a `name`, `property` or `itemprop` adds its `content`
 under that name, and a name that repeats holds a list. These are copied under
@@ -153,7 +218,11 @@ status answers HTTP 200: `statusCode` and `error` say what the site answered.
   the PDF has them. A PDF with no text layer, such as a scan, comes back empty
   with a warning.
 - A JSON, plain-text, XML or feed response comes back as its own text, in
-  `markdown`, `html` and `rawHtml`. `links` is empty.
+  `markdown`, `html` and `rawHtml`. `links` is empty. The text is decoded by
+  the charset its `Content-Type` names, with a latin-1 or ASCII name read as
+  windows-1252, as a browser reads it. A response that names no charset, or
+  one that is no web encoding, is read as UTF-8. The encoding in an XML
+  declaration is not read.
 - A download that is not a PDF is a 422 `FILE_UNREADABLE`, and so is a PDF
   that is encrypted, broken, or takes longer than `PDF_MAX_S` to read.
 - A page may bring at most `PAGE_MAX_BYTES` of HTML, and a file at most
@@ -216,6 +285,98 @@ page.
 - A screenshot comes out of the request's `timeout`, and has 20 seconds at
   most. `GET /` reports that as `limits.shotS`.
 
+### json and summary
+
+A scrape can ask a model for the page's data, as `json`, or for a few
+sentences on it, as `summary`. The model is the operator's: an
+OpenAI-compatible API at `EXTRACT_URL`, such as llama-server, Ollama or a
+cloud provider. Without `EXTRACT_URL`, each format is a 400 that names it.
+[Configuration](configuration.md#the-json-and-summary-formats) gives the
+settings.
+
+```json
+{"url": "https://example.com/kettle", "formats": [
+  {"type": "json", "prompt": "The kettle's name and price.", "schema": {
+    "type": "object",
+    "properties": {"name": {"type": "string"}, "price": {"type": "number"}},
+    "required": ["name", "price"],
+    "additionalProperties": false}},
+  "summary"]}
+```
+
+| Format | Takes | Returns |
+|---|---|---|
+| `json` | `{"type": "json", "schema": {...}, "prompt": "..."}`, with a schema, a prompt or both | `data.json`, the model's JSON |
+| `summary` | `"summary"` or `{"type": "summary"}` | `data.summary`, a string |
+
+The json format's rules:
+
+- It needs a `schema`, a `prompt` or both. A prompt has at most 10,000
+  characters.
+- A schema is a JSON object of at most 64 KB as JSON. It holds no `NaN` or
+  `Infinity`. It must be valid JSON Schema by the draft its `$schema` names,
+  2020-12 when it names none. A `pattern` must compile.
+- Every `$ref` in a schema starts with `#` and points inside it, such as
+  `#/$defs/item`. A `$ref` to anything else is a 400. The service fetches no
+  schema from anywhere.
+- A `$ref` key in the data under `const`, `enum`, `default` or `examples`
+  counts too. A `#` pointer can make that data a schema.
+- A request may name one json format. `checkPromptInjection` is refused as an
+  unknown key: the screening below always runs.
+
+Each format is one call to the model. `json` with `summary` is two calls, in
+the order asked. A scrape returns only the formats it asks for: `json` alone
+comes back without `markdown`. The formats are offered on `/v2/scrape` alone.
+Crawl's `scrapeOptions` refuses them, since a crawl would make a model call per
+page.
+
+What the model is given:
+
+- A fixed system message, and one user message. That message holds the
+  caller's prompt, or a fixed instruction for `summary` or for a schema alone,
+  then the page.
+- The page's Markdown as an unattended caller gets it, whoever asked: what
+  trips a prompt-injection rule is cut first. The model reads with nobody
+  watching.
+- At most `EXTRACT_MAX_CHARS` of it, cut at the end of a line. The `warning`
+  then says how much the model was given.
+- The page inside a block that opens and closes with a marker drawn at random
+  for each call. A page cannot close the block, since it cannot know the
+  marker. The system message says the block is data.
+- With a schema, `response_format` asks for that schema with `strict` off.
+  A provider that enforces strict mode refuses a schema that leaves out
+  `"additionalProperties": false` or any property from `required`, and the
+  reply is checked against the schema here. With a prompt alone it asks for a
+  JSON object. `summary` asks, in strict mode, for an object whose one key,
+  `summary`, is a string. `temperature` is 0.
+- No tools. A tool call in the model's reply is ignored.
+
+The reply must be JSON and match its schema. `NaN`, `Infinity` and a number
+too large for a 64-bit float are not JSON. Every string and every key in it
+is then scanned with the page's prompt-injection rules, as
+[Prompt-injection screening](#prompt-injection-screening) describes.
+
+One call runs at a time. The next waits its turn. The calls come out of the
+request's `timeout`, as the schema's check and the load do. Each has `EXTRACT_TIMEOUT_S` at most.
+Give a scrape that asks for `json` or `summary` a `timeout` that leaves
+the model time after the load.
+
+| Case | Answer |
+|---|---|
+| `EXTRACT_URL` is not set | 400, naming `EXTRACT_URL` |
+| `EXTRACT_PER_MINUTE` or `EXTRACT_PER_HOUR` has no room for the scrape's calls | 429 `EXTRACT_RATE_LIMITED`, before the page loads |
+| The model cannot be reached, or answers an error | 502 `EXTRACT_FAILED`, with the error or the status |
+| The answer is no chat completion, the reply is cut off or empty, or the model declined | 502 `EXTRACT_FAILED`, saying which |
+| The reply is not JSON, holds `NaN` or `Infinity`, or does not match the schema | 502 `EXTRACT_FAILED`, saying which part of the schema it fails |
+| `EXTRACT_TIMEOUT_S` or the request's `timeout` passes | 504 `EXTRACT_TIMEOUT` |
+| The page did not load, as for a 429, 502 or 504 in `metadata.statusCode` | HTTP 200, with that document and a `warning` |
+| The page is still a bot wall, or its site answered 400 or above | HTTP 200, with that document and a `warning` that says why. No call is made |
+
+A failed call fails the whole request. A caller that asked for `json` gets
+JSON or an error it can act on. A 502 never quotes the model's reply. When
+the model's API answers an error, the 502 carries the first line of its
+message, unless that line trips a prompt-injection rule.
+
 ## Search
 
 `POST /v2/search` asks your SearXNG instance, and returns each result's title,
@@ -258,6 +419,7 @@ start page.
 | `search` | none | URLs that contain it, in any case, come first. Up to 500 characters |
 | `includeSubdomains` | `true` | Takes every host of the site. `false` takes the start page's host and its `www.` form, or the bare name when the start host is the `www.` form |
 | `sitemap` | `include` | `include` reads the sitemaps, then the start page's links if they gave none. `only` reads the sitemaps alone. `skip` reads the start page's links alone |
+| `timeout` | none | Milliseconds the whole map may take, up to `MAP_MAX_S`. The start page's load may use all of it |
 
 The answer is `{"success": true, "links": [{"url": ...}, ...], "creditsUsed":
 <loads>}`, with a `warning` when there is something to say.
@@ -279,9 +441,12 @@ The answer is `{"success": true, "links": [{"url": ...}, ...], "creditsUsed":
 - A sitemap is read up to `FILE_MAX_BYTES`, unpacked. Map reads the first
   512 KB of `robots.txt` and its first 50 `Sitemap` lines. One map reads and
   returns at most `MAP_MAX_URLS` URLs, 5000 by default, and runs for at most
-  `MAP_MAX_S`, 100 seconds by default, its start page included.
-- The `warning` says when map stopped at `MAP_MAX_S`, and when it left
-  sitemaps unread to keep its loads down.
+  `MAP_MAX_S`, 100 seconds by default, its start page included. A `timeout`
+  shortens that. The start page's load has 30 seconds, or the map's
+  `timeout` when it has one.
+- The `warning` says when map stopped at its limit, when it left sitemaps
+  unread to keep its loads down, and when its start page gave no links because
+  its load failed or the site answered with an error.
 - Map returns no URL with whitespace in it or longer than 2000 characters. Its
   URLs are scanned as a page's links are: see
   [Prompt-injection screening](#prompt-injection-screening).
@@ -319,11 +484,13 @@ A page holds `links` only when `scrapeOptions.formats` asks for it.
 - `includePaths` and `excludePaths` match anywhere in a link's path. They run
   in a worker process with 1 second for all of a page's links, each path cut
   to 2000 characters. A pattern that runs longer stops the crawl. The reply
-  holds the pages loaded so far, and its `warning` quotes the pattern.
-- A crawl runs for at most `CRAWL_MAX_S`, 300 seconds by default. A load still
-  running then is stopped, and the reply holds the pages loaded before it. A
-  crawl also stops at the second page in a row that its site did not answer
-  (502 or 504).
+  holds the pages loaded so far, and its `warning` quotes the pattern. A
+  worker that cannot run them stops the crawl the same way, and the `warning`
+  says so.
+- A crawl runs for at most `CRAWL_MAX_S`, 300 seconds by default. A load or a
+  run of the patterns still going then is stopped, and the reply holds the
+  pages loaded before it. A crawl also stops at the second page in a row that
+  its site did not answer (502 or 504).
 - The `warning` counts the pages that tripped a prompt-injection rule. Each
   page's own `warning` says where.
 
@@ -349,6 +516,12 @@ out, or a quarter of `timeout` when that is less, so the answer arrives within
   with time to spare is a 422 `FILE_UNREADABLE`.
 - A crawl's page ends at its own deadline or at the crawl's end, whichever
   comes first. A map's loads end at `MAP_MAX_S`.
+- The json format's schema is checked as the request arrives, in a worker
+  process, within the same deadline. A check the deadline cuts short is a 504
+  `EXTRACT_TIMEOUT`. One past 5 seconds with time to spare is a 400.
+- The model's calls for `json` and `summary` come after the load, within the
+  same deadline. Each call also ends at `EXTRACT_TIMEOUT_S`. One the deadline
+  cuts short is a 504 `EXTRACT_TIMEOUT`.
 
 A caller that disconnects stops its request. The load under way stops, and its
 page slot and its site's turn are free within 10 seconds.
@@ -393,6 +566,7 @@ take on a path is a 405. Both name the endpoints the API answers.
 
 | Status | Code | When |
 |---|---|---|
+| 401 | `UNAUTHORIZED` | With `API_KEYS` set, the request brings no key it holds |
 | 403 | `HOST_REFUSED` | `Host` is missing, or is neither an IP address nor a name in `API_HOSTS` |
 | 403 | `ORIGIN_REFUSED` | The request has an `Origin` header |
 | 415 | `CONTENT_TYPE_REFUSED` | A POST's `Content-Type` is not `application/json` |
@@ -404,11 +578,14 @@ take on a path is a 405. Both name the endpoints the API answers.
 | 422 | `FILE_UNREADABLE` | A page or file over its size limit, a PDF that cannot be read, a download that is not a PDF, or a page that could not be converted within `CONVERT_MAX_S` |
 | 429 | `RATE_LIMITED` | The Pacer refused map's `robots.txt` or a crawl's first page |
 | 429 | `SEARCH_RATE_LIMITED` | SearXNG's limiter refused the search |
-| 500 | `SCRAPE_FAILED` | The browser failed for another reason |
+| 429 | `EXTRACT_RATE_LIMITED` | The model's calls a minute or an hour are used up, or held by scrapes in progress |
+| 500 | `SCRAPE_FAILED` | The browser failed for another reason, such as a tab that crashed |
 | 501 | `SEARCH_NOT_CONFIGURED` | A search, when `SEARXNG_URL` is not set |
 | 502 | none | SearXNG did not answer or answered with an error, or map's host does not resolve |
+| 502 | `EXTRACT_FAILED` | The model failed to make `json` or `summary`, as [json and summary](#json-and-summary) lists |
+| 504 | `EXTRACT_TIMEOUT` | The model did not answer within `EXTRACT_TIMEOUT_S` or the request's `timeout` |
 
-The first three come from the gate, which refuses a request before its body is
+The first four come from the gate, which refuses a request before its body is
 read. A PDF cannot be read when it is encrypted, broken, or takes longer than
 `PDF_MAX_S` to read. A PDF's read or a conversion that the request's
 `timeout` cuts short is a 504 in the scrape's metadata, as below.
@@ -418,6 +595,24 @@ body is still a 400.
 A `TARGET_REFUSED` error, or a 502 for a host that does not resolve, names the
 host only when it is a plain DNS name that reads as no instruction. Otherwise
 it says "a site".
+
+With `API_KEYS` set, the gate checks the key first. A request without a key
+it holds is a 401, whatever else is wrong with it. A path the API does not
+answer is a 401 too until the key is right. The 401 carries
+`WWW-Authenticate: Bearer` and one of two errors:
+
+| Error | When |
+|---|---|
+| `this API requires a key: send it as Authorization: Bearer <key>` | No `Authorization` header, more than one, a scheme other than `Bearer`, or an empty key |
+| `the API key is wrong` | A `Bearer` key that is not in `API_KEYS` |
+
+`Bearer` is read in any case. `GET /` and `HEAD /` take no key.
+
+aiohttp answers an HTTP/1.1 request's `Expect` header before the gate runs,
+for a request with a key or without one. `Expect: 100-continue` gets
+`100 Continue`, and then the gate's answer, such as the 401. Any other
+`Expect` value is a 417 in plain text, with no `WWW-Authenticate` and no log
+line. Neither lets a request without a key reach an endpoint.
 
 ### Inside a scrape's answer
 
@@ -457,14 +652,25 @@ Each refusal writes a warning line to the service's log:
 ```
 api refused POST /v2/scrape from 192.0.2.10: 403 SCREENSHOT_REFUSED: the screenshot format is ...
 api refused POST /v2/crawl from 192.0.2.10: 400: Bad Request at includePaths.0 (custom)
+api refused POST /v2/map from 192.0.2.10: 401 UNAUTHORIZED: the API key is wrong [an unknown key]
 ```
 
+- The path is as the request line sent it: still percent-encoded, without its
+  query, and at most 100 characters. An encoded line break in it stays `%0A`.
 - A 400's line names each problem by its field and code. It never quotes what
   the caller sent.
 - A caller that repeats a refusal writes one line a minute, and the next line
-  counts the repeats. For the gate's three codes, that minute is shared by
-  every caller. The log remembers at most 4096 pairs of caller and refusal,
-  and forgets the oldest past that.
+  counts the repeats. For the gate's 403 and 415 codes, that minute is shared
+  by every caller. A 401's minute is each caller's own, for each reason. The
+  log remembers at most 4096 pairs of caller and refusal, and forgets the
+  oldest past that.
+- A 401's line ends with the reason in brackets: `no Authorization header`,
+  `more than one Authorization header`, `not a Bearer key`, `an empty key` or
+  `an unknown key`. It holds nothing of the header.
+- A request that aiohttp's parser refuses, such as one with a control byte
+  in a header, is a 400 that never reaches the gate. Its error line,
+  `Error handling request from <address>: <error> 400 <reason>`, quotes
+  nothing of the request.
 - `SEARCH_RATE_LIMITED`, `SCRAPE_FAILED` and a crawl's first-page 429 write
   lines of their own.
 - `SCRAPE_FAILED`'s line, `api scrape failed`, and map's `api map could not
@@ -473,10 +679,29 @@ api refused POST /v2/crawl from 192.0.2.10: 400: Bad Request at includePaths.0 (
 - A host the Guard refuses during a load, for the page or for one of its
   requests, writes an info line, `api load refused: <why>`, once in each load.
 
+Each call to the json and summary formats' model writes one info line:
+
+```
+extract format=json model=qwen3-8b result=made status=200 sent=48211 received=164 ms=5310
+```
+
+`result` is `made`, `failed` (the model was not reached or answered an
+error), `invalid` (the answer was no usable reply, or the reply was not JSON
+or did not match), `timeout` or `cancelled` (the caller hung up). `sent` and
+`received` are the sizes of the request's body and the answer's. The line
+never holds the page, the prompt or the reply.
+
 ## GET /
 
 `GET /` reports the service's state. It answers 503 with `"status":
-"unhealthy"` and the reason in `error` when the browser cannot start.
+"unhealthy"` and the reason in `error` when the browser cannot start. It takes
+no key, whatever `API_KEYS` holds.
+
+With `API_KEYS` set, a request without a key it holds gets `service`,
+`status`, `version`, `limits` and `search` alone. It writes no log line. The
+other fields say what the service is doing for the callers with keys. A
+request with a key gets every field. So does every request when `API_KEYS` is
+not set.
 
 | Field | Meaning |
 |---|---|
@@ -584,6 +809,25 @@ reported:
 
 `metadata.injection.cut` counts what was removed.
 
+A model's output for `json` and `summary` is scanned too, since the model
+wrote it from the page. Every string in it, at any depth, and every key goes
+through the page's rules. A key, and a string with no whitespace such as a
+URL, is also read percent-decoded and as its words, split at punctuation,
+underscores and camelCase. The keys and strings are then read again, joined
+in document order, as a page's lines are rejoined. A phrase split across
+values, list items, or a key and its value is found there. What trips one is
+reported in `metadata.injection` under `json` or `summary`. The `warning`
+names it. For a caller in `UNATTENDED_CALLERS`, a string that trips one
+becomes the marker. An entry whose key trips one is removed. A phrase found
+joined takes every string and key from its first word to its last. The output
+may then no longer match the schema.
+
+The model itself is given the cut page, whoever asked, inside a block it is
+told holds data. The rules match phrasings they know. An instruction on a page
+that is reworded past them reaches the model, as it reaches a reader of the
+Markdown. The model has no tools. All it can do with such an instruction is
+write in its reply. That reply is scanned before the caller reads it.
+
 ## Firecrawl compatibility
 
 The `/v2` API takes the field names and gives the replies of the part of
@@ -593,8 +837,9 @@ fields were tested against self-hosted Firecrawl 2.11.900 and `firecrawl-py`
 
 - `firecrawl-py` and Open WebUI's Firecrawl loader work with rynocrawl once
   they point at it. Both send what [the gate](#what-a-caller-sends) asks
-  for. Their API key arrives as `Authorization: Bearer <key>` on the request,
-  which the API does not read, so any value works.
+  for. Their API key arrives as `Authorization: Bearer <key>`. Without
+  `API_KEYS`, the API does not read it. Any value works. With `API_KEYS`,
+  give each client a key of its own.
 - Upstream's `firecrawl-mcp` does not work. Since its version 3.25.0, its
   search sends `toolDetail` and `domainTools`, and the API refuses each as an
   unrecognized key. rynocrawl's own [MCP client](../mcp/README.md) takes its
@@ -618,6 +863,16 @@ fields were tested against self-hosted Firecrawl 2.11.900 and `firecrawl-py`
   `screenshot_full_page`, which Firecrawl's v2 API refuses.
 - `headers` takes three headers, and refuses `Authorization` and
   `Proxy-Authorization`. [Headers](#headers) says why.
+- `json` and `summary` use the operator's model. They are offered on
+  `/v2/scrape` alone. Firecrawl also offers them in a crawl's and a search's
+  `scrapeOptions`.
+- A json format with neither `schema` nor `prompt` is a 400. A schema's
+  `$ref` must point inside it.
+- A failed `json` or `summary` fails the request with `EXTRACT_FAILED` or
+  `EXTRACT_TIMEOUT`. Firecrawl answers a failed summary, and a json extraction
+  that produced nothing, with 200 and a `warning`.
+- `checkPromptInjection` on the json format is refused. rynocrawl's own
+  screening always runs, on the page and on the model's output.
 
 ### Features not offered
 
@@ -627,8 +882,8 @@ Requesting one of these is refused, and the error says it is not offered.
 |---|---|
 | The cloud's extract, agent, research and monitor endpoints | 404, naming the endpoints the API answers |
 | Page `actions` | 400, naming a [browser session](browser-sessions.md) |
-| The `json`, `summary`, `changeTracking`, `images`, `branding` and `attributes` formats | 400, naming the formats offered |
-| `jsonOptions` and `changeTrackingOptions` | 400 |
+| The `changeTracking`, `images`, `branding` and `attributes` formats | 400, naming the formats offered |
+| `jsonOptions` and `changeTrackingOptions` | 400. For `jsonOptions` it shows the v2 json format |
 | `scrapeOptions` on search | 400, saying to scrape the results wanted |
 | `categories` on search, and a source other than web | 400 |
 | `webhook` on crawl | 400, saying a crawl answers when it is done |
@@ -644,9 +899,8 @@ These fields are checked for their type and range, and change nothing.
 | Every POST | `integration` |
 | Scrape, and a crawl's `scrapeOptions` | `removeBase64Images`, `mobile`, `blockAds`, `fastMode`, `storeInCache`, `zeroDataRetention`, `maxAge`, `proxy`, `location`, `parsers` |
 | Search | `country`, `location`, `ignoreInvalidURLs` |
-| Map | `ignoreQueryParameters`, `ignoreCache`, `timeout`, `location` |
+| Map | `ignoreQueryParameters`, `ignoreCache`, `location` |
 | Crawl | `sitemap`, `delay`, `maxConcurrency`, `zeroDataRetention` |
 
 An image in a `data:` URL is always left out of `markdown` and `html`, so
-`removeBase64Images` has nothing to change. A map runs to `MAP_MAX_S` whatever
-its `timeout`.
+`removeBase64Images` has nothing to change.

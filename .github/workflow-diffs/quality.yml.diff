@@ -8,8 +8,10 @@
 +# The GitHub Actions copy of .forgejo/workflows/quality.yml, which Forgejo runs.
 +# The two differ only as .github/workflow-diffs/quality.yml.diff records: the
 +# runner, the token's permissions and username, git's safe.directory, the
-+# service job's source download, and the job token handed to install.sh for
-+# `camoufox fetch`. The gate's copies check fails on any other difference.
++# service job's source download, the job token handed to install.sh for
++# `camoufox fetch`, which copy's change runs everything, the service-arm64
++# job, and the vnc job's needs. The gate's copies check fails on any other
++# difference.
 +#
 +# Runs on a GitHub-hosted Ubuntu runner, each job in a container named by
 +# digest, so the runner's own image is never used. The workflow token can read
@@ -24,6 +26,8 @@
 +          # The runner owns the workspace and the job runs as the image's root,
 +          # so git would refuse the checkout as another user's.
 +          git config --global --add safe.directory "$PWD"
+-              .forgejo/workflows/quality.yml) all=true ;;
++              .github/workflows/quality.yml) all=true ;;
 -    runs-on: docker
 +    runs-on: ubuntu-24.04
 -          auth="Authorization: Basic $(printf 'x:%s' "$TOKEN" | base64 -w0)"
@@ -33,7 +37,13 @@
 +          git config --global --add safe.directory "$PWD"
 -    runs-on: docker
 +    runs-on: ubuntu-24.04
+-    container:
++    container: &service-container
+-    env:
++    env: &service-env
+-    steps:
 -      # The image has no git, so the commit comes as Forgejo's archive of it,
++    steps: &service-steps
 +      # The image has no git, so the commit comes as GitHub's tarball of it,
 -          SERVER: ${{ github.server_url }}
 +          API: ${{ github.api_url }}
@@ -49,6 +59,50 @@
 +      # request often meets the API's rate limit. Camoufox reads GITHUB_TOKEN,
 +      # so install.sh gets the job token, which can only read this public
 +      # repository and expires with the job. The Forgejo copy needs none.
++        env:
++          FETCH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
++              -u FETCH_TOKEN GITHUB_TOKEN="$FETCH_TOKEN" \
++  # The service job again, on GitHub's arm64 runner, so a change that breaks
++  # the arm64 image fails on its pull request, before a release tag builds
++  # it. Its container, environment and steps are the service job's, by YAML
++  # alias. The container's image is a multi-arch index, which the runner
++  # pulls for arm64. GitHub only, where arm64 runners are free for a public
++  # repository. It is not one of the checks main's branch rules require.
++  service-arm64:
++    needs: changes
++    # Skipped unless the change touches the service, its tests or this host's
++    # copy of this workflow.
++    if: ${{ !cancelled() && needs.changes.outputs.service != 'false' }}
++    runs-on: ubuntu-24.04-arm
++    # The service job's limit. The arm64 runner's time is not yet measured.
++    timeout-minutes: 90
++    container: *service-container
++    defaults:
++      run:
++        shell: bash
++    env: *service-env
++    steps: *service-steps
++
+-  # 3 GB to the service job's 2 GB. It runs after the service job, so a run
+-  # holds one browser job at a time. The self-hosted runner's three job slots
+-  # share 8 GB: only three vnc jobs at once, from three runs, could pass it,
+-  # and each job's tests peak near 1.8 GB.
++  # 3 GB. On GitHub each job has a runner of its own, so it runs beside the
++  # service job. The Forgejo copy runs it after the service job.
+-    needs: [changes, service]
+-    # Skipped unless the service job ran, whatever its result.
++    needs: changes
++    # Skipped unless the change touches the service, its tests or this host's
++    # copy of this workflow.
+-    runs-on: docker
++    runs-on: ubuntu-24.04
+-      # job's tokens are scrubbed.
++      # job's tokens are scrubbed, all but one. Its `camoufox fetch` asks
++      # GitHub's API where the browser is, and GitHub-hosted runners share
++      # addresses, so an anonymous request often meets the API's rate limit.
++      # Camoufox reads GITHUB_TOKEN, so install.sh gets the job token, which can
++      # only read this public repository and expires with the job. The Forgejo
++      # copy needs none.
 +        env:
 +          FETCH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 +              -u FETCH_TOKEN GITHUB_TOKEN="$FETCH_TOKEN" \

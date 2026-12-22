@@ -48,15 +48,16 @@ harness.load_service(
 
 from rynocrawl import (
     actions,
-    api,
     base,
     browser,
+    callers,
     gate,
     guard,
     injection,
     loading,
     pacing,
     session,
+    session_mask,
     session_port,
     session_scan,
     tls,
@@ -114,6 +115,7 @@ PAGES = {
     "  .then(function (r) { document.getElementById('s').textContent = done + ' ' + r.status; })"
     "  .catch(function () { document.getElementById('s').textContent = done + ' refused'; }); }"
     "navigator.sendBeacon('/api/beacon', 'loaded');</script>",
+    "/upload": "<title>Upload</title><input id='file' type='file' aria-label='Upload'>",
 }
 
 
@@ -458,6 +460,44 @@ async def t_tabs(http, fx):
         await close(http, sid)
 
 
+async def t_upload(http, fx):
+    """A click on a file input opens no picker: the session refuses it and says so,
+    and the tab asks for a file again on the next click. Left alone, a headless
+    browser opens a picker no one sees, and the tab asks for no other."""
+    b = await opened(http, {"url": site("/upload")})
+    sid = b["id"]
+    s = browser.sessions[sid]
+    try:
+        found = re.search(r'"Upload"[^\n]*?\[ref=([A-Za-z0-9_-]+)\]', b["snapshot"] or "")
+        if found is None:
+            raise Fail("no file input in the snapshot:\n%s" % b["snapshot"])
+        field = found.group(1)
+        said = []
+        b = await act(http, "click", sid, ref=field)
+        said += b["notes"]
+        # The test's own listener sees what the tab asks for after the first click.
+        seen = []
+
+        def chosen(chooser):
+            seen.append(chooser)
+
+        page = s.page()
+        page.on("filechooser", chosen)
+        b = await act(http, "click", sid, ref=field)
+        said += b["notes"]
+        until = time.monotonic() + 5
+        while not seen and time.monotonic() < until:
+            await asyncio.sleep(0.1)
+        expect(seen, "the second click asked for no file: the first left a picker open")
+        b = await act(http, "snapshot", sid)
+        said += b["notes"]
+        asked = [n for n in said if "asked for a file" in n]
+        expect(len(asked) == 2, "the notes were %s" % said)
+        expect(await page.evaluate("document.getElementById('file').files.length") == 0, "a file was set")
+    finally:
+        await close(http, sid)
+
+
 async def t_actions(http, fx):
     b = await opened(http, {"url": site("/long")})
     sid = b["id"]
@@ -473,12 +513,12 @@ async def t_actions(http, fx):
         expect(base64.b64decode(b["screenshot"])[:2] == b"\xff\xd8", "the screenshot is not a JPEG")
         expect("snapshot" not in b, "a screenshot also sent a snapshot")
         # A caller no human watches is refused the image, as /v2/scrape refuses it.
-        api.UNATTENDED_CALLERS = guard.networks("127.0.0.1/32")
+        callers.UNATTENDED_CALLERS = guard.networks("127.0.0.1/32")
         try:
             b = await act(http, "screenshot", sid, want=403)
             snap = await act(http, "snapshot", sid)
         finally:
-            api.UNATTENDED_CALLERS = []
+            callers.UNATTENDED_CALLERS = []
         expect(b.get("code") == "SCREENSHOT_REFUSED" and "screenshot" not in b, "the refusal: %s" % b)
         expect("UNATTENDED_CALLERS" in b["error"] and "snapshot" in b["error"], "its words: %s" % b["error"])
         expect("Late text" in snap["snapshot"], "the session did not go on after the refusal: %s" % snap)
@@ -1175,6 +1215,35 @@ async def t_stopped_load(http, fx):
     expect(b["title"] == "Next", "a navigation after one stopped at its turn: %s" % b)
 
 
+async def t_busy(http, fx):
+    """Of two calls on one session at once, the second is answered 409 SESSION_BUSY at once
+    and does nothing. The first runs to its end, and the session takes the next call."""
+    b = await opened(http, {"url": site("/")})
+    sid = b["id"]
+    s = browser.sessions[sid]
+    asked = len(fx.hits("/next"))
+    first = asyncio.ensure_future(act(http, "wait", sid, ms=3000))
+    try:
+        until = time.monotonic() + 5
+        while not s.lock.locked() and time.monotonic() < until:
+            await asyncio.sleep(0.02)
+        expect(s.lock.locked(), "the first call never took the session's lock")
+        started = time.monotonic()
+        busy = await act(http, "navigate", sid, want=409, url=site("/next"))
+        took = time.monotonic() - started
+        expect(busy.get("code") == "SESSION_BUSY" and busy.get("id") == sid, "the second call: %s" % busy)
+        expect(took < 1, "the second call waited %.1fs for its 409" % took)
+        expect(not first.done(), "the first call ended before the second was answered")
+        b = await first
+    finally:
+        if not first.done():
+            await asyncio.wait({first})
+    expect(b["url"] == site("/") and b["title"] == "Home", "the first call: %s" % b)
+    expect(len(fx.hits("/next")) == asked, "the refused call loaded its page")
+    b = await act(http, "navigate", sid, url=site("/next"))
+    expect(b["title"] == "Next", "a navigation after the refused one: %s" % b)
+
+
 class Said(Outcomes):
     """Every line the service logs while a with block runs, as its text."""
 
@@ -1292,11 +1361,63 @@ async def t_mask_loop(http, fx):
     expect(gap < MASK_GAP_S, "the event loop waited %.2fs while a snapshot was masked" % gap)
 
 
+# An editable element's lines past a long page's worth of others: its paragraphs,
+# and text of its own with no ref, which only its own line can mask.
+EDITOR = (
+    '- generic "Rich" [ref=e900]:\n'
+    "  - paragraph [ref=e901]: ab\n"
+    "  - paragraph [ref=e902]: zebra cros\n"
+    "  - text: loose end"
+)
+
+
+async def t_mask_shown(http, fx):
+    """The lines that show a concealed field's text are asked before FIELD_LINES_MAX runs
+    out, whatever comes before them. Past it, they are masked unasked, with the lines
+    under an editable element's own line, and nothing else is."""
+    b = await opened(http, {"url": site("/")})
+    s = browser.sessions[b["id"]]
+    filler = ["- paragraph [ref=e%d]: filler %d" % (i, i) for i in range(1, 400)]
+    lines = [*filler, *EDITOR.split("\n"), "- paragraph [ref=e999]: after"]
+    asked = []
+
+    async def held(page):
+        return [(None, True, False, 2)]
+
+    async def texts(held):
+        return ["ab zebra cros loose end"]
+
+    async def answer(page, ref, held):
+        asked.append(ref)
+        return 2 if ref in ("e900", "e901", "e902") else 0
+
+    s.fields = [(None, None, True)]
+    s.concealed_fields = held  # type: ignore[method-assign]
+    s.field_texts = texts  # type: ignore[method-assign]
+    s.is_field = answer  # type: ignore[method-assign]
+    cap = session.FIELD_LINES_MAX
+    try:
+        masked = await s.mask_fields(s.current, "\n".join(lines))
+        expect(asked[:3] == ["e900", "e902", "e901"], "the first lines asked: %s" % asked[:5])
+        expect(len(asked) == cap, "%d lines asked, the cap is %d" % (len(asked), cap))
+        want = "\n".join([*filler, '- generic "Rich" [ref=e900]: [secret]', lines[-1]])
+        expect(masked == want, "asked first:\n%s" % masked[-300:])
+        asked.clear()
+        session.FIELD_LINES_MAX = 0
+        masked = await s.mask_fields(s.current, "\n".join(lines))
+        expect(not asked, "%d lines asked past a cap of 0" % len(asked))
+        expect(masked == want, "masked unasked:\n%s" % masked[-300:])
+    finally:
+        session.FIELD_LINES_MAX = cap
+        s.fields = []
+        del s.concealed_fields, s.field_texts, s.is_field
+
+
 async def t_mask_stops(http, fx):
     """A reply that is stopped stops the reading of its snapshot's lines for fields."""
     b = await opened(http, {"url": site("/")})
     s = browser.sessions[b["id"]]
-    field_line = session.field_line
+    field_line = session_mask.field_line
     read = []
 
     def slowly(raw):
@@ -1304,7 +1425,7 @@ async def t_mask_stops(http, fx):
         threading.Event().wait(0.001)
         return field_line(raw)
 
-    session.field_line = slowly
+    session_mask.field_line = slowly
     try:
         try:
             await asyncio.wait_for(masking(s, "\n".join(["- a"] * 5000)), 0.5)
@@ -1319,7 +1440,7 @@ async def t_mask_stops(http, fx):
         expect(not late, "%d lines were read after the reply was stopped" % len(late))
         expect(len(read) < 5000, "every line was read before the reply could be stopped")
     finally:
-        session.field_line = field_line
+        session_mask.field_line = field_line
 
 
 async def t_notes(http, fx):
@@ -1495,6 +1616,7 @@ async def main():
         ("a challenge answer, browse only", t_challenge_post),
         ("a script's POST, act", t_script_act),
         ("tabs", t_tabs),
+        ("a file input opens no picker", t_upload),
         ("scroll, press, wait, screenshot, refs", t_actions),
         ("the guard", lambda h, f: t_guard(h, f, inner)),
         ("type_secret", t_secret),
@@ -1505,8 +1627,10 @@ async def main():
         ("a stopped reply stops its scan", t_scan_stops),
         ("a stopped action stops its load", t_stopped_load),
         ("a stopped action gives back a turn it never used", t_stopped_turn),
+        ("a second call on a busy session is refused at once", t_busy),
         ("masking fields leaves the event loop free", t_mask_loop),
         ("a stopped reply stops the reading for fields", t_mask_stops),
+        ("a field's own lines are asked first, and masked past the cap", t_mask_shown),
         ("notes earned mid-reply", t_notes),
         ("a session stopped or closed at its start", t_start_stopped),
         ("launch prefs: no load unasked", t_prefs),

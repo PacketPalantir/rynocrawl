@@ -1,11 +1,14 @@
 """An API request's body, checked against Firecrawl's field names and types."""
 
 import ipaddress
+import json
 import re
+from typing import Any
 from urllib.parse import urlsplit
 
 import soupsieve
 
+from . import extract
 from .base import ApiError, valid_url
 from .loading import Load, Shot
 from .guard import is_hostname
@@ -20,14 +23,20 @@ FORMATS = ("markdown", "html", "rawHtml", "links")
 SCREENSHOTS = ("screenshot", "screenshot@fullPage")
 
 
+# The formats a model makes (extract.py), on a scrape alone and while EXTRACT_URL is set.
+MODEL_FORMATS = ("json", "summary")
+
+
 FORMATS_ELSEWHERE = (
-    "json",
-    "summary",
     "changeTracking",
     "images",
     "branding",
     "attributes",
 )
+
+
+# Every format name this service knows, as a 400 for an unknown one lists them.
+KNOWN = (*FORMATS, "screenshot", *MODEL_FORMATS)
 
 
 # The headers a scrape takes. A header set on a page goes with every request it
@@ -242,13 +251,16 @@ class Body:
             return {}
         return v
 
-    def formats(self, key, screenshot=False):
-        """(The format names asked for, each once, in order; the Shot asked for, or None).
-        A screenshot is offered where screenshot is true, which is a scrape."""
+    def formats(self, key, scrape=False):
+        """(The format names asked for, each once, in order; the Shot asked for, or None;
+        the extract.Ask for a model, or None). A screenshot, json and summary are
+        offered where scrape is true. json and summary are left out of the names,
+        since a model makes them after the document."""
         v = self.of(key, list, "array")
         if v is MISSING:
-            return ["markdown"], None
+            return ["markdown"], None, None
         out, shot = [], None
+        model: dict[str, Any] = {"formats": []}
         for i, item in enumerate(v):
             name = item.get("type") if isinstance(item, dict) else item
             if not isinstance(name, str):
@@ -256,7 +268,7 @@ class Body:
             elif name in FORMATS:
                 if name not in out:
                     out.append(name)
-            elif name in SCREENSHOTS and not screenshot:
+            elif name in SCREENSHOTS and not scrape:
                 self.add("custom", [key, i], "the screenshot format is offered on /v2/scrape only")
             elif name in SCREENSHOTS:
                 if shot is not None:
@@ -264,22 +276,89 @@ class Body:
                     continue
                 shot = self.shot(item, [key, i], name == "screenshot@fullPage")
                 out.append("screenshot")
+            elif name in MODEL_FORMATS:
+                self.model_format(name, item, [key, i], scrape, model)
             elif name in FORMATS_ELSEWHERE:
                 self.add(
                     "custom",
                     [key, i],
-                    "the %s format is not offered here; this service "
-                    "makes markdown, html, rawHtml, links and screenshot" % name,
+                    "the %s format is not offered here; this service makes markdown, html, "
+                    "rawHtml, links, screenshot, json and summary" % name,
                 )
             else:
                 self.add(
                     "invalid_enum_value",
                     [key, i],
                     "Invalid enum value. Expected %s, received '%s'"
-                    % (" | ".join("'%s'" % f for f in FORMATS + ("screenshot",)), name),
-                    options=[*FORMATS, "screenshot"],
+                    % (" | ".join("'%s'" % f for f in KNOWN), name),
+                    options=list(KNOWN),
                 )
-        return out, shot
+        if not model["formats"]:
+            return out, shot, None
+        return (
+            out,
+            shot,
+            extract.Ask(
+                tuple(model["formats"]), model.get("schema"), model.get("prompt"), model.get("where", ())
+            ),
+        )
+
+    def model_format(self, name, item, path, scrape, model):
+        """Read a json or summary format into model, the fields of an extract.Ask."""
+        if not scrape:
+            self.add("custom", path, "the %s format is offered on /v2/scrape only" % name)
+        elif not extract.EXTRACT_URL:
+            self.add("custom", path, extract.OFF % name)
+        elif name == "summary":
+            if isinstance(item, dict):
+                Body(item, ("type",), path=self.path + path, issues=self.issues)
+            if name not in model["formats"]:
+                model["formats"].append(name)
+        elif name in model["formats"]:
+            self.add("custom", path, "You may only specify one json format")
+        else:
+            model["schema"], model["prompt"] = self.json_format(item, path)
+            model["where"] = (*path, "schema")
+            model["formats"].append(name)
+
+    def json_format(self, item, path):
+        """(schema, prompt) of the json format: {"type": "json", "schema": {...}, "prompt": "..."},
+        with a schema, a prompt or both. The schema is checked as JSON Schema later, by
+        extract.schema_problem in a worker."""
+        if not isinstance(item, dict):
+            self.add(
+                "custom",
+                path,
+                'the json format takes an object: {"type": "json", "schema": {...}, "prompt": "..."}, '
+                "with a schema, a prompt or both",
+            )
+            return None, None
+        before = len(self.issues)
+        j = Body(item, ("type", "schema", "prompt"), path=self.path + path, issues=self.issues)
+        prompt = j.str("prompt", max_len=extract.PROMPT_MAX)
+        schema = j.of("schema", dict, "object")
+        schema = None if schema is MISSING else schema
+        prompt = prompt if prompt and prompt.strip() else None
+        if schema is not None:
+            # The body's parser takes NaN and Infinity. JSON has neither. A strict model
+            # API refuses a request that holds them.
+            try:
+                size = len(json.dumps(schema, separators=(",", ":"), allow_nan=False))
+            except ValueError:
+                j.add("custom", ["schema"], "the schema holds NaN or Infinity, which JSON does not allow")
+                schema = None
+            else:
+                if size > extract.SCHEMA_MAX_BYTES:
+                    j.add(
+                        "too_big",
+                        ["schema"],
+                        "the schema is over %d KB as JSON" % (extract.SCHEMA_MAX_BYTES >> 10),
+                        maximum=extract.SCHEMA_MAX_BYTES,
+                    )
+                    schema = None
+        elif prompt is None and len(self.issues) == before:
+            j.add("custom", [], "the json format needs a schema, a prompt or both")
+        return schema, prompt
 
     def shot(self, item, path, full_page):
         """The Shot a screenshot format asks for: "screenshot", or an object with fullPage,
@@ -327,7 +406,10 @@ SCRAPE_KEYS = (
 
 SCRAPE_ELSEWHERE = {
     "actions": "actions are not offered here; a browser session (browser_open) clicks and types",
-    "jsonOptions": "the json format is not offered here",
+    "jsonOptions": (
+        "jsonOptions is Firecrawl's v1 field. In v2 the json format carries its own schema "
+        'and prompt: {"type": "json", "schema": {...}, "prompt": "..."}'
+    ),
     "changeTrackingOptions": "the changeTracking format is not offered here",
 }
 
@@ -339,17 +421,19 @@ def common(b):
     return re.sub(r"[^\w.@:+-]", "", b.str("origin", max_len=200) or "", flags=re.ASCII)[:64] or "-"
 
 
-def scrape_options(b, screenshot=False):
-    """What a scrape honours, read from b: how to load the page and what to make of it.
-    An API load moves like a person. Firecrawl's knobs that change nothing here (the
-    cache, ads, mobile, the proxy tier) are checked for type and dropped. screenshot
-    offers the screenshot format, which only a scrape takes."""
-    formats, shot = b.formats("formats", screenshot)
+def scrape_options(b, scrape=False):
+    """What a scrape honours, read from b: how to load the page, what to make of it, and
+    what to ask a model for (an extract.Ask, or None). An API load moves like a
+    person. Firecrawl's knobs that change nothing here (the cache, ads, mobile, the
+    proxy tier) are checked for type and dropped. scrape offers the screenshot,
+    json and summary formats, which only a scrape takes."""
+    formats, shot, ask = b.formats("formats", scrape)
     shape = Shape(
         formats=tuple(formats),
         only_main=b.bool("onlyMainContent", True),
         include=tuple(b.strings("includeTags", soupsieve.compile, "a CSS selector this service reads")),
         exclude=tuple(b.strings("excludeTags", soupsieve.compile, "a CSS selector this service reads")),
+        extract=ask is not None,
     )
     how = Load(
         wait_after_load=b.int("waitFor", 0, 0, 60000),
@@ -365,4 +449,4 @@ def scrape_options(b, screenshot=False):
     b.enum("proxy", None, ("basic", "stealth", "enhanced", "auto"))
     b.of("location", dict, "object")
     b.of("parsers", list, "array")
-    return how, shape
+    return how, shape, ask

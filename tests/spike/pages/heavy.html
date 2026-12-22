@@ -1,0 +1,10 @@
+<!doctype html><title>heavy</title>
+<canvas id=c width=800 height=400></canvas><div id=d></div>
+<script>
+const d = document.getElementById('d');
+for (let i = 0; i < 3000; i++) { const e = document.createElement('div'); e.textContent = 'row ' + i; d.appendChild(e); }
+const c = document.getElementById('c').getContext('2d');
+let t = 0;
+setInterval(() => { t++; c.fillStyle = 'hsl(' + (t % 360) + ',60%,50%)'; c.fillRect((t * 7) % 800, (t * 3) % 400, 40, 40); }, 50);
+window.blob = new Array(200000).fill(0).map((_, i) => 'x' + i);
+</script>

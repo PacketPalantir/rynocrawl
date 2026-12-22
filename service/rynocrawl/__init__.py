@@ -20,7 +20,8 @@ caller written for Firecrawl needs no changes.
   - The gate refuses what a web page sends and a program does not, before the
     body is read: a Host that is neither an IP literal nor a name in
     API_HOSTS, any Origin header, and a POST that is not application/json
-    (gate.py).
+    (gate.py). With API_KEYS set, it refuses first any request but GET / that
+    brings no key in API_KEYS as Authorization: Bearer.
   - Every load passes through a Guard of its own, so only public pages load.
   - A PDF is read from the response's own bytes, in the same load, by a worker
     process that is killed past PDF_MAX_S. A crawl's includePaths and
@@ -31,11 +32,17 @@ caller written for Firecrawl needs no changes.
     request's deadline too, and one cut short there is a 504.
   - Markdown is generated here from the rendered page. Text no reader can see
     is dropped. Hidden text a reader could open is kept, unless it trips an
-    injection rule (visible.py, document.py).
+    injection rule (visible.py, conversion.py).
   - Search goes to the SearXNG instance at SEARXNG_URL. A 429 from SearXNG's
     limiter is passed on to the caller. Without SEARXNG_URL, search answers
     501 SEARCH_NOT_CONFIGURED after the body's checks, and GET / says
     "search": false. Scrape, map, crawl and sessions never use SearXNG.
+  - A scrape's json and summary formats go to the OpenAI-compatible model at
+    EXTRACT_URL. Without it, either is a 400 that names it. The model is
+    given the page's markdown as an unattended caller gets it, in a block
+    whose marker is drawn per call. It has no tools. Its reply must match the
+    schema. Its strings and keys are scanned as a page's are. The calls are
+    counted before the page loads (extract.py, replies.py).
 
 How a load behaves:
   - A User-Agent in the request headers is ignored, because overriding it would
@@ -88,13 +95,15 @@ It behaves like one returning visitor:
   - One identity. CAMOUFOX_IDENTITY "preset:<os>" selects a fingerprint
     captured from a real device and keeps it in DATA_DIR, so every launch and
     restart presents the same machine. "synthetic:<os>" generates a new one at
-    each launch. The default is preset:linux, which matches the image's own
-    network stack.
+    each launch. Unset, it is preset:linux, which matches the image's own
+    network stack, or preset:macos on a Mac's Docker VM, whose connections
+    leave from macOS (browser.chosen_identity).
   - Per-site cookies, kept in DATA_DIR, so a site sees a returning visitor
     along with any trust its bot wall granted last time. A request that brings
     its own Cookie header gets no jar. A site that blocks the service has its
     jar discarded. At start, a jar named for a public suffix, which held
-    several sites' cookies, is deleted.
+    several sites' cookies, is deleted. A jar keeps up to JAR_STORAGE_MAX of
+    the site's localStorage, its largest items dropped first.
   - Input. After a page loads, the mouse moves, the page scrolls and the
     visitor lingers, each by a random amount. A page that sees no input at all
     is one of the clearest signs of automation.
@@ -132,8 +141,8 @@ goes only into an https page and frame on one of the item's hosts, typed at a
 person's pace and never pasted. A password, or any field the vault conceals,
 goes only into a password field, and a one-time code only into a text, number
 or password field, so a comment box on the item's own site gets neither. Every
-reply after that masks the value in each spelling session.secret_forms makes
-of it: as typed, URL and form encoded, and JSON and YAML escaped. It also
+reply after that masks the value in each spelling session_mask.secret_forms
+makes of it: as typed, URL and form encoded, and JSON and YAML escaped. It also
 masks the field it was typed into, whatever the page makes of its value.
 Screenshots are refused while it is visible on the page, and while such a
 field holds anything without showing dots. A closed shadow root cannot be
@@ -143,4 +152,4 @@ read, so the check does not see a secret shown only inside one.
 # The release this tree is: tagged v<version> on the commit that sets it, and
 # reported on GET / and in the start line. The MCP client's VERSION is the same
 # number, and its tests fail when the two differ.
-__version__ = "0.2.0"
+__version__ = "0.3.0"

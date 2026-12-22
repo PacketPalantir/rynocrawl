@@ -41,6 +41,12 @@ untrusted callers on an open API.
   into an https page on one of the item's own hosts, and a password only into
   a password field. A concealed value, such as a password, shows as
   `[secret]` in every reply after that.
+- **A person finishes what the agent cannot.** An agent can hand its session
+  to a person, who opens a link and finishes the page in their own browser,
+  such as a bot wall's challenge. The live view streams the tab and relays
+  clicks and keys. An optional `-vnc` image adds a VNC view, for a challenge
+  that scores real pointer movement. What the person types comes back to the
+  agent as `[secret]`.
 - **One identity, one reader's pace.** The browser presents one fingerprint,
   copied from a real computer, and keeps cookies for each site, so a site sees
   the same visitor each time. By default the Pacer leaves a random 3 to 9
@@ -75,39 +81,79 @@ untrusted callers on an open API.
 
 ## Requirements
 
-- Docker on an x86-64 host, with nf_tables in the kernel that runs the
-  containers. The image is built for x86-64 only. On ARM, including Apple
-  Silicon, `docker build --platform linux/amd64` builds it under emulation,
-  which is slow.
+- Docker on an x86-64 or arm64 host, with nf_tables in the kernel that runs
+  the containers. Each release publishes the image for amd64 and arm64, each
+  built and tested natively on its own architecture. Docker pulls the one
+  for its host, and `docker build` builds for the host, Apple Silicon
+  included. In Docker on a Mac, the browser presents a macOS identity by
+  default. [Browser](docs/configuration.md#browser) says why, and how it
+  knows a Mac's Docker VM.
 - For web search, a [SearXNG](https://docs.searxng.org/) instance with the
   JSON format enabled. Without one, search is off and the rest of the API
   works.
 
 ## Quick start
 
-Build the image and start the service with its API on port 3002:
+Each release publishes the image to GitHub's container registry, signed, with
+an SBOM and build provenance attached. Pull a release:
 
 ```bash
-git clone https://github.com/PacketPalantir/rynocrawl.git
+IMAGE=ghcr.io/packetpalantir/rynocrawl:0.3.0
+docker pull "$IMAGE"
+```
+
+A digest names one image for good. To run exactly the image a release built,
+pin the digest that the release's notes give. Then check its signature with
+[cosign](https://docs.sigstore.dev/cosign/system_config/installation/) 3 or
+later:
+
+```bash
+IMAGE=ghcr.io/packetpalantir/rynocrawl:0.3.0@sha256:<digest from the release notes>
+cosign verify \
+  --certificate-identity https://github.com/PacketPalantir/rynocrawl/.github/workflows/release.yml@refs/tags/v0.3.0 \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+  "$IMAGE"
+```
+
+cosign checks that the release workflow at tag `v0.3.0` of this repository
+signed that digest.
+[Checking a release's image](docs/development.md#checking-a-releases-image)
+shows how to check the SBOM and the provenance too.
+
+To build the image from source instead, at a release's tag:
+
+```bash
+git clone --branch v0.3.0 https://github.com/PacketPalantir/rynocrawl.git
 cd rynocrawl
 docker build -t rynocrawl service/
+IMAGE=rynocrawl
+```
 
+Start the service with its API on port 3002:
+
+```bash
 docker run -d --name rynocrawl --init --shm-size 1g --restart unless-stopped \
   --cap-drop ALL --cap-add NET_ADMIN --cap-add SETUID --cap-add SETGID --cap-add SETPCAP \
   --security-opt no-new-privileges:true \
-  -v rynocrawl-data:/data --tmpfs /tmp:nosuid,size=512m \
+  --read-only -v rynocrawl-data:/data --tmpfs /tmp:nosuid,size=512m \
+  --tmpfs /home/camoufox/.cache/fontconfig:uid=10001,gid=10001,mode=0700,size=64m \
+  --tmpfs /home/camoufox/.cache/camoufox/fontconfig:uid=10001,gid=10001,mode=0700,size=16m \
   -e API_PORT=3002 \
   -e SEARXNG_URL=http://searxng.example:8080 \
   -e CAMOUFOX_TIMEZONE=Europe/London \
   -p 127.0.0.1:3002:3002 \
-  rynocrawl
+  "$IMAGE"
 ```
 
-The API has no authentication, so this example publishes it on `127.0.0.1`
-only. The container starts as root to load its egress rules, then runs the
-service as uid 10001 with no capabilities. It needs the four capabilities
-above for that, and no `--user`. `SEARXNG_URL` turns on search. Its host must
-resolve when the container starts. Leave it out to run without search.
+This example runs the API without a key, so it publishes it on `127.0.0.1`
+only. With `API_KEYS` set, every caller needs a key
+([API keys](docs/configuration.md#api-keys)). The container starts as root to
+load its egress rules, then runs the service as uid 10001 with no
+capabilities. It needs the four capabilities above for that, and no `--user`.
+`--read-only` keeps the service from changing the image's files, the
+browser's among them. The tmpfs mounts hold what it writes outside `/data`.
+`SEARXNG_URL` turns on search. Its host must resolve when the container
+starts. Leave it out to run without search.
 [docs/configuration.md](docs/configuration.md) explains the container, the data
 volume, the time zone and every other setting.
 
@@ -135,13 +181,16 @@ final URL and status code:
 }
 ```
 
-`firecrawl-py` works too. Set the API URL to `http://127.0.0.1:3002` and use
-any value as the API key, which rynocrawl does not check.
+`firecrawl-py` works too. Set the API URL to `http://127.0.0.1:3002`. Without
+`API_KEYS`, rynocrawl does not check the API key. Any value works. With
+`API_KEYS` set, give `firecrawl-py` a key it holds.
 
 ## Using it from an AI assistant
 
 [`mcp/server.py`](mcp/server.py) connects rynocrawl to any MCP client. It
-requires Python 3.11 or later and nothing else. To add it to Claude Code:
+requires Python 3.11 or later and nothing else. Its code is the
+`mcp/rynocrawl_mcp/` package beside it, so a copy on another host takes the
+whole `mcp/` directory. To add it to Claude Code:
 
 ```bash
 claude mcp add rynocrawl -s user \
@@ -150,17 +199,19 @@ claude mcp add rynocrawl -s user \
 ```
 
 That gives scrape, map and crawl, and search when the service has
-`SEARXNG_URL`. With browser sessions enabled on the service,
-`RYNOCRAWL_SESSION_URL` and `RYNOCRAWL_SESSION_PIN` add the `browser_*` tools.
-[mcp/README.md](mcp/README.md) covers both, and where the client keeps the
-session token. [docs/browser-sessions.md](docs/browser-sessions.md) explains
-how to enable sessions and issue a token to each agent.
+`SEARXNG_URL`. For a service with `API_KEYS`, `RYNOCRAWL_API_KEY_FILE` names
+a file that holds the client's key. With browser sessions enabled on the
+service, `RYNOCRAWL_SESSION_URL` and `RYNOCRAWL_SESSION_PIN` add the
+`browser_*` tools. [mcp/README.md](mcp/README.md) covers each of these, and
+where the client keeps the session token.
+[docs/browser-sessions.md](docs/browser-sessions.md) explains how to enable
+sessions and issue a token to each agent.
 
 ## API
 
 | Request | Description |
 |---|---|
-| `POST /v2/scrape` | Reads one page as `markdown`, `html`, `rawHtml` or `links` |
+| `POST /v2/scrape` | Reads one page as `markdown`, `html`, `rawHtml`, `links` or a screenshot, and with a model set, as `json` or a `summary` |
 | `POST /v2/search` | Searches the web through SearXNG, when `SEARXNG_URL` is set |
 | `POST /v2/map` | Lists a site's pages from its sitemaps, or from the links on its start page |
 | `POST /v2/crawl` | Reads several pages of one site and returns them together |
@@ -182,9 +233,12 @@ agent has its own token.
 
 ## Security
 
-- The API has no authentication, and anyone who can reach it can load pages
-  through your connection. Keep it on `127.0.0.1` or a trusted network, or put
-  an authenticating proxy in front of it.
+- By default the API takes no key. Anyone who can reach it can load pages
+  through your connection. Keep it on `127.0.0.1` or a trusted network, or
+  set `API_KEYS` so that every caller needs a key. `GET /` stays open for
+  health checks.
+- A key crosses the network in the clear, since the API speaks plain HTTP.
+  For a caller on another network, put a TLS proxy in front of the API.
 - The API refuses requests that only a web page would send, so a page open
   in a browser on your network cannot use it as a proxy. A caller must name
   the service by IP address, send no `Origin` header, and POST
@@ -193,6 +247,14 @@ agent has its own token.
   but DNS and TCP, even for a connection that bypasses the service's proxy.
 - The `/data` volume holds the browser's cookies and the session certificate's
   private key. Treat it as a secret.
+- The `json` and `summary` formats send the page's text to the model that
+  `EXTRACT_URL` names. A page loaded with a caller's `Cookie` may be a
+  signed-in page. Its text goes to the model too.
+- The model is given the page with what trips a prompt-injection rule cut
+  out. The page sits in a block the model is told holds data. The model has
+  no tools. Its reply is scanned with the same rules before the caller reads
+  it. The rules match phrasings they know. An instruction reworded past them
+  still reaches the model, and can shape what it writes.
 
 To report a vulnerability, see [SECURITY.md](SECURITY.md). It also describes
 the threat model, each control and its known limits.
@@ -218,6 +280,36 @@ is licensed under the Mozilla Public License 2.0, and its Python library under
 MIT. Searches go through [SearXNG](https://github.com/searxng/searxng). The
 logo is set in [JetBrains Mono](https://github.com/JetBrains/JetBrainsMono),
 under the SIL Open Font License.
+
+The class and id names that mark page furniture and content containers, and
+the thresholds of the link-density test, come from
+[Trafilatura](https://github.com/adbar/trafilatura) 2.4.0 by Adrien
+Barbaresi, under the Apache License 2.0.
+[`service/rynocrawl/boilerplate.py`](service/rynocrawl/boilerplate.py) holds
+them and says what was changed. The licence's text is in
+[`service/rynocrawl/trafilatura-LICENSE.txt`](service/rynocrawl/trafilatura-LICENSE.txt).
+
+The published image carries the software it runs on, each part under its own
+licence. The SBOM attached to each release lists every package in it, with its
+version and the licence it declares.
+
+- Debian 12, from the `python:3.13-slim-bookworm` base, and the Debian packages
+  `service/install.sh` adds: GTK, X11, ALSA, D-Bus, fonts, CA certificates and
+  nftables. Many of them are GPL or LGPL. Each package's licence is in the
+  image at `/usr/share/doc/<package>/copyright`. Debian keeps the source of
+  every version it has shipped at
+  [snapshot.debian.org](https://snapshot.debian.org/).
+- Python 3.13, under the Python Software Foundation License, and the Python
+  packages in `service/requirements.txt`, each under its own licence.
+- Camoufox's browser, under the Mozilla Public License 2.0. Its source is at
+  the Camoufox link above.
+
+The `-vnc` image, built with `--build-arg VNC=on`, adds more. Debian's
+[TigerVNC](https://github.com/TigerVNC/tigervnc) X server is GPL-2.0, and
+the Mesa and LLVM libraries it pulls in are MIT and Apache-2.0 with the LLVM
+exception. Perl, which it also pulls in, is under the GPL or the Artistic
+License. [noVNC](https://github.com/novnc/noVNC) is MPL-2.0, with its pako
+library under MIT and Zlib. The default image carries none of them.
 
 rynocrawl offers a Firecrawl-compatible API so that existing tools work with
 it. It is an independent project with no affiliation to Firecrawl or Camoufox.

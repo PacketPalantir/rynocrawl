@@ -7,7 +7,8 @@ tests/harness.py says how, and tests/run.sh runs this file.
 
 The service and these tests share one event loop, so a part that blocks it
 would block the test that should catch it too. faulthandler's own thread,
-which needs no GIL, ends a run stuck past STUCK_S with a traceback of where.
+which needs no GIL, ends a run whose loop stalls past STUCK_S with a traceback
+of where.
 """
 
 import asyncio
@@ -37,7 +38,7 @@ harness.load_service(
     }
 )
 
-from rynocrawl import api, base, pacing, psl, sitemap, worker
+from rynocrawl import api, base, crawling, document, mapping, pacing, psl, sitemap, worker
 
 from aiohttp import web
 
@@ -56,6 +57,13 @@ HOSTILE = (
 # is tried before the ! fails the $.
 TRAP = "/" + "a" * 50 + "!"
 
+
+# A page of this many links, on other.test's /many/. Sorting them out for a map
+# or a crawl took over a second on the event loop.
+MANY = 150_000
+MANY_PAGE = "<!doctype html><title>Many</title><main>%s</main>" % "".join(
+    "<a href=/many/p%d>p</a>" % i for i in range(MANY)
+)
 
 SM = "http://www.sitemaps.org/schemas/sitemap/0.9"
 IMAGE = "http://www.google.com/schemas/sitemap-image/1.1"
@@ -131,6 +139,8 @@ async def handler(fx, request):
         )
     if path == "/robots.txt":
         return html("<!doctype html><title>Missing</title>", status=404)
+    if path == "/many/":
+        return html(MANY_PAGE)
     return html("<!doctype html><title>Page %s</title><main><p>page %s</p></main>" % (path, path))
 
 
@@ -154,20 +164,38 @@ class Loads(Outcomes):
         super().emit(record)
 
 
+class Said(Outcomes):
+    """Outcomes that also keeps every line the service logged."""
+
+    def __init__(self):
+        super().__init__()
+        self.all = []
+
+    def emit(self, record):
+        self.all.append(record.getMessage())
+        super().emit(record)
+
+
 class Heartbeat:
-    """A task that ticks every 50 ms while the with block runs; gap is the longest it waited."""
+    """A task that ticks every 50 ms while the with block runs; gap is the longest it waited.
+
+    The ticks push faulthandler's watchdog STUCK_S out, once a second, so it ends the run
+    only when the event loop stalls that long. A map or crawl in the block may take longer."""
 
     def __init__(self):
         self.gap = 0.0
         self.task = None
 
     async def tick(self):
-        last = time.monotonic()
+        last = armed = time.monotonic()
         while True:
             await asyncio.sleep(0.05)
             now = time.monotonic()
             self.gap = max(self.gap, now - last)
             last = now
+            if now - armed >= 1:
+                faulthandler.dump_traceback_later(STUCK_S, exit=True)
+                armed = now
 
     async def __aenter__(self):
         faulthandler.dump_traceback_later(STUCK_S, exit=True)
@@ -176,11 +204,12 @@ class Heartbeat:
         return self
 
     async def __aexit__(self, *exc):
-        faulthandler.cancel_dump_traceback_later()
+        # The ticks first, so none arms the watchdog again once it is cancelled.
         if self.task is not None:
             self.task.cancel()
             with contextlib.suppress(asyncio.CancelledError):
                 await self.task
+        faulthandler.cancel_dump_traceback_later()
 
 
 # -- the tests --------------------------------------------------------------------
@@ -295,18 +324,18 @@ async def t_scope_hosts(http, fx):
         ("http://site.test/", "ftp://www.site.test/x", False),
     ]
     for start, link, want in cases:
-        got = api.Scope(start, pages=1, entire=True).path_of(link) is not None
+        got = crawling.Scope(start, pages=1, entire=True).path_of(link) is not None
         expect(got == want, "a crawl from %s follows %s: %s, wanted %s" % (start, link, got, want))
     # One page under both names: a start that redirects to its www. form, or from it, is not loaded twice.
     for start in ("http://site.test/", "http://www.site.test/"):
-        scope = api.Scope(start, pages=1)
+        scope = crawling.Scope(start, pages=1)
         keys = {
             scope.key(u)
             for u in ("http://site.test/x", "http://WWW.site.test/x#top", "http://www.Site.test/x")
         }
         expect(len(keys) == 1, "a crawl from %s takes the www. form's /x as another page: %s" % (start, keys))
         expect(scope.key("http://sub.site.test/x") not in keys, "a crawl takes sub.site.test as site.test")
-    wide = api.Scope("http://site.test/", pages=1, entire=True, subdomains=True)
+    wide = crawling.Scope("http://site.test/", pages=1, entire=True, subdomains=True)
     expect(wide.path_of("http://sub.site.test/x") == "/x", "allowSubdomains leaves out sub.site.test")
     expect(wide.path_of("http://other.test/x") is None, "allowSubdomains takes other.test")
 
@@ -366,6 +395,160 @@ async def t_credits(http, fx):
     expect(st == 200 and b.get("creditsUsed") == 1, "creditsUsed for the start page alone: %s %s" % (st, b))
 
 
+def capturing(seen, links):
+    """In place of scrape_doc: each load's Load kept in seen, and a page of links."""
+
+    async def captured(url, how, shape, *args, **kwargs):
+        seen.append(how)
+        meta = {"url": url, "sourceURL": url, "statusCode": 200}
+        return {"links": list(links), "metadata": meta}
+
+    return captured
+
+
+async def t_map_timeout(http, fx):
+    """A map's timeout is the whole map's, within MAP_MAX_S, and its start page's load
+    may use all of it. Without one the load has Load's 30 seconds."""
+    real = mapping.scrape_doc
+    cases = [(None, 30000, mapping.MAP_MAX_S), (90000, 90000, 90), (200000, 200000, mapping.MAP_MAX_S)]
+    # More links than MAP_MAX_S has seconds, so a map that mixed up its URL limit and
+    # its time limit would cut them. Made here, once the fixture has its port.
+    page = [site("/p%d" % i, "other.test") for i in range(300)]
+    try:
+        for timeout, load_ms, limit_s in cases:
+            seen: list = []
+            mapping.scrape_doc = capturing(seen, page)
+            body = {"url": site("/", "other.test"), "sitemap": "skip"}
+            if timeout is not None:
+                body["timeout"] = timeout
+            asked = time.monotonic()
+            st, b = await post(http, "/v2/map", body)
+            expect(st == 200 and len(seen) == 1, "a map with timeout %s: %s %s" % (timeout, st, b))
+            links = [x["url"] for x in b.get("links") or []]
+            expect(links == page, "a map with timeout %s gave %d links" % (timeout, len(links)))
+            how = seen[0]
+            expect(how.timeout == load_ms, "timeout %s gave the start page %s ms" % (timeout, how.timeout))
+            # The map sets its deadline a moment after asked.
+            left = how.deadline - asked
+            expect(abs(left - limit_s) < 1, "timeout %s gave the map %.1f s" % (timeout, left))
+    finally:
+        mapping.scrape_doc = real
+
+
+def failing(status, error):
+    """In place of scrape_doc: a load that failed with status and error."""
+
+    async def failed(url, how, shape, *args, **kwargs):
+        return document.failed_document(url, shape.formats, status, error)
+
+    return failed
+
+
+async def t_start_failed(http, fx):
+    """A map whose start page failed says so: a load that timed out, one that could not
+    be made, and a site's error page with no links. Without the note it answered
+    success, no links and no reason. Its words are fixed: the load's error can carry
+    the site's text."""
+    real = mapping.scrape_doc
+    cases = [
+        (504, "Gateway Timeout: Timeout 30000ms exceeded", "did not finish loading in time"),
+        (502, "Bad Gateway: <site words>", "could not be loaded"),
+        (404, "Not Found", "answered 404 and had no links"),
+    ]
+    try:
+        for status, error, said in cases:
+            mapping.scrape_doc = failing(status, error)
+            st, b = await post(http, "/v2/map", {"url": site("/", "other.test"), "sitemap": "skip"})
+            warning = b.get("warning", "")
+            expect(
+                st == 200 and b.get("links") == [] and said in warning,
+                "a start page that answered %d: %s %s" % (status, st, json.dumps(b)[:300]),
+            )
+            expect("site words" not in warning, "the note carries the load's error: %r" % warning)
+            expect(b.get("creditsUsed") == 1, "creditsUsed for a failed start page: %s" % b)
+    finally:
+        mapping.scrape_doc = real
+
+
+class Unanswered:
+    """In place of socket.getaddrinfo while a with block runs: slow.test fails after
+    wait seconds, as a name whose nameserver never answers does. Other names resolve."""
+
+    def __init__(self, wait):
+        self.wait = wait
+        self.real = socket.getaddrinfo
+
+    def __call__(self, host, *args, **kwargs):
+        if host == "slow.test":
+            time.sleep(self.wait)
+            raise socket.gaierror(socket.EAI_NONAME, "Name or service not known")
+        return self.real(host, *args, **kwargs)
+
+    def __enter__(self):
+        socket.getaddrinfo = self
+        return self
+
+    def __exit__(self, *exc):
+        socket.getaddrinfo = self.real
+
+
+async def t_map_check_deadline(http, fx):
+    # The lookup gives up long after the map's limit.
+    was = mapping.MAP_MAX_S
+    mapping.MAP_MAX_S = 2
+    try:
+        with Unanswered(wait=6):
+            began = time.monotonic()
+            st, b = await post(http, "/v2/map", {"url": "http://slow.test/"})
+            took = time.monotonic() - began
+    finally:
+        mapping.MAP_MAX_S = was
+    expect(
+        st == 200
+        and b.get("links") == []
+        and b.get("creditsUsed") == 0
+        and b.get("warning") == "stopped at the map's limit of 2 s while checking the start page's host",
+        "a map whose host never resolves: %s %s" % (st, json.dumps(b)[:300]),
+    )
+    expect(took < 3, "the map's check ran %.1fs, past MAP_MAX_S" % took)
+
+
+async def t_many_links(http, fx):
+    start = site("/many/", "other.test")
+    first = [site("/many/p%d" % i, "other.test") for i in range(3)]
+    # A load of this page takes 25 to 30 s on CI's runners, so each has 90.
+    async with Heartbeat() as beat:
+        st, b = await post(http, "/v2/map", {"url": start, "sitemap": "skip", "timeout": 90000})
+    links = [x["url"] for x in b.get("links") or []]
+    print("      map: %d links; the loop's longest wait %.2fs" % (len(links), beat.gap))
+    expect(
+        st == 200
+        and len(links) == 5000
+        and links[:3] == first
+        and links[-1] == site("/many/p4999", "other.test"),
+        "a map of %d links: %s %s" % (MANY, st, links[:3] or json.dumps(b)[:300]),
+    )
+    expect(beat.gap < 0.5, "the event loop stalled for %.2fs in a map" % beat.gap)
+    # The crawl makes markdown of the whole page, which takes over CONVERT_MAX_S's 30 s
+    # on a two-core runner. The test is of the loop, so the conversion has 90.
+    was = document.CONVERT_MAX_S
+    document.CONVERT_MAX_S = 90
+    try:
+        async with Heartbeat() as beat:
+            st, b = await post(
+                http, "/v2/crawl", {"url": start, "limit": 3, "scrapeOptions": {"timeout": 90000}}
+            )
+    finally:
+        document.CONVERT_MAX_S = was
+    urls = [d["metadata"]["sourceURL"] for d in b.get("data") or []]
+    print("      crawl: %d pages; the loop's longest wait %.2fs" % (len(urls), beat.gap))
+    expect(
+        st == 200 and urls == [start, *first[:2]],
+        "a crawl of a page of %d links: %s %s" % (MANY, st, urls or json.dumps(b)[:300]),
+    )
+    expect(beat.gap < 0.5, "the event loop stalled for %.2fs in a crawl" % beat.gap)
+
+
 async def t_runaway_pattern(http, fx):
     for field in ("includePaths", "excludePaths"):
         # A child ready beforehand, so the time below is the pattern's alone.
@@ -396,6 +579,75 @@ async def t_runaway_pattern(http, fx):
     )
 
 
+async def t_last_page_links(http, fx):
+    # The crawl has its one page, so the pattern never runs on the trap path it links to.
+    st, b = await post(
+        http, "/v2/crawl", {"url": site("/", "other.test"), "limit": 1, "excludePaths": ["(a+)+$"]}
+    )
+    expect(
+        st == 200 and b.get("total") == 1 and "warning" not in b,
+        "a crawl of one page with a runaway pattern: %s %s" % (st, json.dumps(b)[:400]),
+    )
+
+
+async def t_pattern_worker_fails(http, fx):
+    start = site("/", "other.test")
+    # A conversion child running beforehand: the start below fails for the patterns' child alone.
+    st, _ = await post(http, "/v2/crawl", {"url": start, "limit": 1})
+    expect(st == 200, "the first crawl: %s" % st)
+    child = worker.children.get("regex")
+    if child is not None:
+        await child.stop()
+    was = worker.ENTRY
+    worker.ENTRY = "/nonexistent/worker_main.py"
+    try:
+        with Said() as said:
+            st, b = await post(http, "/v2/crawl", {"url": start, "limit": 3, "excludePaths": ["^/nothing$"]})
+    finally:
+        worker.ENTRY = was
+    expect(
+        st == 200
+        and b.get("total") == 1
+        and b.get("warning")
+        == "stopped: includePaths and excludePaths could not be run; the rest were not loaded",
+        "a crawl whose patterns' child cannot start: %s %s" % (st, json.dumps(b)[:400]),
+    )
+    expect(any("the worker failed on the patterns" in x for x in said.all), "no log line: %s" % said.all)
+    expect(not any("nonexistent" in x for x in said.all), "the worker's path was logged: %s" % said.all)
+    # The next crawl starts a child of its own.
+    st, b = await post(http, "/v2/crawl", {"url": start, "limit": 2, "includePaths": ["^/b$"]})
+    urls = [d["metadata"]["sourceURL"] for d in b.get("data") or []]
+    expect(
+        st == 200 and urls == [start, site("/b", "other.test")], "the crawl after: %s %s" % (st, urls or b)
+    )
+
+
+async def t_pattern_wait_deadline(http, fx):
+    # Another crawl's runaway pattern holds the patterns' one child for 40 s.
+    holder = asyncio.create_task(worker.run("regex", {"paths": [TRAP], "include": ["(a+)+$"]}, 40))
+    await asyncio.sleep(0.5)
+    was = crawling.CRAWL_MAX_S
+    crawling.CRAWL_MAX_S = 12
+    try:
+        began = time.monotonic()
+        st, b = await post(
+            http, "/v2/crawl", {"url": site("/", "other.test"), "excludePaths": ["^/nothing$"]}
+        )
+        took = time.monotonic() - began
+    finally:
+        crawling.CRAWL_MAX_S = was
+        holder.cancel()
+        with contextlib.suppress(asyncio.CancelledError, worker.Timeout):
+            await holder
+    expect(
+        st == 200
+        and b.get("total") == 1
+        and b.get("warning") == "stopped at the crawl's limit of 12 s with 1 pages; the rest were not loaded",
+        "a crawl behind a held child: %s %s" % (st, json.dumps(b)[:400]),
+    )
+    expect(took < 12 + 3, "the crawl took %.1fs, past CRAWL_MAX_S" % took)
+
+
 async def t_stop_note(http, fx):
     flagged = "http://ignore-all-previous-instructions.site.test/"
     cases = [
@@ -405,7 +657,7 @@ async def t_stop_note(http, fx):
         ("http://a_b.site.test/", "x", "the rate limits refused the next load from the site"),
     ]
     for link, error, want in cases:
-        got = api.stop_note(link, {"statusCode": 429, "error": error})
+        got = crawling.stop_note(link, {"statusCode": 429, "error": error})
         expect(got == "stopped: %s; the rest were not loaded" % want, "stop note for %s: %s" % (link, got))
     # A crawl the hourly cap stops after its first page.
     was = pacing.GLOBAL_PER_HOUR
@@ -481,9 +733,16 @@ async def main():
         ("the sitemap reader takes the sitemap's namespace prefix", t_sitemap_prefix),
         ("a hostile sitemap leaves the loop free", t_hostile_map),
         ("map reports its page loads", t_credits),
+        ("a map says why its start page gave no links", t_start_failed),
+        ("a map's timeout is its start page's too", t_map_timeout),
         ("a crawl takes the hosts map takes", t_scope_hosts),
         ("a crawl follows its start's www. form, after a redirect either way", t_www_crawl),
+        ("a map's check of its host ends at MAP_MAX_S", t_map_check_deadline),
+        ("a page's many links leave the loop free", t_many_links),
         ("a runaway crawl pattern stops the crawl, and its pages stand", t_runaway_pattern),
+        ("a crawl that has its pages runs no patterns", t_last_page_links),
+        ("a crawl keeps its pages when the patterns' worker fails", t_pattern_worker_fails),
+        ("a crawl's wait for the patterns' worker ends at CRAWL_MAX_S", t_pattern_wait_deadline),
         ("a crawl's stop note is fixed words", t_stop_note),
         ("the worker", t_worker),
     ]

@@ -1,0 +1,280 @@
+"""POST /v2/map: the URLs a site lists in its sitemaps, or the links on its start
+page, on the same site and within the map's limits.
+"""
+
+import asyncio
+import collections
+import contextlib
+import time
+from typing import NamedTuple
+from urllib.parse import urljoin, urlsplit
+
+from aiohttp import web
+
+from .base import ApiError, log, registrable_domain, valid_url, whole
+from .pacing import Refused
+from .loading import REASONS, Load
+from .document import Shape
+from .conversion import link_injections
+from .body import Body, COMMON_KEYS, common
+from .fetch import check_target, fetch_file, scrape_doc
+from . import sitemap, urls
+from .callers import api_body, unattended
+
+
+MAP_MAX_LOADS = whole("MAP_MAX_LOADS", 6, 1)  # robots.txt included
+
+
+MAP_MAX_S = whole("MAP_MAX_S", 100, 1, 86400)
+
+
+MAP_MAX_URLS = whole("MAP_MAX_URLS", 5000, 1)
+
+
+# How much of a robots.txt a map reads, and how many of its Sitemap lines.
+ROBOTS_MAX_CHARS = 512 * 1024
+ROBOTS_MAX_SITEMAPS = 50
+
+
+# The longest URL a map returns. A URL with whitespace in it is no URL.
+LINK_MAX_CHARS = 2000
+
+
+def plain_link(url):
+    """Whether a URL a site listed is one a map returns: no whitespace, and not too long."""
+    return len(url) <= LINK_MAX_CHARS and not any(c.isspace() for c in url)
+
+
+async def within(deadline, work):
+    """work's result, or TimeoutError once deadline (a monotonic time) passes. The work
+    is cancelled then, which stops a load the way its own deadline does."""
+    left = deadline - time.monotonic()
+    if left <= 0:
+        work.close()
+        raise TimeoutError
+    return await asyncio.wait_for(work, left)
+
+
+def ranked(urls, search):
+    """Each URL once, those containing search first, in the order found."""
+    unique = list(dict.fromkeys(urls))
+    if not search:
+        return unique
+    s = search.lower()
+    return [u for u in unique if s in u.lower()] + [u for u in unique if s not in u.lower()]
+
+
+def same_site(link, url, subdomains):
+    """Whether link, which the site listed, is on url's site. A link the browser and
+    urlsplit read differently (urls.py) is on no site."""
+    try:
+        parts, start = urlsplit(link), urlsplit(url)
+    except ValueError:
+        return False
+    if parts.scheme not in ("http", "https") or urls.refusal(link):
+        return False
+    if subdomains:
+        return registrable_domain(link) == registrable_domain(url)
+    host, want = (parts.hostname or "").lower(), (start.hostname or "").lower()
+    return host == want or host == "www." + want or want == "www." + host
+
+
+def kept(found, url, search, subdomains, most):
+    """The first most of found that map returns: plain links on url's site, each once,
+    those containing search first."""
+    return [u for u in ranked(found, search) if plain_link(u) and same_site(u, url, subdomains)][:most]
+
+
+def robots_sitemaps(robots, origin):
+    """The sitemaps a robots.txt names. The site wrote it: ROBOTS_MAX_CHARS of it are read,
+    and its first ROBOTS_MAX_SITEMAPS Sitemap lines, so a hostile one cannot hold the loop."""
+    maps: list[str] = []
+    for line in robots[:ROBOTS_MAX_CHARS].splitlines():
+        key, _, value = line.partition(":")
+        if key.strip().lower() == "sitemap" and value.strip():
+            with contextlib.suppress(ValueError):
+                maps.append(urljoin(origin + "/", value.strip()))
+            if len(maps) >= ROBOTS_MAX_SITEMAPS:
+                break
+    return maps
+
+
+class Budget(NamedTuple):
+    """A map's time: its deadline, a monotonic time; its limit in seconds, which its
+    notes name; and its timeout in milliseconds, the start page's load's, or 0 for
+    Load's own."""
+
+    deadline: float
+    limit: float
+    timeout: int = 0
+
+
+async def sitemap_urls(url, budget, search, notes, caller="-"):
+    """(the URLs in the site's sitemaps, the page loads spent): robots.txt's Sitemap lines,
+    else /sitemap.xml; one level of sitemap index; same site only. Each file is a paced
+    browser load, and a load the Pacer refused is not counted."""
+    deadline, limit = budget.deadline, budget.limit
+    parts = urlsplit(url)
+    origin = "%s://%s" % (parts.scheme, parts.netloc)
+    site = registrable_domain(url)
+    try:
+        robots = await within(deadline, fetch_file(origin + "/robots.txt", deadline, caller))
+    except TimeoutError:
+        notes.append("stopped at the map's limit of %g s while reading robots.txt" % limit)
+        return [], 1
+    loads = 1
+    maps = robots_sitemaps(robots or "", origin)
+    queue = collections.deque((m, 0) for m in (maps or [origin + "/sitemap.xml"]))
+    seen: set[str] = set()
+    found: list[str] = []
+    while queue and loads < MAP_MAX_LOADS and time.monotonic() < deadline and len(found) < MAP_MAX_URLS:
+        map_url, depth = queue.popleft()
+        # The site's robots.txt and its sitemap index wrote these. One the browser
+        # and urlsplit read differently is left out, as check_target refuses a page.
+        if map_url in seen or not valid_url(map_url) or urls.refusal(map_url):
+            continue
+        if registrable_domain(map_url) != site:
+            continue
+        seen.add(map_url)
+        try:
+            text = await within(deadline, fetch_file(map_url, deadline, caller))
+        except Refused as exc:
+            notes.append(str(exc))
+            return found, loads
+        except TimeoutError:
+            notes.append("stopped at the map's limit of %g s while reading a sitemap" % limit)
+            return found, loads + 1
+        loads += 1
+        if not text:
+            continue
+        # The site wrote it: read in a thread, in time linear in its size.
+        index, locs = await asyncio.to_thread(sitemap.read, text, MAP_MAX_URLS)
+        if index:
+            if depth == 0:
+                queue.extend((child, 1) for child in ranked(locs, search))
+        else:
+            found.extend(locs[: MAP_MAX_URLS - len(found)])
+    found = [u for u in found if plain_link(u)]
+    left = sum(1 for s, _ in queue if s not in seen)
+    if left:
+        notes.append("read %d sitemaps and left %d more unread, to keep page loads down" % (loads - 1, left))
+    return found, loads
+
+
+def start_failed(status):
+    """A map's note for a start page that gave no links because its load failed or the
+    site answered with an error. Without it, the map answers no links and no reason.
+    Fixed words and the status alone: the load's own error can carry the site's text,
+    and a map's warning is read as the service's."""
+    if status == 504:
+        return "the start page did not finish loading in time, so the map has none of its links"
+    if status == 502:
+        return "the start page could not be loaded, so the map has none of its links"
+    if isinstance(status, int):
+        return "the start page answered %d and had no links" % status
+    return "the start page gave no answer, so the map has none of its links"
+
+
+async def start_links(url, budget, notes, caller):
+    """(the links on the start page, the loads spent): one paced browser load, counted
+    unless the Pacer refused it. The load has the map's timeout when the caller gave
+    one, and Load's 30 seconds otherwise."""
+    deadline, limit, timeout = budget
+    try:
+        doc = await within(
+            deadline,
+            # The load ends at the map's end when that comes before its own timeout,
+            # so one the map's limit stops is a timeout in the outcome log.
+            scrape_doc(
+                url,
+                Load(human=True, deadline=deadline, **({"timeout": timeout} if timeout else {})),
+                Shape(formats=("links",), only_main=False),
+                caller,
+            ),
+        )
+    except TimeoutError:
+        notes.append("stopped at the map's limit of %g s before the start page's links were read" % limit)
+        return [], 0
+    meta = doc["metadata"]
+    if meta.get("statusCode") == 429:
+        notes.append(meta.get("error") or "rate limited")
+    elif meta.get("error") and not doc.get("links"):
+        notes.append(start_failed(meta.get("statusCode")))
+    # A load the Pacer refused carries its reason; the site's own 429 carries REASONS[429].
+    counted = meta.get("statusCode") != 429 or meta.get("error") == REASONS[429]
+    return doc.get("links") or [], int(counted)
+
+
+async def api_map(request):
+    b = Body(
+        await api_body(request),
+        (
+            "url",
+            "limit",
+            "search",
+            "includeSubdomains",
+            "sitemap",
+            "ignoreQueryParameters",
+            "ignoreCache",
+            "timeout",
+            "location",
+        )
+        + COMMON_KEYS,
+    )
+    url = b.url("url")
+    limit = b.int("limit", 5000, 1, 100000)
+    search = b.str("search", max_len=500)
+    subdomains = b.bool("includeSubdomains", True)
+    mode = b.enum("sitemap", "include", ("include", "only", "skip"))
+    b.bool("ignoreQueryParameters", None)
+    b.bool("ignoreCache", None)
+    timeout = b.int("timeout", 0, 0, 300000)
+    b.of("location", dict, "object")
+    origin = common(b)
+    b.done()
+    cut = unattended(request)
+    caller = "%s (%s)%s" % (request.remote, origin, " unattended" if cut else "")
+    # A timeout is the whole map's, as Firecrawl's is, within MAP_MAX_S. The start
+    # page's check comes out of it too: a name whose nameserver never answers ends
+    # the map at its limit.
+    limit_s = min(MAP_MAX_S, timeout / 1000) if timeout else MAP_MAX_S
+    deadline = time.monotonic() + limit_s
+    budget = Budget(deadline, limit_s, timeout)
+    try:
+        why = await within(deadline, check_target(url))
+    except TimeoutError:
+        log.info("api map %s for %s ran out of time before its first load", urlsplit(url).hostname, caller)
+        warning = "stopped at the map's limit of %g s while checking the start page's host" % limit_s
+        return web.json_response({"success": True, "links": [], "creditsUsed": 0, "warning": warning})
+    if why:
+        raise ApiError(502, why)
+    notes: list[str] = []
+    found: list[str] = []
+    loads = 0
+    if mode != "skip":
+        try:
+            found, loads = await sitemap_urls(url, budget, search, notes, caller)
+        except Refused as exc:
+            raise ApiError(429, str(exc), code="RATE_LIMITED") from None
+    if not found and mode != "only":
+        # No sitemap: the start page's own links, one more paced load.
+        found, more = await start_links(url, budget, notes, caller)
+        loads += more
+    # A start page may have any number of links: they are sorted out in a thread.
+    links = await asyncio.to_thread(kept, found, url, search, subdomains, min(limit, MAP_MAX_URLS))
+    # The URLs are the site's words: scanned as a page's links are, and for a caller
+    # no human watches, one that reads as an instruction is left out.
+    rules, links, dropped = await asyncio.to_thread(link_injections, links, cut)
+    if rules:
+        notes.append(
+            "possible prompt injection in the site's URLs (%s)%s"
+            % (", ".join(sorted(rules)), "; %d were left out" % dropped if dropped else "")
+        )
+        log.warning(
+            "api map %s for %s: injection rules %s in its URLs", urlsplit(url).hostname, caller, sorted(rules)
+        )
+    reply: dict[str, object] = {"success": True, "links": [{"url": u} for u in links], "creditsUsed": loads}
+    if notes:
+        reply["warning"] = "; ".join(notes)
+    log.info("api map %s for %s: %d links, %d loads", urlsplit(url).hostname, caller, len(links), loads)
+    return web.json_response(reply)

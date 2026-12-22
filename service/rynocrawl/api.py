@@ -1,49 +1,27 @@
 """The API on API_PORT: the part of Firecrawl's /v2 an agent reads the web with,
-scrape, search, map and a small synchronous crawl.
+scrape, search, map and a small synchronous crawl. The app, GET /, scrape and
+search are here. Map is in mapping.py and crawl in crawling.py.
 """
 
-import asyncio
-import collections
-import contextlib
-import re
 import time
-from dataclasses import dataclass, replace
-from urllib.parse import urljoin, urlsplit
+from dataclasses import replace
 
 from aiohttp import ClientSession, ClientTimeout, web
 
-from . import __version__, egress
-from .base import (
-    SEARXNG_URL,
-    ApiError,
-    first_line,
-    log_line,
-    log,
-    network_list,
-    registrable_domain,
-    remote_ip,
-    valid_url,
-    whole,
-)
+from . import __version__, egress, extract
+from .base import SEARXNG_URL, ApiError, first_line, log_line, log, valid_url, whole
 from .browser import holder, sessions
-from .pacing import MAX_QUEUE_MS, Refused, pacer
-from .loading import LOAD_BASE_S, REASONS, SHOT_S, Load
-from .injection import CUT_MARK, injection_rules, log_injection, safe_host
-from .document import CONVERT_MAX_S, PDF_MAX_S, Shape, crawl_skip, link_injections
+from .pacing import MAX_QUEUE_MS, pacer
+from .loading import LOAD_BASE_S, reply_margin
+from .screenshot import SHOT_S
+from .injection import CUT_MARK, injection_rules, log_injection
+from .document import CONVERT_MAX_S, PAGE_TEXT, PAGE_UNREAD, PDF_MAX_S
 from .body import Body, COMMON_KEYS, MISSING, SCRAPE_ELSEWHERE, SCRAPE_KEYS, common, scrape_options
-from .fetch import check_target, fetch_file, scrape_doc
-from . import sitemap, urls, worker
-from .gate import gate, note
-
-
-# The API's callers no human watches, such as an agent on a schedule: what reads
-# as a prompt injection is cut from their pages, not only flagged.
-UNATTENDED_CALLERS = network_list("UNATTENDED_CALLERS")
-
-
-def unattended(request):
-    source = remote_ip(request)
-    return source is not None and any(source in net for net in UNATTENDED_CALLERS)
+from .fetch import scrape_doc
+from .gate import gate, keyed, logged_path, note
+from .callers import api_body, unattended
+from .crawling import CRAWL_MAX_PAGES, CRAWL_MAX_S, api_crawl, api_crawl_status
+from .mapping import MAP_MAX_S, MAP_MAX_URLS, api_map
 
 
 API_PORT = whole("API_PORT", 0, 0, 65535)
@@ -59,148 +37,6 @@ SEARCH_OFF = (
 )
 
 
-CRAWL_MAX_PAGES = whole("CRAWL_MAX_PAGES", 10, 1)
-
-
-CRAWL_MAX_S = whole("CRAWL_MAX_S", 300, 1, 86400)
-
-
-MAP_MAX_LOADS = whole("MAP_MAX_LOADS", 6, 1)  # robots.txt included
-
-
-MAP_MAX_S = whole("MAP_MAX_S", 100, 1, 86400)
-
-
-MAP_MAX_URLS = whole("MAP_MAX_URLS", 5000, 1)
-
-
-# How much of a robots.txt a map reads, and how many of its Sitemap lines.
-ROBOTS_MAX_CHARS = 512 * 1024
-ROBOTS_MAX_SITEMAPS = 50
-
-
-# The longest URL a map returns. A URL with whitespace in it is no URL.
-LINK_MAX_CHARS = 2000
-
-
-def plain_link(url):
-    """Whether a URL a site listed is one a map returns: no whitespace, and not too long."""
-    return len(url) <= LINK_MAX_CHARS and not any(c.isspace() for c in url)
-
-
-async def within(deadline, work):
-    """work's result, or TimeoutError once deadline (a monotonic time) passes. The work
-    is cancelled then, which stops a load the way its own deadline does."""
-    left = deadline - time.monotonic()
-    if left <= 0:
-        work.close()
-        raise TimeoutError
-    return await asyncio.wait_for(work, left)
-
-
-# A crawl stops at this many pages in a row its site did not answer (502 or 504):
-# each is a full load's wait, spent on a site that is down.
-CRAWL_UNANSWERED = 2
-
-
-# A crawl's includePaths and excludePaths are the caller's regular expressions,
-# run on paths the site wrote: all of a page's links go to the worker in one
-# job, which has PATTERN_MAX_S, and each path is cut to PATH_MAX_CHARS first.
-PATTERN_MAX_S = 1
-
-
-PATH_MAX_CHARS = 2000
-
-
-def ranked(urls, search):
-    """Each URL once, those containing search first, in the order found."""
-    unique = list(dict.fromkeys(urls))
-    if not search:
-        return unique
-    s = search.lower()
-    return [u for u in unique if s in u.lower()] + [u for u in unique if s not in u.lower()]
-
-
-def same_site(link, url, subdomains):
-    """Whether link, which the site listed, is on url's site. A link the browser and
-    urlsplit read differently (urls.py) is on no site."""
-    try:
-        parts, start = urlsplit(link), urlsplit(url)
-    except ValueError:
-        return False
-    if parts.scheme not in ("http", "https") or urls.refusal(link):
-        return False
-    if subdomains:
-        return registrable_domain(link) == registrable_domain(url)
-    host, want = (parts.hostname or "").lower(), (start.hostname or "").lower()
-    return host == want or host == "www." + want or want == "www." + host
-
-
-def robots_sitemaps(robots, origin):
-    """The sitemaps a robots.txt names. The site wrote it: ROBOTS_MAX_CHARS of it are read,
-    and its first ROBOTS_MAX_SITEMAPS Sitemap lines, so a hostile one cannot hold the loop."""
-    maps: list[str] = []
-    for line in robots[:ROBOTS_MAX_CHARS].splitlines():
-        key, _, value = line.partition(":")
-        if key.strip().lower() == "sitemap" and value.strip():
-            with contextlib.suppress(ValueError):
-                maps.append(urljoin(origin + "/", value.strip()))
-            if len(maps) >= ROBOTS_MAX_SITEMAPS:
-                break
-    return maps
-
-
-async def sitemap_urls(url, deadline, search, notes, caller="-"):
-    """(the URLs in the site's sitemaps, the page loads spent): robots.txt's Sitemap lines,
-    else /sitemap.xml; one level of sitemap index; same site only. Each file is a paced
-    browser load, and a load the Pacer refused is not counted."""
-    parts = urlsplit(url)
-    origin = "%s://%s" % (parts.scheme, parts.netloc)
-    site = registrable_domain(url)
-    try:
-        robots = await within(deadline, fetch_file(origin + "/robots.txt", deadline, caller))
-    except TimeoutError:
-        notes.append("stopped at the map's limit of %d s while reading robots.txt" % MAP_MAX_S)
-        return [], 1
-    loads = 1
-    maps = robots_sitemaps(robots or "", origin)
-    queue = collections.deque((m, 0) for m in (maps or [origin + "/sitemap.xml"]))
-    seen: set[str] = set()
-    found: list[str] = []
-    while queue and loads < MAP_MAX_LOADS and time.monotonic() < deadline and len(found) < MAP_MAX_URLS:
-        map_url, depth = queue.popleft()
-        # The site's robots.txt and its sitemap index wrote these. One the browser
-        # and urlsplit read differently is left out, as check_target refuses a page.
-        if map_url in seen or not valid_url(map_url) or urls.refusal(map_url):
-            continue
-        if registrable_domain(map_url) != site:
-            continue
-        seen.add(map_url)
-        try:
-            text = await within(deadline, fetch_file(map_url, deadline, caller))
-        except Refused as exc:
-            notes.append(str(exc))
-            return found, loads
-        except TimeoutError:
-            notes.append("stopped at the map's limit of %d s while reading a sitemap" % MAP_MAX_S)
-            return found, loads + 1
-        loads += 1
-        if not text:
-            continue
-        # The site wrote it: read in a thread, in time linear in its size.
-        index, locs = await asyncio.to_thread(sitemap.read, text, MAP_MAX_URLS)
-        if index:
-            if depth == 0:
-                queue.extend((child, 1) for child in ranked(locs, search))
-        else:
-            found.extend(locs[: MAP_MAX_URLS - len(found)])
-    found = [u for u in found if plain_link(u)]
-    left = sum(1 for s, _ in queue if s not in seen)
-    if left:
-        notes.append("read %d sitemaps and left %d more unread, to keep page loads down" % (loads - 1, left))
-    return found, loads
-
-
 @web.middleware
 async def api_failures(request, handler):
     try:
@@ -213,10 +49,10 @@ async def api_failures(request, handler):
         refused = ApiError(
             exc.status,
             "%s %s: this service answers POST /v2/scrape, /v2/search, /v2/map and /v2/crawl"
-            % (request.method, request.path),
+            % (request.method, logged_path(request)),
         )
     except Exception as exc:
-        log.warning("api %s failed: %s", request.path, log_line(exc))
+        log.warning("api %s failed: %s", logged_path(request), log_line(exc))
         return web.json_response({"success": False, "error": first_line(exc)}, status=500)
     if not refused.logged:
         # Once a minute per caller and code, so a caller in a loop cannot fill the log.
@@ -224,40 +60,28 @@ async def api_failures(request, handler):
     return web.json_response({"success": False, **refused.body}, status=refused.status)
 
 
-async def api_body(request):
-    try:
-        return await request.json()
-    except web.HTTPException:
-        raise
-    except Exception:
-        raise ApiError(
-            400,
-            "Bad Request",
-            details=[{"code": "invalid_json", "path": [], "message": "the body must be JSON"}],
-        ) from None
-
-
 async def api_root(request):
+    """GET / and HEAD /, which take no key. With API_KEYS set, a request without a key
+    it holds gets the service's health, version, limits and search alone. The other
+    fields say what the service is doing for callers with keys, such as the sites
+    that blocked it."""
     try:
         browser = await holder.ensure()
     except Exception as exc:
         return web.json_response(
             {"success": False, "status": "unhealthy", "error": first_line(exc)}, status=503
         )
-    return web.json_response(
-        {
-            "service": "rynocrawl",
-            "version": __version__,
-            "status": "healthy",
-            "activePages": holder.active,
-            "sessions": len(sessions),
-            "pacer": pacer.snapshot(),
-            "browser": browser.version,
-            "egress": egress.status(),
-            "limits": api_limits(),
-            "search": bool(SEARXNG_URL),
-        }
-    )
+    reply: dict[str, object] = {"service": "rynocrawl", "version": __version__, "status": "healthy"}
+    if keyed(request):
+        reply.update(
+            activePages=holder.active,
+            sessions=len(sessions),
+            pacer=pacer.snapshot(),
+            browser=browser.version,
+            egress=egress.status(),
+        )
+    reply.update(limits=api_limits(), search=bool(SEARXNG_URL))
+    return web.json_response(reply)
 
 
 def api_limits():
@@ -283,10 +107,19 @@ def api_limits():
 
 
 async def api_scrape(request):
+    # The request's timeout counts from here: the json format's schema check, the load
+    # and the model's calls all come out of it.
+    arrived = time.monotonic()
     b = Body(await api_body(request), ("url",) + SCRAPE_KEYS + COMMON_KEYS, SCRAPE_ELSEWHERE)
     url = b.url("url")
-    how, shape = scrape_options(b, screenshot=True)
+    how, shape, ask = scrape_options(b, scrape=True)
     origin = common(b)
+    due = arrived + how.timeout / 1000 - reply_margin(how.timeout)
+    if ask is not None and ask.schema is not None and not b.issues:
+        # The check waits for its worker no longer than the request's timeout allows.
+        problem = await extract.schema_problem(ask.schema, due)
+        if problem:
+            b.add("custom", list(ask.where), problem)
     b.done()
     cut = unattended(request)
     if cut and how.shot is not None:
@@ -298,12 +131,18 @@ async def api_scrape(request):
             "(UNATTENDED_CALLERS), since an image cannot be screened for prompt injection",
             code="SCREENSHOT_REFUSED",
         )
-    doc = await scrape_doc(
-        url,
-        how,
-        replace(shape, cut=cut),
-        "%s (%s)%s" % (request.remote, origin, " unattended" if cut else ""),
-    )
+    caller = "%s (%s)%s" % (request.remote, origin, " unattended" if cut else "")
+    if ask is None:
+        doc = await scrape_doc(url, how, replace(shape, cut=cut), caller)
+        return web.json_response({"success": True, "data": doc})
+    # The model's calls are counted before the page loads, so a refused one spends no
+    # load. They come out of the scrape's timeout, as the check and the load do.
+    run = extract.Run(ask, cut, due, extract.budget.take(len(ask.formats)), caller, url)
+    try:
+        doc = await scrape_doc(url, replace(how, started=arrived), replace(shape, cut=cut), caller)
+        await extract.answer(doc, doc.pop(PAGE_TEXT, None), run, doc.pop(PAGE_UNREAD, None))
+    finally:
+        extract.budget.give_back(run.ticket)
     return web.json_response({"success": True, "data": doc})
 
 
@@ -449,389 +288,6 @@ async def api_search(request):
         (time.monotonic() - started) * 1000,
     )
     return web.json_response(reply)
-
-
-async def api_map(request):
-    b = Body(
-        await api_body(request),
-        (
-            "url",
-            "limit",
-            "search",
-            "includeSubdomains",
-            "sitemap",
-            "ignoreQueryParameters",
-            "ignoreCache",
-            "timeout",
-            "location",
-        )
-        + COMMON_KEYS,
-    )
-    url = b.url("url")
-    limit = b.int("limit", 5000, 1, 100000)
-    search = b.str("search", max_len=500)
-    subdomains = b.bool("includeSubdomains", True)
-    mode = b.enum("sitemap", "include", ("include", "only", "skip"))
-    b.bool("ignoreQueryParameters", None)
-    b.bool("ignoreCache", None)
-    b.int("timeout", 0, 0, 300000)
-    b.of("location", dict, "object")
-    origin = common(b)
-    b.done()
-    why = await check_target(url)
-    if why:
-        raise ApiError(502, why)
-    cut = unattended(request)
-    caller = "%s (%s)%s" % (request.remote, origin, " unattended" if cut else "")
-    deadline = time.monotonic() + MAP_MAX_S
-    notes: list[str] = []
-    found: list[str] = []
-    loads = 0
-    if mode != "skip":
-        try:
-            found, loads = await sitemap_urls(url, deadline, search, notes, caller)
-        except Refused as exc:
-            raise ApiError(429, str(exc), code="RATE_LIMITED") from None
-    if not found and mode != "only":
-        # No sitemap: the start page's own links, one more paced load.
-        try:
-            doc = await within(
-                deadline,
-                # The load ends at the map's end when that comes before its own timeout,
-                # so one the map's limit stops is a timeout in the outcome log.
-                scrape_doc(
-                    url,
-                    Load(human=True, deadline=deadline),
-                    Shape(formats=("links",), only_main=False),
-                    caller,
-                ),
-            )
-        except TimeoutError:
-            notes.append(
-                "stopped at the map's limit of %d s before the start page's links were read" % MAP_MAX_S
-            )
-            doc = {"metadata": {}}
-        else:
-            meta = doc["metadata"]
-            if meta.get("statusCode") == 429:
-                notes.append(meta.get("error") or "rate limited")
-            # A load the Pacer refused carries its reason; the site's own 429 carries REASONS[429].
-            if meta.get("statusCode") != 429 or meta.get("error") == REASONS[429]:
-                loads += 1
-        found = [u for u in doc.get("links") or [] if plain_link(u)]
-    links = [u for u in ranked(found, search) if same_site(u, url, subdomains)][: min(limit, MAP_MAX_URLS)]
-    # The URLs are the site's words: scanned as a page's links are, and for a caller
-    # no human watches, one that reads as an instruction is left out.
-    rules, links, dropped = await asyncio.to_thread(link_injections, links, cut)
-    if rules:
-        notes.append(
-            "possible prompt injection in the site's URLs (%s)%s"
-            % (", ".join(sorted(rules)), "; %d were left out" % dropped if dropped else "")
-        )
-        log.warning(
-            "api map %s for %s: injection rules %s in its URLs", urlsplit(url).hostname, caller, sorted(rules)
-        )
-    reply: dict[str, object] = {"success": True, "links": [{"url": u} for u in links], "creditsUsed": loads}
-    if notes:
-        reply["warning"] = "; ".join(notes)
-    log.info("api map %s for %s: %d links, %d loads", urlsplit(url).hostname, caller, len(links), loads)
-    return web.json_response(reply)
-
-
-@dataclass(frozen=True)
-class Scope:
-    """What a crawl covers: the links it follows from url, how deep, and how many pages.
-
-    A crawl takes the hosts a map takes (same_site): url's host and its www.
-    form, or the bare name when url's host is the www. form, so a start page
-    that redirects between the two keeps its links. subdomains takes every host
-    of the site. entire takes the whole site, not only what is below url's
-    path. no_query makes two links that differ only in their query string one
-    page. include and exclude are regular expressions a link's path must and
-    must not match, which the worker runs.
-    """
-
-    url: str
-    pages: int
-    depth: int = 10
-    include: tuple[str, ...] = ()
-    exclude: tuple[str, ...] = ()
-    entire: bool = False
-    subdomains: bool = False
-    no_query: bool = False
-
-    def key(self, link):
-        """What two links share when the crawl takes them as one page: the URL with
-        its host lower-cased and any www. dropped, without its fragment, and without
-        its query under no_query. A start that redirects to its www. form, or from
-        it, would otherwise load its page again from a link to itself."""
-        parts = urlsplit(link)
-        user, at, host = parts.netloc.rpartition("@")
-        host = host.lower().removeprefix("www.")
-        query = "" if self.no_query else parts.query
-        return parts._replace(netloc=user + at + host, fragment="", query=query).geturl()
-
-    def path_of(self, link):
-        """link's path, cut to PATH_MAX_CHARS, when link is on the site and in reach of
-        url, for the patterns to decide; else None."""
-        try:
-            parts = urlsplit(link)
-        except ValueError:
-            return None
-        if not same_site(link, self.url, self.subdomains):
-            return None
-        path, base = parts.path or "/", urlsplit(self.url).path or "/"
-        if not self.entire and path != base and not path.startswith(base.rstrip("/") + "/"):
-            return None
-        return path[:PATH_MAX_CHARS]
-
-    async def follows(self, links):
-        """The links, of links, that the crawl follows, in order.
-
-        The patterns run in the worker, in one job for all of them. A job that
-        runs past PATTERN_MAX_S is the caller's: ApiError 400 naming the pattern."""
-        candidates = [(link, path) for link in links if (path := self.path_of(link)) is not None]
-        if not candidates or not (self.include or self.exclude):
-            return [link for link, _ in candidates]
-        job = {
-            "paths": [p for _, p in candidates],
-            "include": list(self.include),
-            "exclude": list(self.exclude),
-        }
-        try:
-            result = await worker.run("regex", job, PATTERN_MAX_S)
-        except worker.Timeout as exc:
-            raise ApiError(400, "Bad Request", details=[slow_pattern(self, exc.at)]) from None
-        return [link for (link, _), ok in zip(candidates, result["follows"], strict=True) if ok]
-
-
-def slow_pattern(scope, at):
-    """The issue for a pattern that ran past PATTERN_MAX_S. at is the worker's last report,
-    ["include", i] or ["exclude", i], or None."""
-    fields = {"include": ("includePaths", scope.include), "exclude": ("excludePaths", scope.exclude)}
-    if isinstance(at, list) and len(at) == 2 and at[0] in fields and isinstance(at[1], int):
-        field, patterns = fields[at[0]]
-        if 0 <= at[1] < len(patterns):
-            return {
-                "code": "custom",
-                "path": [field, at[1]],
-                "message": "%r took longer than %gs on this site's link paths. Use a pattern without "
-                "nested repetition, which can take exponential time" % (patterns[at[1]], PATTERN_MAX_S),
-            }
-    return {
-        "code": "custom",
-        "path": [],
-        "message": "includePaths and excludePaths took longer than %gs on this site's link paths"
-        % PATTERN_MAX_S,
-    }
-
-
-def plain_host(link):
-    """link's host when it is a plain host name that trips no injection rule, else "the site".
-    A crawl's warning reads as the service's words, and a host name is the site's."""
-    try:
-        host = urlsplit(link).hostname
-    except ValueError:
-        return "the site"
-    return safe_host(host) or "the site"
-
-
-def stop_note(link, meta):
-    """Why a crawl stopped at a page answered 429, in fixed words: the error's own may name the site."""
-    if meta.get("error") == REASONS[429]:
-        why = "%s answered 429 Too Many Requests" % plain_host(link)
-    else:
-        why = "the rate limits refused the next load from %s" % plain_host(link)
-    return "stopped: %s; the rest were not loaded" % why
-
-
-async def crawl(scope, how, shape, caller, notes):
-    """The pages scope covers, breadth first from scope.url, until scope.pages or CRAWL_MAX_S.
-
-    A failure or a refusal on the first page is the crawl's; after that it is a
-    note, and a refusal stops the crawl with the pages it has.
-    """
-    deadline = time.monotonic() + CRAWL_MAX_S
-    unanswered = 0
-    queue = collections.deque([(scope.url, 0)])
-    seen = {scope.key(scope.url)}
-    docs: list[dict] = []
-    while queue and len(docs) < scope.pages:
-        link, depth = queue.popleft()
-        try:
-            # Each page's load ends at the crawl's end when that comes before its own
-            # timeout, so a load the crawl's limit stops is a timeout in the outcome log.
-            page = replace(how, deadline=deadline)
-            doc = await within(deadline, scrape_doc(link, page, shape, caller, need_links=True))
-        except TimeoutError:
-            notes.append(
-                "stopped at the crawl's limit of %d s with %d pages; the rest were not loaded"
-                % (CRAWL_MAX_S, len(docs))
-            )
-            break
-        except ApiError as exc:
-            if not docs:
-                raise
-            notes.append(crawl_skip(link, exc.body.get("code")))
-            continue
-        meta = doc["metadata"]
-        if meta.get("statusCode") == 429:
-            if not docs:
-                # scrape_doc logged the Pacer's refusal.
-                raise ApiError(429, meta.get("error") or "rate limited", code="RATE_LIMITED", logged=True)
-            notes.append(stop_note(link, meta))
-            break
-        found = doc.get("links") or []
-        if "links" not in shape.formats:
-            doc.pop("links", None)
-        docs.append(doc)
-        unanswered = unanswered + 1 if meta.get("statusCode") in (502, 504) else 0
-        if unanswered >= CRAWL_UNANSWERED:
-            notes.append(
-                "stopped: %s did not answer %d pages in a row; the rest were not loaded"
-                % (plain_host(link), CRAWL_UNANSWERED)
-            )
-            break
-        if depth < scope.depth:
-            follows = await next_links(scope, found, seen, notes)
-            if follows is None:
-                break
-            for nxt in follows:
-                seen.add(scope.key(nxt))
-                queue.append((nxt, depth + 1))
-    return docs
-
-
-async def next_links(scope, found, seen, notes):
-    """The links of a page the crawl follows and has not seen, or None when a pattern ran
-    too long on them: the crawl stops there, and the pages it loaded stand."""
-    # One link per key: links with one key share a path, so the patterns agree on them.
-    fresh: dict[str, str] = {}
-    for nxt in found:
-        with contextlib.suppress(ValueError):
-            fresh.setdefault(scope.key(nxt), nxt)
-    try:
-        return await scope.follows([n for k, n in fresh.items() if k not in seen])
-    except ApiError as exc:
-        issue = (exc.body.get("details") or [{}])[0]
-        notes.append("stopped: %s" % issue.get("message", "a pattern ran too long"))
-        return None
-
-
-def warm_patterns(raw):
-    """Compile a crawl's patterns into re's cache, so the body's own check, on the event
-    loop, finds each one there. A bad pattern is left for that check to name."""
-    if not isinstance(raw, dict):
-        return
-    for name in ("includePaths", "excludePaths"):
-        patterns = raw.get(name)
-        if isinstance(patterns, list):
-            for p in patterns[:20]:
-                if isinstance(p, str) and len(p) <= 200:
-                    with contextlib.suppress(re.error, RecursionError, OverflowError):
-                        re.compile(p)
-
-
-async def api_crawl(request):
-    raw_body = await api_body(request)
-    # A pattern can take a tenth of a second to compile, and a crawl may name 40.
-    await asyncio.to_thread(warm_patterns, raw_body)
-    b = Body(
-        raw_body,
-        (
-            "url",
-            "limit",
-            "includePaths",
-            "excludePaths",
-            "maxDiscoveryDepth",
-            "crawlEntireDomain",
-            "allowSubdomains",
-            "allowExternalLinks",
-            "ignoreQueryParameters",
-            "sitemap",
-            "scrapeOptions",
-            "delay",
-            "maxConcurrency",
-            "zeroDataRetention",
-        )
-        + COMMON_KEYS,
-        {
-            "webhook": "webhooks are not offered here; a crawl answers when it is done",
-            "prompt": "a prompt is not offered here; name includePaths and excludePaths",
-        },
-    )
-    url = b.url("url")
-    limit = b.int("limit", CRAWL_MAX_PAGES, 1, 100000)
-    include = b.strings("includePaths", re.compile, "a regular expression", max_items=20, max_len=200)
-    exclude = b.strings("excludePaths", re.compile, "a regular expression", max_items=20, max_len=200)
-    depth = b.int("maxDiscoveryDepth", 10, 0, 100)
-    entire = b.bool("crawlEntireDomain", False)
-    subdomains = b.bool("allowSubdomains", False)
-    if b.bool("allowExternalLinks", False):
-        b.add("custom", ["allowExternalLinks"], "a crawl stays on its own site here")
-    no_query = b.bool("ignoreQueryParameters", False)
-    b.enum("sitemap", None, ("include", "skip", "only"))
-    b.int("delay", 0, 0, 3600)
-    b.int("maxConcurrency", 1, 1, 100)
-    b.bool("zeroDataRetention", None)
-    raw = b.of("scrapeOptions", dict, "object")
-    sub = Body(
-        {} if raw is MISSING else raw, SCRAPE_KEYS, SCRAPE_ELSEWHERE, path=["scrapeOptions"], issues=b.issues
-    )
-    how, shape = scrape_options(sub)
-    origin = common(b)
-    b.done()
-    cut = unattended(request)
-    caller = "%s (%s)%s" % (request.remote, origin, " unattended" if cut else "")
-    scope = Scope(
-        url,
-        pages=min(limit, CRAWL_MAX_PAGES),
-        depth=depth,
-        include=tuple(include),
-        exclude=tuple(exclude),
-        entire=entire,
-        subdomains=subdomains,
-        no_query=no_query,
-    )
-    started = time.monotonic()
-    notes: list[str] = []
-    if limit > CRAWL_MAX_PAGES:
-        notes.append(
-            "a crawl here loads at most %d pages; limit %d was cut to that" % (CRAWL_MAX_PAGES, limit)
-        )
-    docs = await crawl(scope, how, replace(shape, cut=cut), caller, notes)
-    reply: dict[str, object] = {
-        "success": True,
-        "status": "completed",
-        "total": len(docs),
-        "completed": len(docs),
-        "creditsUsed": len(docs),
-        "data": docs,
-    }
-    flagged = sum(1 for d in docs if d["metadata"].get("injection"))
-    if flagged:
-        notes.append(
-            "possible prompt injection on %d of the %d pages; each page's warning says where"
-            % (flagged, len(docs))
-        )
-    if notes:
-        reply["warning"] = "; ".join(notes)
-    log.info(
-        "api crawl %s for %s: %d pages %ds",
-        urlsplit(url).hostname,
-        caller,
-        len(docs),
-        time.monotonic() - started,
-    )
-    return web.json_response(reply)
-
-
-async def api_crawl_status(request):
-    raise ApiError(
-        404,
-        "Crawl job not found. Crawls here are synchronous: POST /v2/crawl answers "
-        "with the pages, and there are no crawl ids.",
-    )
 
 
 def api_app():

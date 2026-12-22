@@ -1,0 +1,11 @@
+<!doctype html><title>type</title>
+<style>* { margin: 0 } textarea { width: 100vw; height: 100vh; font-size: 20px; caret-color: transparent }</style>
+<textarea id=t></textarea>
+<script>
+// The log is kept in the DOM, for page.evaluate's isolated world (keys.html).
+const log = {moves: 0, trusted: 0, clicks: []};
+const save = () => { document.documentElement.dataset.log = JSON.stringify(log); };
+addEventListener('mousemove', e => { log.moves++; if (e.isTrusted) log.trusted++; save(); });
+addEventListener('click', e => { log.clicks.push([e.clientX, e.clientY, e.isTrusted]); save(); });
+save();
+</script>

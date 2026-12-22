@@ -1,0 +1,91 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<meta name="robots" content="noindex">
+<meta name="color-scheme" content="light dark">
+<title>rynocrawl: finish this page</title>
+<link rel="icon" href="/static/mark-light.svg" type="image/svg+xml">
+<link rel="icon" href="/static/mark-dark.svg" type="image/svg+xml" media="(prefers-color-scheme: dark)">
+<link rel="stylesheet" href="/static/handoff.css">
+<link rel="stylesheet" href="/static/vnc.css">
+<link rel="modulepreload" href="/static/handoff.js">
+<script type="module" src="/static/vnc.js"></script>
+</head>
+<body class="loading">
+<header class="bar">
+  <picture class="mark">
+    <source srcset="/static/mark-dark.svg" media="(prefers-color-scheme: dark)">
+    <img src="/static/mark-light.svg" alt="rynocrawl" width="34" height="34">
+  </picture>
+  <p class="where" id="where" title="The page's address">
+    <svg class="icon lock" viewBox="0 0 16 16" aria-hidden="true"><rect x="3" y="7" width="10" height="7.5" rx="1.6" fill="currentColor"/><path d="M5.2 7V5.2a2.8 2.8 0 0 1 5.6 0V7" fill="none" stroke="currentColor" stroke-width="1.6"/></svg>
+    <svg class="icon open-lock" viewBox="0 0 16 16" aria-hidden="true"><rect x="3" y="7" width="10" height="7.5" rx="1.6" fill="currentColor"/><path d="M5.2 7V5.2a2.8 2.8 0 0 1 5.4-1" fill="none" stroke="currentColor" stroke-width="1.6"/></svg>
+    <span id="where-text">Opening</span>
+  </p>
+  <span class="spacer"></span>
+  <p class="clock" id="clock" title="The handoff ends when nothing is clicked or typed for a while, and at its time limit.">
+    <svg class="icon" viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="6.2" fill="none" stroke="currentColor" stroke-width="1.6"/><path d="M8 4.6V8l2.3 1.5" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>
+    <span><span class="word" id="clock-word">Ends if idle in </span><b id="clock-time"></b></span>
+  </p>
+  <button class="hand-back" id="hand-back" type="button" disabled>
+    <svg class="icon" viewBox="0 0 16 16" aria-hidden="true"><path d="M6.5 3.5 2.5 7.5l4 4M3 7.5h7a3.5 3.5 0 0 1 0 7H8" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>
+    Hand back
+  </button>
+</header>
+<div class="why">
+  <span class="label" id="why-label">The agent asks</span>
+  <q id="why-text"></q>
+  <span class="hint"><span class="mac-only"><kbd>⌘</kbd> works as <kbd>Ctrl</kbd>. </span>Copy and paste stay inside this page.</span>
+</div>
+<div class="warning">
+  <svg class="icon" viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="6.2" fill="none" stroke="currentColor" stroke-width="1.6"/><path d="M8 4.6V8l2.3 1.5" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>
+  <span id="warning-text"></span>
+</div>
+<div class="stage">
+  <main id="screen" aria-label="The browser the agent's page is in"></main>
+
+  <section class="cover on" id="splash">
+    <div class="card">
+      <picture class="lockup">
+        <source srcset="/static/lockup-dark.svg" media="(prefers-color-scheme: dark)">
+        <img src="/static/lockup-light.svg" alt="rynocrawl" width="210" height="77">
+      </picture>
+      <h1>An agent needs a hand</h1>
+      <p class="on-site" id="on-site" hidden>on <span class="chip" id="site"></span></p>
+      <div class="reason" id="reason" hidden><span class="label">The agent asks</span><span id="reason-text"></span></div>
+      <ol class="steps">
+        <li class="done" id="step-1"><span class="dot"></span><span>Link opened</span><span class="eta"></span></li>
+        <li class="now" id="step-2"><span class="dot"></span><span id="step-2-text">Starting a browser for you</span><span class="eta" id="eta"></span></li>
+        <li id="step-3"><span class="dot"></span><span>Showing you the page</span><span class="eta"></span></li>
+      </ol>
+      <progress id="progress" max="100" value="0"></progress>
+      <p class="fine">Once it opens, the link works only in this browser. Your pointer and keys go to the page until you hand it back.</p>
+    </div>
+  </section>
+
+  <section class="cover veiled" id="end" aria-live="assertive">
+    <div class="card">
+      <picture class="lockup end-lockup">
+        <source srcset="/static/lockup-dark.svg" media="(prefers-color-scheme: dark)">
+        <img src="/static/lockup-light.svg" alt="rynocrawl" width="210" height="77">
+      </picture>
+      <div class="big-icon" id="end-icon" data-icon="clock">
+        <svg class="i-done" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12.5 10 17.5 19 7" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/></svg>
+        <svg class="i-clock" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="8.5" fill="none" stroke="currentColor" stroke-width="2"/><path d="M12 7.5V12l3 2" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
+        <svg class="i-back" viewBox="0 0 24 24" aria-hidden="true"><path d="M9.5 5 4 10.5l5.5 5.5M4.5 10.5H15a5 5 0 0 1 0 10h-3" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
+        <svg class="i-link" viewBox="0 0 24 24" aria-hidden="true"><path d="M9 15 15 9M7.5 12.5l-2 2a3.5 3.5 0 0 0 5 5l2-2M16.5 11.5l2-2a3.5 3.5 0 0 0-5-5l-2 2" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
+      </div>
+      <h2 id="end-title"></h2>
+      <p id="end-text"></p>
+      <p class="fine" id="end-fine" hidden></p>
+      <div class="actions" id="end-actions" hidden><button class="hand-back" id="reconnect" type="button">Reconnect</button></div>
+    </div>
+  </section>
+
+  <p class="toast" id="toast" role="status"></p>
+</div>
+</body>
+</html>

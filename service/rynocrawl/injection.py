@@ -171,12 +171,19 @@ HOSTNAME = re.compile(
 )
 
 
+# Where camelCase starts a word: a capital after a small letter.
+CAMEL = re.compile(r"(?<=[a-z])(?=[A-Z])")
+
+
 def spelled(text):
     """A URL, a key or an attribute value as written, percent-decoded, and as the words
     in it, one to a line. A phrase rides in a link as a slug, with a hyphen, an
-    underscore or %20 where a reader takes a space."""
+    underscore or %20 where a reader takes a space. In a name it rides as camelCase.
+    The words are read again split at each capital. The unsplit copy keeps a name
+    such as ChatGPT whole."""
     plain = unquote(text)
-    return "\n".join(dict.fromkeys((text, plain, re.sub(r"[\W_]+", " ", plain))))
+    words = re.sub(r"[\W_]+", " ", plain)
+    return "\n".join(dict.fromkeys((text, plain, words, CAMEL.sub(" ", words))))
 
 
 def safe_host(name):
@@ -529,6 +536,8 @@ def injection_note(report):
         "hidden": "hidden text, which was dropped",
         "metadata": "the metadata",
         "links": "the links",
+        "json": "the json format's output",
+        "summary": "the summary",
     }
     note = "possible prompt injection: " + "; ".join(
         "%s in %s" % (", ".join(report[k]), where[k]) for k in where if k in report

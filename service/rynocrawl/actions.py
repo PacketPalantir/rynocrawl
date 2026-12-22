@@ -2,7 +2,10 @@
 its vault included.
 """
 
+import asyncio
 import base64
+import contextlib
+import math
 import random
 import re
 from collections.abc import Awaitable, Callable
@@ -10,11 +13,13 @@ from urllib.parse import urlsplit
 
 from playwright.async_api import TimeoutError as PlaywrightTimeout
 
+from . import clipboard, handoff
 from .base import ApiError, first_line, log
 from .body import url_shape
-from .loading import title_of, token
+from .loading import title_of
+from .outcomes import token
 from .guard import is_hostname
-from .session import ACTION_TIMEOUT_MS, GOTO_TIMEOUT_MS, TYPED_MAX
+from .session import ACTION_TIMEOUT_MS, GOTO_TIMEOUT_MS, KEY_S, TYPED_MAX
 
 
 TYPE_MAX = 2000
@@ -105,6 +110,184 @@ def too_long_to_type(n):
     )
 
 
+# -- where a click lands ---------------------------------------------------------------
+#
+# Playwright alone clicks the exact centre of its target, every time, which no
+# person does. A click here lands near the middle of the target's first box (a
+# link's first line, when it wraps), at a point of its own each time, and never
+# on something laid over the target: a point is used only where the target, or
+# something inside it, is what the page has there. Camoufox's humanize still
+# draws the cursor's way to it.
+#
+# A target in a frame keeps Playwright's centre. A frame can be scaled in its
+# page, as a CAPTCHA's often is, and Playwright adds a position's offset
+# unscaled, so a point aimed inside the frame could land outside it.
+
+# Fractions of the box the random points fall in, about its middle.
+AIM_X = (0.2, 0.8)
+AIM_Y = (0.25, 0.75)
+
+
+# Tried in turn when every random point is covered, before Playwright's centre.
+AIM_SPREAD = [[x, y] for y in (0.5, 0.3, 0.7) for x in (0.5, 0.25, 0.75)]
+
+
+AIM_PICKS = 4
+
+
+AIM_TIMEOUT_MS = 2000
+
+
+# The point as Playwright's click takes it: from the padding box's corner, which
+# it finds as the bounding box plus the border widths parseInt reads.
+# - The box is read once it holds still for a frame, as Playwright waits for
+#   before it clicks, so a target that is still moving is not aimed at.
+# - Firefox's mouse floors a point to the whole pixel. So the whole pixel is
+#   what is hit-tested, and the offset aims at that pixel's middle.
+# - A target outside the viewport cannot be hit-tested before Playwright
+#   scrolls to it, so its point goes unchecked and Playwright's own check at
+#   that point stands.
+AIM_JS = """async (e, picks) => {
+  const view = e.ownerDocument.defaultView;
+  if (view !== view.top) return null;
+  let box = null;
+  for (let i = 0; i < 10 && !box; i++) {
+    const was = e.getClientRects()[0];
+    await new Promise((r) => view.requestAnimationFrame(r));
+    const now = e.getClientRects()[0];
+    if (was && now && was.left === now.left && was.top === now.top
+        && was.width === now.width && was.height === now.height) box = now;
+  }
+  if (!box || box.width < 1 || box.height < 1) return null;
+  const all = e.getBoundingClientRect(), style = view.getComputedStyle(e);
+  const left = all.left + (parseInt(style.borderLeftWidth || "", 10) || 0);
+  const top = all.top + (parseInt(style.borderTopWidth || "", 10) || 0);
+  const pixel = (p) => [Math.floor(box.left + p[0] * box.width), Math.floor(box.top + p[1] * box.height)];
+  const at = (q) => ({x: q[0] + 0.5 - left, y: q[1] + 0.5 - top});
+  if (box.top < 0 || box.left < 0 || box.bottom > view.innerHeight || box.right > view.innerWidth)
+    return at(pixel(picks[0]));
+  const root = e.getRootNode();
+  const from = typeof root.elementFromPoint === "function" ? root : e.ownerDocument;
+  for (const p of picks) {
+    const q = pixel(p);
+    const hit = from.elementFromPoint(q[0], q[1]);
+    if (hit && (hit === e || e.contains(hit))) return at(q);
+  }
+  return null;
+}"""
+
+
+def aim_picks():
+    """Random points about the middle of a box, as fractions of it, then the spread."""
+
+    def near(lo, hi):
+        return min(hi, max(lo, random.gauss((lo + hi) / 2, (hi - lo) / 4)))
+
+    return [[near(*AIM_X), near(*AIM_Y)] for _ in range(AIM_PICKS)] + AIM_SPREAD
+
+
+async def aim(target):
+    """Where in target to click, for Playwright's position, or None for its centre: when
+    the ref finds nothing yet, the target is in a frame, has no box or will not hold
+    still, every point is covered, or the page does not answer within
+    AIM_TIMEOUT_MS. None leaves the click to wait for its target and fail in its own
+    words."""
+    try:
+        async with asyncio.timeout(AIM_TIMEOUT_MS / 1000):
+            if await target.count() != 1:
+                return None
+            return await target.evaluate(AIM_JS, aim_picks())
+    except Exception:
+        return None
+
+
+async def click(target, **options):
+    """target.click(), at a point of its own inside the target."""
+    point = await aim(target)
+    if point is not None:
+        options["position"] = point
+    await target.click(**options)
+
+
+# -- how keys are typed ----------------------------------------------------------------
+#
+# Playwright's typing holds every key of a string for one time and presses the
+# next the moment it lets go, so a string reads as a metronome. Here each key is
+# held for a time of its own, the next comes after a gap of its own, a space or
+# a mark is followed by a longer one, and now and then there is a pause.
+
+KEY_STEP_S = 0.075  # the median from one key's press to the next's
+
+
+KEY_HOLD_S = 0.06  # the median a key is held
+
+
+KEY_AFTER_MARK = 1.4  # the step after a space or punctuation, against a letter's
+
+
+KEY_PAUSE = (0.03, 0.15, 0.45)  # how often a pause comes, and its least and most
+
+
+KEY_RELEASE_S = 1  # the most a stopped action waits to let its key go
+
+
+# The steps of one string fit in this a key, scaled down together when a draw
+# runs over. The rest of KEY_S is for the browser's own time with each key.
+KEY_PACE_S = 0.8 * KEY_S
+
+
+def key_rhythm(text):
+    """For each character of text, how long its key is held and the gap after it before
+    the next is pressed, in seconds. The last has no gap."""
+    keys = []
+    for ch in text:
+        step = random.lognormvariate(math.log(KEY_STEP_S), 0.3)
+        if not ch.isalnum():
+            step *= KEY_AFTER_MARK
+        if random.random() < KEY_PAUSE[0]:
+            step += random.uniform(KEY_PAUSE[1], KEY_PAUSE[2])
+        hold = min(random.lognormvariate(math.log(KEY_HOLD_S), 0.25), 0.7 * step)
+        keys.append((hold, step - hold))
+    if keys:
+        keys[-1] = (keys[-1][0], 0.0)
+    total = sum(hold + gap for hold, gap in keys)
+    if total > len(text) * KEY_PACE_S:
+        f = len(text) * KEY_PACE_S / total
+        keys = [(hold * f, gap * f) for hold, gap in keys]
+    return keys
+
+
+async def type_keys(page, target, text):
+    """Focus target and type text into what has focus, a key at a time, as key_rhythm()
+    says. A character the keyboard has no key for (é, an emoji) is put in as
+    Playwright's typing puts it. Bounded as Playwright's typing was, by
+    ACTION_TIMEOUT_MS and KEY_S a character."""
+    limit = ACTION_TIMEOUT_MS / 1000 + len(text) * KEY_S
+    try:
+        async with asyncio.timeout(limit):
+            await target.focus()
+            for ch, (hold, gap) in zip(text, key_rhythm(text), strict=True):
+                if " " <= ch <= "~":
+                    # Let go even when the action is stopped mid-key, or the key, and
+                    # the Shift a capital brings, would stay down for the next. The
+                    # release has a bound of its own, so a page that has stopped
+                    # answering cannot hold the session past the action's bound.
+                    try:
+                        await page.keyboard.down(ch)
+                        await asyncio.sleep(hold)
+                    except BaseException:
+                        with contextlib.suppress(Exception):
+                            await asyncio.wait_for(page.keyboard.up(ch), KEY_RELEASE_S)
+                        raise
+                    await page.keyboard.up(ch)
+                else:
+                    await page.keyboard.type(ch)
+                if gap:
+                    await asyncio.sleep(gap)
+    except TimeoutError:
+        raise PlaywrightTimeout("Timeout %dms exceeded while typing" % (limit * 1000)) from None
+
+
 @action("navigate")
 async def act_navigate(s, body):
     url = body.get("url")
@@ -143,7 +326,7 @@ async def act_click(s, body):
     target = s.locate(body.get("ref"))
     before = s.mark()
     try:
-        await target.click(click_count=2 if body.get("double") else 1)
+        await click(target, click_count=2 if body.get("double") else 1)
     except PlaywrightTimeout:
         # Playwright's click waits for a navigation it started to commit. One that is
         # slow to is settle()'s to wait for: the click happened, and a caller told it
@@ -164,12 +347,10 @@ async def act_type(s, body):
     if TYPED_MAX < len(text) <= TYPE_KEYS_MAX:
         raise ApiError(400, too_long_to_type(len(text)))
     before = s.mark()
-    await target.click()
+    await click(target)
     await target.fill("")
     if len(text) <= TYPE_KEYS_MAX:
-        await target.press_sequentially(
-            text, delay=random.randint(40, 120), timeout=ACTION_TIMEOUT_MS + len(text) * 150
-        )
+        await type_keys(page, target, text)
     else:
         await target.fill(text)
     if body.get("submit"):
@@ -184,7 +365,17 @@ async def act_press(s, body):
     if not isinstance(key, str) or not KEY.fullmatch(key):
         raise ApiError(400, "`key` must be a key name such as Enter, Tab, ArrowDown or Control+a")
     before = s.mark()
-    await page.keyboard.press(key)
+    op = clipboard.chord(key)
+    if op is not None:
+        # Copy, cut and paste never reach the browser, whose clipboard every
+        # session shares. The note names a count, never the text.
+        if op == "paste" and s.clipboard and handoff.typed_into(s):
+            # What the agent copied may be a piece of what a person typed, which
+            # no mask knows. The field it goes into is masked as a field.
+            await handoff.watch_focus(s, page, person=False)
+        s.note(await clipboard.run(s, page, op))
+    else:
+        await page.keyboard.press(key)
     await s.settle(page, before)
 
 
@@ -377,11 +568,9 @@ async def act_type_secret(s, body):
         if not kept:
             await handle.dispose()
     before = s.mark()
-    await target.click()
+    await click(target)
     await target.fill("")
-    await target.press_sequentially(
-        text, delay=random.randint(40, 120), timeout=ACTION_TIMEOUT_MS + len(text) * 150
-    )
+    await type_keys(page, target, text)
     log.info("session %s at %s typed a secret", s.tag, token(urlsplit(frame_url).hostname))
     if body.get("submit"):
         await target.press("Enter")
