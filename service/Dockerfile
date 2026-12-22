@@ -8,6 +8,13 @@ ENV PIP_DISABLE_PIP_VERSION_CHECK=1 PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
 # and the fetch goes unauthenticated.
 COPY requirements.txt install.sh browser.lock /app/
 RUN --mount=type=secret,id=GITHUB_TOKEN,env=GITHUB_TOKEN sh /app/install.sh /app/requirements.txt
+# The -vnc variant, for the VNC handoff (HANDOFF_VNC): docker build
+# --build-arg VNC=on. It adds TigerVNC's X server (GPL-2.0), noVNC's library
+# (MPL-2.0) and the browser policies for a person at the VNC view. The default,
+# off, adds nothing. Both variants share every layer above this one.
+ARG VNC=off
+COPY novnc.lock vnc-policies.json /app/
+RUN sh /app/install.sh --vnc "$VNC" /app/requirements.txt
 COPY --chmod=0755 entrypoint.sh /app/entrypoint.sh
 COPY service.py worker_main.py /app/
 COPY rynocrawl /app/rynocrawl

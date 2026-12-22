@@ -4,6 +4,7 @@ Pacer, and what came back made into a document.
 
 import asyncio
 import base64
+import concurrent.futures
 import re
 import time
 import zlib
@@ -14,24 +15,13 @@ from . import urls, worker
 from .base import ApiError, first_line, log, log_line, registrable_domain
 from .browser import jar_path
 from .pacing import MAX_QUEUE_MS, Refused, pacer, site_gap
-from .loading import (
-    FILE_MAX_BYTES,
-    REASONS,
-    UNREACHABLE,
-    FileProblem,
-    Load,
-    LoadFailed,
-    failed_as,
-    is_raw,
-    log_outcome,
-    render,
-    reply_margin,
-    token,
-)
+from .loading import REASONS, UNREACHABLE, Load, LoadFailed, NoBrowser, render, reply_margin
+from .outcomes import failed_as, log_outcome, token
+from .reading import FILE_MAX_BYTES, FileProblem, is_raw
 from .engines import refusal as results_refusal
 from .guard import Guard, literal_refusal, vet
 from .injection import log_injection, safe_host
-from .document import failed_document, make_document
+from .document import PAGE_UNREAD, failed_document, make_document
 
 
 class TargetRefused(Exception):
@@ -90,6 +80,54 @@ def over_budget(why):
     return found.group(1) if found else None
 
 
+# How many checks resolve a name at once, each on a thread of its own. A lookup
+# whose nameserver never answers holds its thread until the system resolver
+# gives up, which a check's own timeout does not shorten, so names that never
+# answer could otherwise start threads without end. A check past this waits
+# for a thread to finish, within its request's time.
+CHECK_LOOKUPS = 32
+
+
+check_lookups = asyncio.Semaphore(CHECK_LOOKUPS)
+
+
+class OneLookup(concurrent.futures.ThreadPoolExecutor):
+    """One check's lookup thread. Its place in CHECK_LOOKUPS is given back when the lookup
+    ends, whether or not its check still waits for it: let_go()."""
+
+    def __init__(self, release):
+        super().__init__(1, thread_name_prefix="check-dns")
+        self.release = release
+        self.lookup = None
+
+    def submit(self, fn, /, *args, **kwargs):
+        self.lookup = super().submit(fn, *args, **kwargs)
+        return self.lookup
+
+    def let_go(self):
+        """Give the place back now when no lookup started, else when it ends."""
+        if self.lookup is None:
+            self.release()
+        else:
+            self.lookup.add_done_callback(lambda _: self.release())
+
+
+async def vet_alone(host, port):
+    """vet() on a lookup thread of this call's own. A name whose nameserver never
+    answers holds up its own check alone, until CHECK_LOOKUPS such lookups are
+    under way. Another caller's scrape, crawl page or map goes on without
+    waiting for it."""
+    await check_lookups.acquire()
+    loop = asyncio.get_running_loop()
+    resolver = OneLookup(lambda: loop.call_soon_threadsafe(check_lookups.release))
+    try:
+        return await vet(host, port, resolver)
+    finally:
+        # A lookup under way ends by itself, as a Guard's do when it closes.
+        resolver.shutdown(wait=False, cancel_futures=True)
+        resolver.let_go()
+
+
 async def check_target(url):
     """Raise ApiError before any load and any Pacer turn: 400 for a URL the browser
     and urlsplit read differently (urls.py), and 403 for a search engine's results
@@ -113,9 +151,9 @@ async def check_target(url):
         seen = urls.read(url)
         parts = urlsplit(url)
         if seen is not None:
-            why, _ = await vet(seen.host, seen.port)
+            why, _ = await vet_alone(seen.host, seen.port)
         else:
-            why, _ = await vet(parts.hostname, parts.port or (443 if parts.scheme == "https" else 80))
+            why, _ = await vet_alone(parts.hostname, parts.port or (443 if parts.scheme == "https" else 80))
         if why and unresolved(why):
             return said(why)
     if why:
@@ -187,10 +225,11 @@ async def paced(url, how, site, deadline, caller):
             made = True
             try:
                 result = await render(url, replace(how, jar=jar, proxy=guard.port, files=True), deadline)
-            except Refused:
-                # No page slot came free in time: nothing loaded, and guarded() logs the
-                # refusal. The site saw no request, so the turn's place in the minute and
-                # the hour and its gap go back.
+            except (Refused, NoBrowser):
+                # No page slot came free in time, or no browser did: nothing loaded.
+                # guarded() logs a refusal, and writes no outcome line for a load with
+                # no browser. The site saw no request, so the turn's place in the
+                # minute and the hour and its gap go back.
                 made = False
                 pacer.refund(turn)
                 raise
@@ -223,16 +262,25 @@ async def paced(url, how, site, deadline, caller):
 
 
 # How a load's error begins when the browser names its cause: Playwright's
-# "Page.goto: ", then a Necko code or its timeout. Matched at the start only,
-# where the words are the browser's; what follows can quote the page's URL.
-CAUSE = re.compile(r"(?:[A-Za-z]+\.[A-Za-z_]+: )?(?:(NS_[A-Z_]{3,40})\b|(Timeout \d{1,8}ms exceeded))")
+# "Page.goto: ", then a Necko code, its timeout, or that the page crashed.
+# Matched at the start only, where the words are the browser's; what follows can
+# quote the page's URL. A crash is matched only as the line's whole text.
+CAUSE = re.compile(
+    r"(?:[A-Za-z]+\.[A-Za-z_]+: )?(?:(NS_[A-Z_]{3,40})\b|(Timeout \d{1,8}ms exceeded)|(Page crashed)\s*$)"
+)
+
+
+# A tab the browser lost, as Playwright reports it. The rest of the browser lives on.
+CRASHED = "the browser's tab crashed, most often from running out of memory"
 
 
 def cause(exc):
-    """What a failed load's caller is told of its cause: the browser's error code or
-    its timeout, else the error's type. Never the error's own text, which can
-    quote a URL the site chose."""
+    """What a failed load's caller is told of its cause: the browser's error code, its
+    timeout or its tab's crash, else the error's type. Never the error's own text,
+    which can quote a URL the site chose."""
     found = CAUSE.match(first_line(exc))
+    if found and found.group(3):
+        return CRASHED
     if found:
         return found.group(1) or found.group(2)
     name = type(exc.__cause__ or exc).__name__
@@ -250,16 +298,16 @@ async def scrape_doc(url, how, shape, caller="-", need_links=False):
     document's metadata, a site that did not answer a 502 or 504. shape.cut is
     for a caller no human watches: see document().
 
-    how.timeout is the whole request's, counted from here: the target's check,
-    the wait for a turn, the load and the conversion all come out of it, and
-    they stop reply_margin() short of it, so a 504 is with the caller before
-    it runs out.
+    how.timeout is the whole request's, counted from how.started, or from here
+    when that is None: the target's check, the wait for a turn, the load and the
+    conversion all come out of it, and they stop reply_margin() short of it, so
+    a 504 is with the caller before it runs out.
 
     A crawl gives how its own end as the deadline, a monotonic time. When that
     comes before the page's own deadline it stays the deadline, and a page it
     stops raises TimeoutError, as the crawl's own wait for the page does.
     """
-    started = time.monotonic()
+    started = time.monotonic() if how.started is None else how.started
     own = started + how.timeout / 1000 - reply_margin(how.timeout)
     capped = how.deadline is not None and how.deadline < own
     how = replace(how, deadline=how.deadline if capped else own, capped=capped)
@@ -277,8 +325,9 @@ async def scrape_doc(url, how, shape, caller="-", need_links=False):
     result, failed = await loaded(url, how, shape, caller, started)
     if result is None:
         return failed
+    unread = unread_by_model(result) if shape.extract else None
     try:
-        doc = await documented(result, url, shape, how.deadline)
+        doc = await documented(result, url, replace(shape, extract=False) if unread else shape, how.deadline)
     except worker.Late:
         log.info("api scrape of %s for %s ran out of time in its conversion", host, caller)
         return late_document(url, shape.formats, how)
@@ -293,7 +342,21 @@ async def scrape_doc(url, how, shape, caller="-", need_links=False):
     report = doc["metadata"].get("injection")
     if report:
         log_injection(url, caller, report)
+    if unread:
+        doc[PAGE_UNREAD] = unread
     return doc
+
+
+def unread_by_model(result):
+    """Why the json and summary formats' model is not given a page that loaded, or None:
+    one still walled, or one its site answered with an error. The model would make
+    the caller's data out of the wall or the error page, and spend the budget."""
+    if result.get("blocked"):
+        return "the page is still a bot wall"
+    status = result.get("status")
+    if isinstance(status, int) and status >= 400:
+        return "the page answered HTTP %d" % status
+    return None
 
 
 async def loaded(url, how, shape, caller, started):

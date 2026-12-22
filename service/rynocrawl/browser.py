@@ -6,16 +6,19 @@ import asyncio
 import contextlib
 import json
 import os
+import platform
+import random
 import re
 import signal
 import sys
 from typing import TYPE_CHECKING
 
-from camoufox.async_api import AsyncCamoufox
-from camoufox.fingerprints import get_random_preset
+from camoufox.async_api import AsyncCamoufox, AsyncNewBrowser
+from camoufox.fingerprints import generate_fingerprint, load_presets
 from camoufox.multiversion import get_active_path
 from camoufox.pkgman import INSTALL_DIR
 from camoufox.utils import resolve_verstr
+from playwright.async_api import Playwright
 
 from .base import DATA_DIR, flag, log, log_line, whole, write_json
 
@@ -44,7 +47,53 @@ CLOSE_S = 10
 KILLED_S = 2
 
 
-IDENTITY = os.environ.get("CAMOUFOX_IDENTITY", "").strip() or "preset:linux"
+# A Mac's Docker VM connects out through macOS: a site sees the Mac's own TCP
+# handshake, which a Linux identity contradicts. Two signs mark one.
+# OrbStack's kernel release reads 7.2.12-orbstack-00394-gbecdd6130068, on an
+# Intel Mac or Apple Silicon. On Apple Silicon a VM's CPU reads as Apple's:
+# "CPU implementer : 0x61" in an arm64 container, and "vendor_id :
+# VirtualApple" in an amd64 one under Rosetta. Both signs were read under
+# OrbStack. Docker Desktop and Colima on Apple Silicon should show the same CPU,
+# and that is not checked here. Asahi Linux runs on Apple hardware with no VM
+# and makes its own Linux handshake, so its kernel is left out by name. A Linux
+# VM whose network forwards packets, as UTM's shared network does, also makes
+# a Linux handshake on an Apple CPU. It needs CAMOUFOX_IDENTITY=preset:linux.
+APPLE_CPU = re.compile(r"^(?:CPU implementer\s*:\s*0x61|vendor_id\s*:\s*VirtualApple)\s*$", re.M)
+
+
+def mac_vm(release, cpuinfo):
+    """What marks this kernel and CPU as a Mac's Docker VM, or None for any other."""
+    if "-orbstack" in release:
+        return "the kernel is OrbStack's"
+    if APPLE_CPU.search(cpuinfo) and "asahi" not in release.lower():
+        return "the CPU is Apple's, in a VM"
+    return None
+
+
+def chosen_identity(setting, release, cpuinfo):
+    """The identity the browser presents, and why: the CAMOUFOX_IDENTITY setting,
+    or with none, preset:macos on a Mac's Docker VM and preset:linux anywhere else.
+    release is the kernel's, as os.uname() gives it, and cpuinfo is the text of
+    /proc/cpuinfo. A setting of only spaces is none, as Compose writes an unset
+    variable."""
+    setting = (setting or "").strip()
+    if setting:
+        return setting, "CAMOUFOX_IDENTITY sets it"
+    vm = mac_vm(release, cpuinfo)
+    if vm:
+        return "preset:macos", "CAMOUFOX_IDENTITY is unset, and %s, whose connections leave from macOS" % vm
+    return "preset:linux", "CAMOUFOX_IDENTITY is unset, and nothing marks a Mac's Docker VM"
+
+
+def _cpuinfo():
+    try:
+        with open("/proc/cpuinfo", encoding="utf-8", errors="replace") as f:
+            return f.read()
+    except OSError:
+        return ""
+
+
+IDENTITY, IDENTITY_WHY = chosen_identity(os.environ.get("CAMOUFOX_IDENTITY"), os.uname().release, _cpuinfo())
 if not re.fullmatch(r"(?:preset|synthetic):(?:linux|macos|windows)", IDENTITY):
     sys.exit(
         "CAMOUFOX_IDENTITY is %r: it takes preset:<os> or synthetic:<os>, where <os> is linux, "
@@ -77,6 +126,13 @@ UNASKED = {
 
 LAUNCH = {
     "headless": True,
+    # No WebGL, for any identity. Headless Firefox has none on Linux, and a
+    # headed one would get Mesa's, which compiles a page's shaders in the
+    # browser's parent process. Set here, a page reads one refusal, "WebGL is
+    # currently disabled.", from the headless browser and a headed one alike.
+    # Camoufox logs a LeakWarning for it at each launch: few real desktops
+    # have WebGL off.
+    "block_webgl": True,
     "humanize": True,
     "locale": os.environ.get("CAMOUFOX_LOCALE", "").strip() or "en-US",
     "config": {"timezone": os.environ.get("CAMOUFOX_TIMEZONE", "").strip() or "America/New_York"},
@@ -87,6 +143,15 @@ LAUNCH = {
         # Without them Firefox sends localhost and WebRTC around the Guard.
         "network.proxy.allow_hijacking_localhost": True,
         "media.peerconnection.ice.proxy_only_if_behind_proxy": True,
+        # No pretty-printed tree for an XML document without a stylesheet. Firefox
+        # builds a div and spans for every element, four to ten times the memory
+        # of the document itself. A sitemap at the protocol's limit of 50,000 URLs
+        # took 1.65 GB of a tab with the tree and 365 MB without it. A document of
+        # 630,000 small elements, 6 MB, crashed a tab in a 3 GB container. The
+        # service reads an XML body from the response and never from the tree, so
+        # its output is the same. A page can see the pref is off, by framing an
+        # XML document of its own and reading its height, as it can see WebGL is.
+        "layout.xml.prettyprint": False,
         **UNASKED,
     },
 }
@@ -99,26 +164,196 @@ def _ff_major():
         return None
 
 
+def rendering(osname):
+    """The launch options for what a canvas hands back to a page that reads it.
+
+    Camoufox replaces every canvas readback with random data when the identity
+    names a GPU, as a preset does. Two reads of one canvas then differ, which no
+    stock Firefox does. A Linux identity on this Linux machine has nothing for
+    the noise to cover: the 2D canvas is drawn on the CPU, by the same code and
+    fonts as any Linux Firefox, and with WebGL off (LAUNCH) no page can read
+    which GPU the identity names. So a Linux identity reads back the pixels it
+    drew.
+
+    Any other identity keeps Camoufox's choice, which is the noise: its canvas
+    would show this machine's Linux rendering under another system's name.
+    """
+    if osname == "linux" and sys.platform.startswith("linux"):
+        return {"canvas_noise": False}
+    return {}
+
+
+# The window a page reads from the headless browser, as outerWidth and outerHeight.
+# A headed browser's is a pixel shorter (HEADED_COLOURS), and tests/vnc_test.py
+# holds both.
+WINDOW = (1280, 806)
+
+
+def holds_window(preset):
+    """Whether a preset's screen, less its taskbar, holds the browser's WINDOW.
+
+    A window larger than its screen is a pair no desktop shows. With Camoufox's
+    Linux preset of a 1088x612 screen, a VNC handoff's headed window also came out
+    13 pixels shorter than the headless one, which a page could read as the
+    handoff opened."""
+    screen = preset.get("screen") or {}
+    return (screen.get("availWidth") or 0) >= WINDOW[0] and (screen.get("availHeight") or 0) >= WINDOW[1]
+
+
+def gpu_fits(preset):
+    """Whether a macOS preset's GPU fits this machine's CPU: Apple's GPU on arm64, and an
+    Intel or AMD one on x86_64.
+
+    Firefox offers WebGPU on a Mac with Apple Silicon alone. Camoufox turns it on
+    for a preset that names Apple's GPU. A page also reads the CPU from the NaN a
+    float holds. An Intel Mac's preset on an ARM CPU, or an Apple one on an x86
+    CPU, presents a pair that no Firefox on a Mac shows."""
+    apple = (preset.get("webgl") or {}).get("unmaskedVendor") == "Apple"
+    return apple == (platform.machine() == "aarch64")
+
+
+def fits(preset, osname):
+    """Whether a preset of osname fits this machine: its screen holds the window, and a
+    macOS one's GPU fits the CPU."""
+    return holds_window(preset) and (osname != "macos" or gpu_fits(preset))
+
+
+def renderer(preset):
+    """The GPU a preset names, for a log line."""
+    return (preset.get("webgl") or {}).get("unmaskedRenderer") or "none named"
+
+
+def misfit(preset, osname):
+    """Why a preset of osname does not fit this machine, for a log line."""
+    if not holds_window(preset):
+        screen = preset.get("screen") or {}
+        return "its screen, %sx%s less its taskbar, does not hold the %dx%d window" % (
+            screen.get("availWidth"),
+            screen.get("availHeight"),
+            *WINDOW,
+        )
+    return "it names a GPU (%s) that does not fit this %s CPU" % (renderer(preset), platform.machine())
+
+
+def drawn_preset(osname, stored):
+    """The preset to present for osname: stored, the one kept in DATA_DIR, when it fits
+    this machine, or else one drawn from the presets that fit. None when there is no
+    stored one and camoufox has no presets for osname."""
+    presets = ((load_presets(_ff_major()) or {}).get("presets") or {}).get(osname) or []
+    fitting = [p for p in presets if fits(p, osname)]
+    if stored is not None and (fits(stored, osname) or not fitting):
+        return stored
+    if stored is not None:
+        why = misfit(stored, osname)
+        log.warning("the stored %s identity does not fit: %s; drawing another", osname, why)
+    if not fitting:
+        log.warning(
+            "camoufox has no %s preset that fits this %s CPU and a %dx%d window; drawing from all %d",
+            osname,
+            platform.machine(),
+            *WINDOW,
+            len(presets),
+        )
+        fitting = presets
+    return random.choice(fitting) if fitting else None
+
+
 def identity():
     """The launch options that make this browser the same machine every time."""
     kind, _, osname = IDENTITY.partition(":")
+    osname = osname or "linux"
     if kind == "synthetic":
-        return {"os": osname or "linux"}
+        # Drawn here, where Camoufox would draw it at launch, so the options of one
+        # launch carry the machine it presents (BrowserHolder.options).
+        return {"os": osname, "fingerprint": generate_fingerprint(os=osname), **rendering(osname)}
     path = os.path.join(DATA_DIR, "identity-%s.json" % osname)
     try:
         with open(path, encoding="utf-8") as f:
-            preset = json.load(f)
+            stored = json.load(f)
     except FileNotFoundError:
-        preset = get_random_preset(os=osname, ff_version=_ff_major())
-        if not preset:
-            raise RuntimeError("camoufox has no %s presets" % osname) from None
+        stored = None
+    preset = drawn_preset(osname, stored)
+    if preset is None:
+        raise RuntimeError("camoufox has no %s presets" % osname)
+    if preset is not stored:
         write_json(path, preset)
-        log.info("new %s identity: %s", osname, preset.get("navigator", {}).get("userAgent", "?"))
-    return {"fingerprint_preset": preset}
+        log.info(
+            "new %s identity: %s (GPU %s)",
+            osname,
+            preset.get("navigator", {}).get("userAgent", "?"),
+            renderer(preset),
+        )
+    return {"fingerprint_preset": preset, **rendering(osname)}
 
 
 def launch_options():
     return {**LAUNCH, **identity()}
+
+
+# What a headed Firefox shows a page that the headless one does not, with WebGL
+# off in both (LAUNCH): five system colours, which a headed one takes from GTK.
+# These are the headless browser's, so a site reads one machine before, during
+# and after a VNC handoff (tests/spike/h0_spike.py measured both, and
+# tests/vnc_test.py holds them equal). What is left is one pixel of outerHeight.
+HEADED_COLOURS = {
+    "ui.accentcolor": "#0060df",
+    "ui.highlight": "#3399ff",
+    "ui.selecteditem": "#3399ff",
+    "ui.-moz-dialog": "#f0f0f0",
+    "ui.-moz-dialogtext": "#000000",
+}
+
+
+# Where a headed browser puts a window a page opens. The VNC view passes the
+# person's pointer to the page and never to the browser's own toolbar, which it
+# knows as the top of the screen. A page that opens a window with a size or a
+# place of its own (window.open's features), or moves one, would put a toolbar
+# where the view takes the page to be. So every window a page opens is a whole
+# one at the screen's corner, no script moves or sizes one, and a blocked
+# popup shows no bar with a button to the browser's settings. A page that
+# opens a sized popup can read that it is whole: the one thing a page can tell
+# apart here, and only by opening one.
+HEADED_WINDOWS = {
+    "browser.link.open_newwindow.restriction": 0,
+    "dom.disable_window_move_resize": True,
+    "privacy.popups.showBrowserMessage": False,
+}
+
+
+# A link to an address another program would open, such as mailto:, has a
+# headed Firefox draw a dialog that asks which program, over the page, where
+# the person's pointer reaches it. There is no such program in the container.
+# With these the browser hands no address to another program and asks nothing.
+HEADED_PROTOCOLS = {
+    "network.protocol-handler.external-default": False,
+    "network.protocol-handler.external.mailto": False,
+}
+
+
+def headed_options(display, guard_port, xauthority=None):
+    """The launch options of a VNC handoff's headed browser, on the X display display:
+    the ones the headless browser was last launched with, so a page reads the
+    same machine. A synthetic identity's fingerprint is among them, drawn once
+    for that launch. Every load of the whole browser is sent through the Guard
+    on guard_port. xauthority is the file that holds the X server's cookie,
+    which the browser needs to connect to it.
+
+    A session's context has its own proxy setting, and that covers its tabs
+    alone. A window the browser opens for itself is in no context, and would
+    load straight from the container. The browser-wide proxy is what covers it."""
+    opts = holder.options or launch_options()
+    prefs = {**opts["firefox_user_prefs"], **HEADED_COLOURS, **HEADED_WINDOWS, **HEADED_PROTOCOLS}
+    headed = {
+        **opts,
+        "headless": False,
+        "virtual_display": display,
+        "proxy": {"server": "socks5://127.0.0.1:%d" % guard_port},
+        "firefox_user_prefs": prefs,
+    }
+    if xauthority:
+        # The service's own environment, as a launch with none named takes it, and the cookie's file.
+        headed["env"] = {**os.environ, "XAUTHORITY": xauthority}
+    return headed
 
 
 def jar_path(site):
@@ -141,37 +376,64 @@ def browser_build():
         return "unknown", "unknown"
 
 
-def processes(manager):
-    """The processes of the browser a manager launched, children before parents:
-    Playwright's driver, the browser under it, and the browser's own.
-
-    Neither camoufox nor Playwright's API names them. The driver is the
-    transport's subprocess, which is not part of Playwright's API, so a release
-    may move it. The rest are found under it in /proc. Empty when the manager
-    has no driver yet, or its place has moved."""
-    try:
-        driver = manager._connection._transport._proc.pid
-    except AttributeError:
-        return []
-    parents = {}
+def parents():
+    """Each process's parent, by pid, read from /proc. Empty where there is none to read."""
+    found = {}
     try:
         names = os.listdir("/proc")
-    except OSError:  # no /proc to read: the driver alone
+    except OSError:
         names = []
     for name in names:
         if name.isdigit():
             try:
                 # The parent is the second field after the name, which ends at the last ")".
                 with open("/proc/%s/stat" % name, encoding="ascii", errors="replace") as f:
-                    parents[int(name)] = int(f.read().rsplit(")", 1)[1].split()[1])
+                    found[int(name)] = int(f.read().rsplit(")", 1)[1].split()[1])
             except (OSError, ValueError, IndexError):  # it ended meanwhile
                 continue
-    found = [driver]
-    generation = [driver]
+    return found
+
+
+def family(roots):
+    """roots and every process under them, children before parents."""
+    above = parents()
+    found = list(roots)
+    generation = list(roots)
     while generation:
-        generation = [child for child, parent in parents.items() if parent in generation]
+        generation = [child for child, parent in above.items() if parent in generation]
         found += generation
     return found[::-1]
+
+
+def driver_pid(manager):
+    """The pid of Playwright's driver, which a manager started, or None.
+
+    Neither camoufox nor Playwright's API names it. It is the transport's
+    subprocess, which is not part of Playwright's API, so a release may move it."""
+    try:
+        return manager._connection._transport._proc.pid
+    except AttributeError:
+        return None
+
+
+def driver_ended(manager):
+    """Whether Playwright's driver under manager ended without being asked to, as read
+    from its pipe. The future it settles is not part of Playwright's API either:
+    False when a release moves it."""
+    try:
+        return manager._connection._transport.on_error_future.done()
+    except AttributeError:
+        return False
+
+
+def processes(manager):
+    """The processes of the browser a manager launched, children before parents:
+    Playwright's driver, the browser under it, and the browser's own. A headed
+    browser launched on the same driver is among them.
+
+    Empty when the manager has no driver yet, or its place has moved."""
+    driver = driver_pid(manager)
+    return family([driver]) if driver is not None else []
 
 
 def kill(manager):
@@ -222,7 +484,8 @@ class BrowserHolder:
     process has gathered. A page a session loads counts as one, like a scrape's.
     A preset identity (CAMOUFOX_IDENTITY=preset:<os>) is
     read back from its file at every launch, so sites see the same machine
-    after a relaunch. Only a synthetic identity is drawn again.
+    after a relaunch. Only a synthetic identity is drawn again. options holds
+    the last launch's options, for a VNC handoff's headed browser.
 
     The age check runs when a load starts (begin), when one ends (end) and when
     a session closes (session_closed), and relaunches only while no load and no
@@ -243,6 +506,7 @@ class BrowserHolder:
         self.recycling: asyncio.Task | None = None
         self.starting: asyncio.Task | None = None  # the relaunch under way
         self.lock = asyncio.Lock()
+        self.options: dict | None = None  # the last launch's: see headed_options()
 
     def stale(self):
         """Whether the browser is due a relaunch and nothing has a page open in it."""
@@ -255,7 +519,14 @@ class BrowserHolder:
         A caller cancelled here gives up the lock with the relaunch still under
         way, and the next caller waits for the same one."""
         if self.starting is None:
-            if self.browser is not None and self.browser.is_connected() and not self.stale():
+            # The driver's end is read before _watch's callback runs, so it is
+            # checked here as well: a load in between would get the dead browser.
+            if (
+                self.browser is not None
+                and self.browser.is_connected()
+                and not driver_ended(self.manager)
+                and not self.stale()
+            ):
                 return self.browser
             self.starting = asyncio.ensure_future(self._relaunch())
             self.starting.add_done_callback(self._started)
@@ -269,16 +540,41 @@ class BrowserHolder:
     async def _relaunch(self):
         """Close the browser there is, and launch one."""
         await self._close()
-        manager = AsyncCamoufox(**launch_options())
+        options = launch_options()
+        manager = AsyncCamoufox(**options)
         try:
             browser = await bounded(manager.__aenter__(), manager, LAUNCH_S, "launch")
         except TimeoutError:
             raise RuntimeError("the browser took longer than %d s to launch" % LAUNCH_S) from None
-        self.manager, self.browser = manager, browser
+        self._watch(manager, browser)
+        self.manager, self.browser, self.options = manager, browser, options
         self.served = 0
         self.spoiled = False
         log.info("browser launched (identity=%s version=%s sha256=%s)", IDENTITY, *browser_build())
         return browser
+
+    def _watch(self, manager, browser):
+        """Have the holder's browser report itself disconnected once the Playwright
+        driver under it ends, so the next load or session relaunches both, as it
+        does after the browser's own end.
+
+        Playwright marks a browser disconnected when its driver says the browser
+        has closed. A driver that is killed, by the OOM killer say, says nothing,
+        and the browser goes on reporting itself connected while every call to
+        it fails at once. The driver's end settles a future of Playwright's, which
+        is not part of its API, so a release may move it."""
+
+        def ended(future):
+            taken(future)
+            if self.manager is manager and browser.is_connected():
+                log.warning(
+                    "Playwright's driver ended, and the browser with it; the next load relaunches both"
+                )
+                with contextlib.suppress(AttributeError):
+                    browser._impl_obj._on_close()
+
+        with contextlib.suppress(AttributeError):
+            manager._connection._transport.on_error_future.add_done_callback(ended)
 
     async def ensure(self):
         async with self.lock:
@@ -347,3 +643,86 @@ pages = asyncio.Semaphore(MAX_PAGES)
 
 
 sessions: dict[str, "Session"] = {}  # session id -> the open Session; a caller may hold several
+
+
+# -- the headed browser of a VNC handoff ----------------------------------------------
+
+
+# Seconds a headed browser has to launch. A VNC handoff's view opens within
+# handoff.VIEW_OPEN_S, and this is its share.
+HEADED_LAUNCH_S = min(LAUNCH_S, 20)
+
+
+# Seconds a headed browser has to close before its processes are killed. Less
+# than the shared browser's CLOSE_S: a VNC view's whole teardown has to fit in
+# the time a handoff's end gives it (vnc.TEARDOWN_S).
+HEADED_CLOSE_S = 5
+
+
+# One headed launch at a time: a launch finds its browser's processes as the
+# driver's children that were not there before it.
+headed_launching = asyncio.Lock()
+
+
+class Headed:
+    """One headed browser, a VNC handoff's own, launched on the holder's Playwright
+    driver beside the headless one. A context can only be moved between two
+    browsers one driver holds, since its pages and its handlers are that
+    driver's objects.
+
+    It lives while the holder's driver does: a relaunch of the headless browser
+    stops the driver and this browser with it. The holder relaunches an aged
+    browser only while no session is open, and a VNC handoff's session is."""
+
+    def __init__(self, browser, roots):
+        self.browser = browser
+        self.roots = roots  # its own processes directly under the driver
+
+    def running(self):
+        """Its processes that are still there."""
+        return [pid for pid in family(self.roots) if os.path.exists("/proc/%d" % pid)]
+
+    async def close(self):
+        """Close it, and kill what is left of it. Returns how many processes were killed."""
+        with contextlib.suppress(Exception):  # a dead browser cannot close cleanly
+            await asyncio.wait_for(self.browser.close(), HEADED_CLOSE_S)
+        until = asyncio.get_running_loop().time() + KILLED_S
+        while self.running() and asyncio.get_running_loop().time() < until:
+            await asyncio.sleep(0.1)
+        left = self.running()
+        for pid in left:
+            with contextlib.suppress(OSError):  # it ended meanwhile
+                os.kill(pid, signal.SIGKILL)
+        if left:
+            log.warning("a headed browser would not close, and %d of its processes were killed", len(left))
+        return len(left)
+
+
+async def launch_headed(display, guard_port, xauthority=None):
+    """Launch a headed browser on the X display display, every load of it sent through
+    the Guard on guard_port, with the X server's cookie in the file xauthority.
+    Returns its Headed. A launch that fails or is stopped leaves no process behind."""
+    async with headed_launching:
+        headless = await holder.ensure()
+        driver = driver_pid(holder.manager)
+        if driver is None:
+            raise RuntimeError("Playwright's driver was not found, so a headed browser's processes cannot be")
+        before = {pid for pid, parent in parents().items() if parent == driver}
+
+        def started():
+            return [pid for pid, parent in parents().items() if parent == driver and pid not in before]
+
+        # The Playwright the headless browser was launched on. camoufox's manager
+        # keeps no name for it, and a browser's type does.
+        playwright = Playwright(headless.browser_type._impl_obj._playwright)
+        try:
+            browser = await asyncio.wait_for(
+                AsyncNewBrowser(playwright, **headed_options(display, guard_port, xauthority)),
+                HEADED_LAUNCH_S,
+            )
+        except BaseException:
+            for pid in family(started()):
+                with contextlib.suppress(OSError):
+                    os.kill(pid, signal.SIGKILL)
+            raise
+        return Headed(browser, started())

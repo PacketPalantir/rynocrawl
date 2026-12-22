@@ -8,17 +8,33 @@
 #   tests/image-check.sh rynocrawl-test:base    check an image already built
 #   STEPS=scan tests/image-check.sh rynocrawl-test:base
 #   tests/image-check.sh --scan-only <image>    the scan alone, for a deployment
+#   VNC=on tests/image-check.sh                 the -vnc image, built and checked
+#   PLATFORM=linux/arm64 tests/image-check.sh   the arm64 image, on an arm64 host
 #
-# .github/workflows/image.yml runs it with no image. It needs bash, docker and
-# python3 on the host, and runs the image as linux/amd64.
+# .github/workflows/image.yml runs it with no image, and again with VNC=on.
+# .github/workflows/release.yml runs it against each image a release
+# publishes, on a runner of the image's own architecture. It needs bash,
+# docker and python3 on the host.
+#
+# PLATFORM is the platform the image is built for and run as: linux/amd64, the
+# default, or linux/arm64. Each runs natively on a host of its architecture,
+# and on another under emulation. With an image named, an unset PLATFORM is the
+# image's own, as docker image inspect reports it, and a PLATFORM that differs
+# from it is refused.
+#
+# VNC=on is for the -vnc image, built with --build-arg VNC=on. Its steps are
+# proofs, tests and scan by default, and its tests step runs
+# tests/vnc_test.py alone, with 3 GB of memory: every other test file runs the
+# same in both images, and the VNC view starts a second browser.
 #
 # --scan-only runs the scan step alone against an image that exists, with the
-# same pin and sha256 check. It needs bash and docker, and reaches github.com
-# for osv-scanner and osv.dev for the advisories. It exits 0 when the image has
-# no known vulnerability with a fix, 1 when it has one, 2 on a usage error or
-# an image that does not exist, and 3 when the scan did not run to the end: a
-# failed docker save or download, a sha256 that does not match the pin, or
-# osv-scanner's own failure. STEPS does not apply.
+# same pin and sha256 check, and the osv-scanner build for the image's
+# platform. It needs bash and docker, and reaches github.com for osv-scanner
+# and osv.dev for the advisories. It exits 0 when the image has no known
+# vulnerability with a fix, 1 when it has one, 2 on a usage error, an image
+# that does not exist or a PLATFORM that does not match it, and 3 when the scan
+# did not run to the end: a failed docker save or download, a sha256 that does
+# not match the pin, or osv-scanner's own failure. STEPS does not apply.
 #
 # The steps, in this order, or those STEPS names:
 #   proofs  under host networking the entrypoint stops at its network step and
@@ -74,7 +90,14 @@ case "${1:-}" in -*) usage ;; esac
 root="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$root"
 
-steps="${STEPS:-proofs tests egress scan}"
+vnc="${VNC:-off}"
+case "$vnc" in on | off) ;; *)
+  echo "image-check: VNC is '$vnc'; it takes on or off" >&2
+  exit 2
+  ;;
+esac
+if [[ "$vnc" == on ]]; then default_steps="proofs tests scan"; else default_steps="proofs tests egress scan"; fi
+steps="${STEPS:-$default_steps}"
 if ((scan_only)); then steps=scan; fi
 for s in $steps; do
   case "$s" in proofs | tests | egress | scan) ;; *)
@@ -85,9 +108,39 @@ for s in $steps; do
 done
 [[ -n "${steps// /}" ]] || usage
 max="${MAX_RUNNING:-3}"
+platform="${PLATFORM:-}"
+case "$platform" in "" | linux/amd64 | linux/arm64) ;; *)
+  echo "image-check: PLATFORM is '$platform'; it takes linux/amd64 or linux/arm64" >&2
+  exit 2
+  ;;
+esac
+# A named image is checked as the platform it was built for. Another platform
+# would run it under emulation, or pull that platform's image for a registry's
+# tag, and check something else.
+if [[ $# -eq 1 ]]; then
+  image_platform="$(docker image inspect -f '{{.Os}}/{{.Architecture}}' "$1")" || {
+    echo "image-check: no image $1" >&2
+    exit 2
+  }
+  case "$image_platform" in linux/amd64 | linux/arm64) ;; *)
+    echo "image-check: $1 is a $image_platform image; the check takes linux/amd64 or linux/arm64" >&2
+    exit 2
+    ;;
+  esac
+  if [[ -n "$platform" && "$platform" != "$image_platform" ]]; then
+    echo "image-check: PLATFORM is $platform, and $1 is a $image_platform image" >&2
+    exit 2
+  fi
+  platform="$image_platform"
+fi
+platform="${platform:-linux/amd64}"
+arch="${platform#linux/}"
 # The gate's pin, in both copies of quality.yml and audit.yml. Move all five together.
+# The arm64 build's sha256 is used here alone, by an arm64 image's scan. It moves
+# with the version, from the same release's osv-scanner_SHA256SUMS.
 osv_version=v2.7.1
 osv_sha256=fb7dab19a8bd9bbe5c3189f09d4b7ee1820c9553a23bac202648a56efd2f6ee8
+osv_sha256_arm64=983d22fbad9724514e3fcc6acc83b5fa64c5ffa6b0d9f510028f22c1b223ff81
 
 token="${GITHUB_TOKEN:-}"
 unset GITHUB_TOKEN
@@ -163,13 +216,16 @@ bad() {
   if [[ -n "${2:-}" && -s "$2" ]]; then tail -n "${3:-40}" "$2" | sed 's/^/      /'; fi
 }
 
+# The memory each container has: the service's own, and room for the VNC
+# view's X server and second browser in the -vnc image.
+if [[ "$vnc" == on ]]; then memory=3g; else memory=2g; fi
 # The flags the image is meant to run with, other than the network and the
 # capabilities. The tmpfs mounts hold Firefox's profiles, fontconfig's cache
 # and the font list Camoufox writes at each launch. --rm is not used: finish()
 # reads the log first, then removes the container and its /data.
 hardened=(
-  --platform linux/amd64 --init --security-opt no-new-privileges:true
-  --pids-limit 4096 --shm-size 1g --memory 2g
+  --platform "$platform" --init --security-opt no-new-privileges:true
+  --pids-limit 4096 --shm-size 1g --memory "$memory"
   --read-only -v /data
   --tmpfs "/tmp:nosuid,size=512m"
   --tmpfs "/home/camoufox/.cache/fontconfig:uid=10001,gid=10001,mode=0700,size=64m"
@@ -270,6 +326,7 @@ tests() {
   shopt -s nullglob
   local files=(tests/*_test.py)
   shopt -u nullglob
+  if [[ "$vnc" == on ]]; then files=(tests/vnc_test.py); fi
   if ((${#files[@]} == 0)); then
     bad "no tests/*_test.py in the checkout"
     return
@@ -298,14 +355,24 @@ tests() {
 
 egress() {
   local rc=0
-  EGRESS_IMAGE="$image" MAX_RUNNING="$max" python3 -I tests/egress_test.py || rc=$?
+  EGRESS_IMAGE="$image" MAX_RUNNING="$max" PLATFORM="$platform" python3 -I tests/egress_test.py || rc=$?
   if ((rc == 0)); then ok "tests/egress_test.py"; else bad "tests/egress_test.py ended $rc"; fi
 }
 
 # 0 clean, 1 findings, 3 when the scan did not run to the end.
 scan_rc=3
 scan() {
-  local name rc
+  local name rc want
+  # The scanner runs in the image under test, so it is osv-scanner's build for
+  # the image's architecture, checked against that build's own sha256.
+  case "$arch" in
+    amd64) want="$osv_sha256" ;;
+    arm64) want="$osv_sha256_arm64" ;;
+    *)
+      bad "scan: no sha256 is pinned for osv-scanner $osv_version's linux_$arch build"
+      return
+      ;;
+  esac
   mkdir -p "$work/scan" "$work/prog"
   if ! docker save "$image" -o "$work/scan/image.tar"; then
     bad "scan: docker save failed"
@@ -325,8 +392,8 @@ import subprocess
 import sys
 import urllib.request
 
-version, want = os.environ["OSV_VERSION"], os.environ["OSV_SHA256"]
-url = "https://github.com/google/osv-scanner/releases/download/%s/osv-scanner_linux_amd64" % version
+version, want, arch = os.environ["OSV_VERSION"], os.environ["OSV_SHA256"], os.environ["OSV_ARCH"]
+url = "https://github.com/google/osv-scanner/releases/download/%s/osv-scanner_linux_%s" % (version, arch)
 try:
     urllib.request.urlretrieve(url, "/tmp/osv")
 except OSError as exc:
@@ -395,9 +462,9 @@ EOF
   # The image under test, which has Python and a CA bundle, as a plain
   # container: its entrypoint and health check are not run.
   name="$prefix-scan"
-  if ! launch --name "$name" --platform linux/amd64 --entrypoint python3 --no-healthcheck -w /tmp \
+  if ! launch --name "$name" --platform "$platform" --entrypoint python3 --no-healthcheck -w /tmp \
     -v "$work/scan:/scan:ro" -v "$work/prog:/prog:ro" \
-    -e OSV_VERSION="$osv_version" -e OSV_SHA256="$osv_sha256" "$image" -I /prog/scan.py; then
+    -e OSV_VERSION="$osv_version" -e OSV_SHA256="$want" -e OSV_ARCH="$arch" "$image" -I /prog/scan.py; then
     bad "scan: the scanner's container did not start"
     return
   fi
@@ -425,16 +492,13 @@ EOF
 # and an edit to this file during a run cannot change what runs.
 main() {
   if [[ $# -eq 1 ]]; then
+    # Its platform, read above, showed that it exists.
     image="$1"
-    docker image inspect "$image" > /dev/null || {
-      echo "image-check: no image $image" >&2
-      exit 2
-    }
   else
     image="rynocrawl-image-check:$$"
     built="$image"
-    echo "== building $image from service/"
-    build=(build --platform linux/amd64 -t "$image")
+    echo "== building $image from service/, VNC=$vnc, for $platform"
+    build=(build --platform "$platform" --build-arg "VNC=$vnc" -t "$image")
     if [[ -n "$token" ]]; then
       GITHUB_TOKEN="$token" docker "${build[@]}" --secret id=GITHUB_TOKEN,env=GITHUB_TOKEN service/
     else

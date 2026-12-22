@@ -7,6 +7,7 @@ import collections
 import contextlib
 import random
 import time
+from typing import NamedTuple
 
 from .base import log, whole
 from .injection import safe_host
@@ -35,6 +36,21 @@ BLOCK_COOLDOWN_S = whole("BLOCK_COOLDOWN_S", 900, 0, 30 * 86400)
 MAX_QUEUE_MS = whole("MAX_QUEUE_MS", 60000, 0, 86_400_000)
 
 
+# How long a walled site is held for the session it walled when that session's
+# token may open a handoff (HANDOFF_CALLERS): the time its agent has to ask a
+# person to finish the page. Only that session loads the site meanwhile, and
+# the site's rest starts when the grace ends. 0 turns the grace off, and such a
+# wall starts the rest at once, as every other token's does.
+GRACE_S = whole("HANDOFF_GRACE_S", 90, 0, 600)
+
+
+# The longest a hold lasts from when hold_for() sets it, whatever its until
+# says. A handoff ends well before this. The bound keeps a hold whose
+# handoff never ends, or an until on the wrong clock, from shutting a site away
+# for good.
+HOLD_MAX_S = 3600
+
+
 def site_gap():
     """Seconds to leave a site alone after a load, random within the configured range."""
     return random.uniform(SITE_GAP_MIN_MS, max(SITE_GAP_MIN_MS, SITE_GAP_MAX_MS)) / 1000
@@ -61,11 +77,24 @@ class Refused(Exception):
 
 
 class Cooling(Refused):
-    """Refused because the site blocked us within the last BLOCK_COOLDOWN_S: the one
-    refusal that is the site's doing."""
+    """Refused because the site blocked us within the last BLOCK_COOLDOWN_S, or is
+    held for the session it blocked: the one refusal that is the site's doing."""
 
     def __init__(self, message):
         super().__init__(message, "cooling")
+
+
+class Hold(NamedTuple):
+    """A walled site kept for the session it walled, through its grace and any
+    handoff after it.
+
+    owner names the session: a session passes its id. until is the
+    time.monotonic() at which the hold ends, and handoff says whether a
+    handoff has extended it past the grace."""
+
+    owner: str
+    until: float
+    handoff: bool
 
 
 class Turn:
@@ -82,14 +111,33 @@ class Pacer:
     """The rate limits. Single-threaded asyncio, so plain dicts are safe, and a check
     followed by its change with no await between them needs no lock.
 
-    A site's entries (its lock, the end of its gap, its cooldown) are dropped
-    once nothing uses the site and they have run out: see prune().
+    A site's entries (its lock, the end of its gap, its cooldown, its hold) are
+    dropped once nothing uses the site and they have run out: see prune().
+
+    A walled site may be held for the session it walled, which alone loads it
+    while the hold lasts. grace() starts a hold, hold_for() extends it to a
+    handoff's end and release() ends it. Every time is a time.monotonic() value,
+    the clock asyncio's own loop keeps.
+
+    A site has one grace in each window: from a grace's start to the end of the
+    rest that was set to follow it. A page that clears within its grace frees
+    the site with no rest, and without the window a session could meet the
+    wall, load a clean page of the site and meet the wall again for as long as
+    it liked, with a new grace each time and never a rest. The second wall in a
+    window gets no grace, so it starts the rest, as any other token's wall does.
     """
 
     def __init__(self):
         self.site_locks = collections.defaultdict(asyncio.Lock)
         self.site_next = {}
         self.cooling = {}
+        # site -> the session it is held for. A hold's site also has a cooling
+        # entry, which runs on from the hold's end, so every other load is
+        # refused through the hold and the rest after it.
+        self.held: dict[str, Hold] = {}
+        # site -> when it may next be given a grace: the end of the rest its last
+        # hold was set to be followed by, whether or not that rest was served.
+        self.graced: dict[str, float] = {}
         self.users: dict[str, int] = {}  # site -> the loads holding or waiting for its lock
         self.recent: collections.deque[float] = collections.deque()  # loads in the last minute
         self.hour: collections.deque[float] = collections.deque()  # loads in the last hour
@@ -119,25 +167,148 @@ class Pacer:
         until = self.cooling.get(site, 0)
         return max(0, until - time.monotonic())
 
-    def check_cooling(self, site):
-        """Raise Cooling while site is left alone after a block."""
+    def check_cooling(self, site, owner=None):
+        """Raise Cooling while site is left alone: after a block, or while it is held
+        for a session other than owner. The session it is held for passes until
+        its hold ends, and is refused with the rest from then."""
+        held = self.held.get(site)
+        if held is not None and time.monotonic() < held.until:
+            if owner is not None and owner == held.owner:
+                return
+            # A cleared handoff frees the site sooner, so the time is the most it waits.
+            raise Cooling(
+                "%s blocked us recently and is held for the session it blocked; cooling down for up "
+                "to %ds more" % (named(site), self.cooling_left(site))
+            )
         left = self.cooling_left(site)
         if left:
             raise Cooling("%s blocked us recently; cooling down for %ds more" % (named(site), left))
 
     def block(self, site):
-        self.cooling[site] = time.monotonic() + BLOCK_COOLDOWN_S
+        """Leave site alone for BLOCK_COOLDOWN_S. A site held for a session rests from
+        the end of its hold, so a wall that another load meets meanwhile leaves the
+        hold as it was."""
+        start = time.monotonic()
+        held = self.held.get(site)
+        if held is not None:
+            start = max(start, held.until)
+        self.cooling[site] = start + BLOCK_COOLDOWN_S
         log.warning(
             "%s still blocked after the challenge wait; leaving it alone for %ds", site, BLOCK_COOLDOWN_S
         )
 
+    def grace(self, site, owner):
+        """Hold site, which has just walled the session owner names, for that session
+        alone for GRACE_S: the time its agent has to ask a person to finish the
+        page. Every other load of site is refused as cooling meanwhile. The site's
+        rest starts when the grace ends, unless hold_for() extends the hold to a
+        handoff first.
+
+        True when owner holds site: the grace began, or owner held the site
+        already, and a second wall within its hold leaves the end where it was.
+        False, holding nothing, when the grace is off, or site is held for
+        another session, already cooling, or has had its grace for this window
+        (graced). The caller then blocks the site, as for any wall.
+        """
+        if not GRACE_S:
+            return False
+        now = time.monotonic()
+        held = self.held.get(site)
+        if held is not None and now < held.until:
+            return held.owner == owner
+        if self.cooling_left(site) or now < self.graced.get(site, 0):
+            return False
+        until = now + GRACE_S
+        self.held[site] = Hold(owner, until, False)
+        self.cooling[site] = self.graced[site] = until + BLOCK_COOLDOWN_S
+        log.warning(
+            "%s still blocked after the challenge wait; held %ds for a handoff, then left alone for %ds",
+            site,
+            GRACE_S,
+            BLOCK_COOLDOWN_S,
+        )
+        return True
+
+    def held_left(self, site, owner):
+        """Seconds left of owner's hold on site, or 0 when owner holds no live hold there."""
+        held = self.held.get(site)
+        if held is None or held.owner != owner:
+            return 0
+        return max(0, held.until - time.monotonic())
+
+    def hold_for(self, site, owner, until):
+        """Extend owner's hold on site to until, a time.monotonic() value: the latest
+        end of the handoff owner's session has asked for. Only owner's loads of
+        site pass until then. The site's rest starts at until, unless release()
+        comes first. A hold never shortens, and lasts at most HOLD_MAX_S from now.
+
+        True when the hold was extended. False, changing nothing, when owner holds
+        no live hold on site: the site never walled the session, or its grace ran
+        out and its rest began. The handoff then holds nothing at the Pacer, and
+        its loads of site are paced, or refused while the site cools, as any
+        session's are. Called again for a later handoff, it extends the hold
+        again.
+        """
+        now = time.monotonic()
+        held = self.held.get(site)
+        if held is None or held.owner != owner or now >= held.until:
+            return False
+        until = max(held.until, min(until, now + HOLD_MAX_S))
+        self.held[site] = Hold(owner, until, True)
+        self.cooling[site] = self.graced[site] = until + BLOCK_COOLDOWN_S
+        log.info("%s held for a handoff for up to %ds", site, until - now)
+        return True
+
+    def release(self, site, owner, cleared):
+        """End owner's hold on site when its handoff ends. cleared says the session's
+        page of site no longer reads as walled: the site is freed with no rest.
+        Otherwise, unsolved, abandoned or expired, site is blocked as block()
+        blocks it, and its rest starts now.
+
+        Safe to call at the end of every handoff, a hold or none. A cleared page
+        frees only a hold of owner's own: a site owner does not hold keeps the
+        rest another load's wall earned it. A page still walled blocks site
+        either way. A hold whose end has passed still counts while the rest
+        after it runs, so a release a moment late is not lost.
+
+        Returns whether owner held site.
+        """
+        held = self.held.get(site)
+        mine = held is not None and held.owner == owner
+        if mine:
+            del self.held[site]
+        if not cleared:
+            self.block(site)
+        elif mine:
+            self.cooling.pop(site, None)
+            log.info("%s cleared in a handoff; released with no rest", site)
+        return mine
+
+    def clear_grace(self, site, owner):
+        """Free site with no rest when owner, within its grace, has loaded it with no
+        wall: the wall is gone, and the rest would only shut out the session that
+        got past it. A hold a handoff has extended is left for release(). Returns
+        whether site was freed.
+
+        The site's window (graced) stays as the grace set it. A wall the site
+        shows again before the rest it skipped would have ended gets no second
+        grace, and starts that rest."""
+        held = self.held.get(site)
+        if held is None or held.owner != owner or held.handoff or time.monotonic() >= held.until:
+            return False
+        return self.release(site, owner, True)
+
     def prune(self):
         """Drop what has run out for every site nothing is using: a gap or a cooldown
-        that has ended, and a lock nobody holds or waits for."""
+        that has ended, a hold whose rest has ended too, and a lock nobody holds
+        or waits for."""
         now = time.monotonic()
-        for timed in (self.site_next, self.cooling):
+        for timed in (self.site_next, self.cooling, self.graced):
             for site in [s for s, until in timed.items() if until <= now and s not in self.users]:
                 del timed[site]
+        # A hold outlives its end while its rest runs: see release().
+        for site in [s for s, held in self.held.items() if held.until <= now and s not in self.cooling]:
+            del self.held[site]
         for site in [
             s
             for s, lock in self.site_locks.items()
@@ -147,15 +318,20 @@ class Pacer:
             del self.site_locks[site]
 
     @contextlib.asynccontextmanager
-    async def hold(self, site, deadline):
+    async def hold(self, site, deadline, owner=None):
         """The site's turn, held for the body of the with block.
 
         Waits until deadline (a monotonic time) for the site's lock, its gap and
         a global slot, and raises Refused, with its kind, when one of them would
         take longer. Leaving the block frees the lock and prunes. The block is
         given the Turn, which refund() takes back when the load was never made.
+
+        owner is the id of the session loading, or None for a load of no
+        session's. While site is held for a session (grace(), hold_for()), that
+        session's loads pass as owner and every other load is refused as
+        cooling. A held site's loads still wait their gap and a global slot.
         """
-        self.check_cooling(site)
+        self.check_cooling(site, owner)
         self.users[site] = self.users.get(site, 0) + 1
         lock = self.site_locks[site]
         held = False
@@ -171,7 +347,7 @@ class Pacer:
                 ) from None
             held = True
             turn = Turn(site)
-            await self.wait_turn(site, deadline, turn)
+            await self.wait_turn(site, deadline, turn, owner)
             yield turn
         finally:
             if held:
@@ -237,14 +413,14 @@ class Pacer:
             del self.site_next[turn.site]
         turn.gap = None
 
-    async def wait_turn(self, site, deadline, turn=None):
+    async def wait_turn(self, site, deadline, turn=None, owner=None):
         """Called holding the site's lock: space loads out, then take a global slot.
-        turn, when given, records what was taken.
+        turn, when given, records what was taken. owner is hold()'s.
 
         The gap is slept under the site's lock, which only another load of the
         same site wants, and that load waits for it no longer than its own deadline.
         """
-        self.check_cooling(site)
+        self.check_cooling(site, owner)
         gap = self.site_next.get(site, 0) - time.monotonic()
         if gap > 0:
             if time.monotonic() + gap > deadline:

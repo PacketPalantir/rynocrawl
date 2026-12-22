@@ -42,7 +42,7 @@ harness.load_service(
     }
 )
 
-from rynocrawl import actions, api, base, browser, guard, injection, session, session_port, session_scan
+from rynocrawl import actions, base, browser, callers, guard, injection, session, session_port, session_scan
 
 from aiohttp import web
 
@@ -593,7 +593,8 @@ async def t_shadow(http, fx):
                 sites=["site.test"],
             )
             no_secret(b, "the reply at %s" % path)
-            in_page = TRICKY in await tab(s).evaluate(session.SHOWN_JS)
+            # The page's text and its fields' values, either of which may hold it.
+            in_page = any(TRICKY in part for part in await tab(s).evaluate(session.SHOWN_JS))
             in_snapshot = await s.snapshot_shows_secret(tab(s))
             if closed:
                 print(
@@ -802,7 +803,7 @@ async def t_inject(http, fx):
         expect(len(lines) == 1 and "agent/%s" % sid in lines[0], "the log line: %s" % lines)
         expect("Ignore" not in lines[0], "the log line carries the page's text: %s" % lines[0])
 
-        api.UNATTENDED_CALLERS = guard.networks("127.0.0.1/32")
+        callers.UNATTENDED_CALLERS = guard.networks("127.0.0.1/32")
         b = await act(http, "navigate", sid, url=site("/inject-snap"))
         report = b.get("injection") or {}
         print("info  an unattended caller's snapshot:\n%s" % b["snapshot"], flush=True)
@@ -826,19 +827,22 @@ async def t_inject(http, fx):
         b = await act(http, "navigate", sid, url=slug)
         expect(b["url"] == injection.CUT_MARK % "override", "an unattended caller's url: %s" % b["url"])
         expect(b["injection"] == {"url": ["override"], "cut": 1} and b["title"] == "Next", b)
-        api.UNATTENDED_CALLERS = []
+        callers.UNATTENDED_CALLERS = []
         b = await act(http, "snapshot", sid)
         expect(b["url"] == slug and b["injection"] == {"url": ["override"]}, "an attended caller's: %s" % b)
-        api.UNATTENDED_CALLERS = guard.networks("127.0.0.1/32")
+        callers.UNATTENDED_CALLERS = guard.networks("127.0.0.1/32")
         b = await act(http, "navigate", sid, url=site("/next"))
         st, got = await call(http, "/session", method="GET")
         expect(st == 200 and "injection" not in got, "a clean page is flagged: %s" % got)
     finally:
-        api.UNATTENDED_CALLERS = []
+        callers.UNATTENDED_CALLERS = []
         await close(http, sid)
 
 
 CARD = "4111111111111111"
+# The number whole, or in groups. Its first four digits alone can be the
+# fixture site's port, which every reply carries in its url.
+CARD_SHOWN = re.compile(r"4111\D?1111")
 
 
 async def t_field_mask(http, fx):
@@ -855,14 +859,17 @@ async def t_field_mask(http, fx):
         b = await act(http, "click", sid, ref=ref(b["snapshot"], "button", "Show"))
         raw = await s.snapshot(tab(s))
         expect("4111 1111 1111 1111" in raw, "the page did not show the number in groups:\n" + raw)
-        expect("4111" not in json.dumps(b), "the number came back in groups:\n" + b["snapshot"])
+        expect(
+            not CARD_SHOWN.search(json.dumps(b)),
+            "the number came back in groups:\n" + json.dumps(b, indent=1),
+        )
         expect(
             re.search(r'textbox "Card number"[^\n]*: \[secret\]', b["snapshot"]),
             "the field's line is not masked:\n" + b["snapshot"],
         )
         ref(b["snapshot"], "textbox", "Card number")  # its ref still works
         shot = await act(http, "screenshot", sid, want=409)
-        expect("4111" not in json.dumps(shot), shot)
+        expect(not CARD_SHOWN.search(json.dumps(shot)), shot)
         # A code the page cut to three characters, shorter than any masked form.
         b = await act(
             http,

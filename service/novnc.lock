@@ -1,0 +1,9 @@
+# noVNC's library, which the -vnc image serves for the VNC handoff: the npm
+# package @novnc/novnc, MPL-2.0. install.sh --vnc on downloads
+# https://registry.npmjs.org/@novnc/novnc/-/novnc-<version>.tgz and checks it
+# against sha256 before it unpacks anything. The registry never changes a
+# published version, so a new version is a reviewed change to this file. The
+# registry's sha512 for this tarball is
+# ucEJOx4T2avIRCleodk7YobZj5O2Ga2AeLfQ69A/yjG9HHba2+PDgwSkN3FttrmG+70ZGx21sElNFouK13RzyA==
+version=1.7.0
+sha256=32689f18d6abe96bc6530828a6bd0b9ae33bda07c083a6575ed255b5a8f2e903

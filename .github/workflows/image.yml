@@ -15,6 +15,11 @@
 #   scan    osv-scanner, the gate's version and sha256, fails on a known
 #           vulnerability with a fix in the image's Debian or Python packages
 #
+# A second job, image-vnc, builds the -vnc image (--build-arg VNC=on) beside
+# it and checks it the same way, with VNC=on: proofs, tests/vnc_test.py alone,
+# which needs the variant's X server, and the scan of the packages it adds.
+# Every other test file runs the same in both images.
+#
 # GitHub only: there is no .forgejo copy, and .github/workflow-diffs/check.py
 # names this file as GitHub's alone. The job needs a Docker daemon to build the
 # image and to start containers with NET_ADMIN. The self-hosted Forgejo runner
@@ -103,3 +108,57 @@ jobs:
           docker version --format 'docker {{.Server.Version}}, {{.Server.Os}}/{{.Server.Arch}}'
           env -u ACTIONS_RUNTIME_TOKEN -u ACTIONS_ID_TOKEN_REQUEST_TOKEN -u GITHUB_TOKEN -u GITEA_TOKEN -u FORGEJO_TOKEN \
               -u FETCH_TOKEN GITHUB_TOKEN="$FETCH_TOKEN" tests/image-check.sh
+
+  image-vnc:
+    runs-on: ubuntu-24.04
+    # The build, and tests/vnc_test.py's 10 minutes at most.
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+    steps:
+      # The gate's checkout, without the token and the base it judges against.
+      # A scheduled or manual run takes main's newest commit.
+      - name: Check out
+        env:
+          SERVER: ${{ github.server_url }}
+          REPO: ${{ github.repository }}
+          EVENT: ${{ github.event_name }}
+          PR: ${{ github.event.pull_request.number }}
+          PR_SHA: ${{ github.event.pull_request.head.sha }}
+          PUSH_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          git init -q .
+          # The server's address as the runner gives it, so the clone goes where the
+          # runner itself connects rather than to a name the job may not reach.
+          echo "server: ${SERVER%/}"
+          git remote add origin "${SERVER%/}/${REPO}.git"
+          if [[ "$EVENT" == pull_request ]]; then
+            git fetch -q origin "+refs/pull/${PR}/head:refs/remotes/origin/pr"
+            head="$PR_SHA"
+            [[ "$(git rev-parse origin/pr)" == "$head" ]] \
+              || { echo "refs/pull/${PR}/head is not ${head}; the PR moved"; exit 1; }
+          else
+            git fetch -q origin "+refs/heads/main:refs/remotes/origin/main"
+            head="$PUSH_SHA"
+            git cat-file -e "${head}^{commit}" 2>/dev/null \
+              || { echo "${head} is not on main: it was force-pushed away, or the run is on another branch"; exit 1; }
+          fi
+          git checkout -q --detach "$head"
+          echo "${EVENT} at $(git rev-parse --short HEAD)"
+
+      # install.sh's `camoufox fetch` asks GitHub's API where the browser is,
+      # and GitHub-hosted runners share addresses, so an anonymous request
+      # often meets the API's rate limit. As in quality.yml's service job,
+      # install.sh gets the job token, which can only read this public
+      # repository and expires with the job. image-check.sh passes it to
+      # `docker build` as the secret GITHUB_TOKEN, which service/Dockerfile
+      # mounts for install.sh's step alone. Every other token is scrubbed.
+      - name: Build and check the -vnc image
+        env:
+          FETCH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          docker version --format 'docker {{.Server.Version}}, {{.Server.Os}}/{{.Server.Arch}}'
+          env -u ACTIONS_RUNTIME_TOKEN -u ACTIONS_ID_TOKEN_REQUEST_TOKEN -u GITHUB_TOKEN -u GITEA_TOKEN -u FORGEJO_TOKEN \
+              -u FETCH_TOKEN GITHUB_TOKEN="$FETCH_TOKEN" VNC=on tests/image-check.sh

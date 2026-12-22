@@ -8,9 +8,12 @@ that is not a whole number, stops the service at start with a line that names
 the setting and what it takes. An empty setting is the same as an unset one,
 which is how Compose writes an unset `${VAR}`.
 
-`DATA_DIR` is the exception. An empty `DATA_DIR` is the process's working
-directory, which is `/` in the image. The service cannot write there, and
-exits at start naming `DATA_DIR`. Leave it unset for `/data`.
+`DATA_DIR` and `API_KEYS` are the exceptions. An empty `DATA_DIR` is the
+process's working directory, which is `/` in the image. The service cannot
+write there, and exits at start naming `DATA_DIR`. Leave it unset for `/data`.
+An empty `API_KEYS` stops the service at start. A missing `${API_KEYS}` in a
+Compose file therefore never leaves the API open. Leave `API_KEYS` out of the
+environment for an API that takes no key.
 
 ## Deployment notes
 
@@ -39,15 +42,26 @@ exits at start naming `DATA_DIR`. Leave it unset for `/data`.
   [The egress rules](#the-egress-rules) says why.
 - The service needs `API_PORT`, `SESSION_PORT` or both. With neither set, it
   exits and names both.
+- Set `API_KEYS` when anything but your own agents can reach the API's port.
+  Without it, the API takes every caller. [API keys](#api-keys) says how.
 - Search needs `SEARXNG_URL`. Without it, search answers 501
   `SEARCH_NOT_CONFIGURED` and the start line says that search is off. Scrape,
   map, crawl and browser sessions never use SearXNG.
+- The `json` and `summary` formats need `EXTRACT_URL` and `EXTRACT_MODEL`.
+  Without them, both formats answer 400 and a start line says they are off.
+  [The json and summary formats](#the-json-and-summary-formats) says what the
+  model is sent.
 - Run the container with a restart policy. The service exits when its event
   loop stalls (`WATCHDOG_S`), and the policy starts it again.
 - Run the container with an init: `docker run --init`, or `init: true` in
   Compose. A browser killed for not launching or closing leaves its processes
   to PID 1 to reap. Without an init, PID 1 is the service, which does not reap
   them. They stay as zombie entries until the container restarts.
+- Run the container with a read-only root: `--read-only` and the tmpfs mounts
+  of the README's command, or `read_only: true` and the same `tmpfs` list in
+  Compose. The service's user, uid 10001, owns the browser's files. Without a
+  read-only root, code running as that user could replace the browser the next
+  launch starts.
 
 ## The container
 
@@ -71,20 +85,24 @@ uid 10001.
 ### Running it
 
 The [README](../README.md#quick-start) shows the `docker run` form. The same
-container in Compose:
+container in Compose, from a release's image pinned by the digest its notes
+give:
 
 ```yaml
 services:
   rynocrawl:
-    image: rynocrawl
-    build: ./service
+    image: ghcr.io/packetpalantir/rynocrawl:0.3.0@sha256:<digest from the release notes>
     init: true
     restart: unless-stopped
     shm_size: 1g
     cap_drop: [ALL]
     cap_add: [NET_ADMIN, SETUID, SETGID, SETPCAP]
     security_opt: ["no-new-privileges:true"]
-    tmpfs: ["/tmp:nosuid,size=512m"]
+    read_only: true
+    tmpfs:
+      - /tmp:nosuid,size=512m
+      - /home/camoufox/.cache/fontconfig:uid=10001,gid=10001,mode=0700,size=64m
+      - /home/camoufox/.cache/camoufox/fontconfig:uid=10001,gid=10001,mode=0700,size=16m
     volumes: ["rynocrawl-data:/data"]
     environment:
       API_PORT: "3002"
@@ -96,8 +114,16 @@ volumes:
   rynocrawl-data:
 ```
 
+To build the image from a checkout, replace the `image:` line with
+`build: ./service`. The published image is for amd64 and arm64, and Docker
+pulls the one for its host.
+
 The image declares no `EXPOSE`, because `API_PORT` and `SESSION_PORT` have no
 default. Publish the ports you set.
+
+Every port, `HANDOFF_PORT` included, listens on IPv4 alone. A client that
+reaches the container over IPv6 gets no answer. IPv6 in the container is for
+its loads, which [the egress rules](#the-egress-rules) cover.
 
 ### The egress rules
 
@@ -112,6 +138,7 @@ output chain whose policy is drop.
 | Loopback, and replies on connections already open | Allowed |
 | DNS, TCP or UDP, to each nameserver in `/etc/resolv.conf` that is not loopback | Allowed |
 | TCP to `SEARXNG_URL`'s address and port | Allowed |
+| TCP to `EXTRACT_URL`'s address and port | Allowed |
 | New TCP to a public address that is not on the deny list | Allowed |
 | Any other TCP | Rejected with a reset, and counted |
 | Everything else, all other UDP included | Rejected with ICMP administratively prohibited, and counted |
@@ -135,10 +162,10 @@ Docker gives a network no IPv6 unless it is created with it:
 `docker network create --ipv6`, or `"ipv6": true` in `daemon.json` for the
 default bridge. A container on a network without IPv6 has no IPv6 route out.
 
-- `SEARXNG_URL` is resolved once, when the container starts. If SearXNG's
-  address changes, restart the container. If its host does not resolve at
-  start, the container stops at the `rules` step. With `SEARXNG_URL` unset
-  there is no exception for it.
+- `SEARXNG_URL` and `EXTRACT_URL` are resolved once, when the container
+  starts. If either address changes, restart the container. If a host does
+  not resolve at start, the container stops at the `rules` step. A setting
+  that is unset has no exception.
 - The kernel's deny list is `SESSION_DENY_ADDRS` and `DENY_ADDRS_FILE` as they
   were at start. The Guard follows the file while the service runs. The
   kernel's copy changes when the container restarts, or with this command,
@@ -168,8 +195,8 @@ docker run --rm -e SEARXNG_URL=http://192.0.2.10:8080 -e SESSION_DENY_ADDRS=198.
   rynocrawl --print-rules
 ```
 
-When `SEARXNG_URL` is set, its host must resolve. `nft -c -f` checks the
-printed rules, but `nft` needs `NET_ADMIN` even to check.
+When `SEARXNG_URL` or `EXTRACT_URL` is set, its host must resolve. `nft -c -f`
+checks the printed rules, but `nft` needs `NET_ADMIN` even to check.
 
 `EGRESS_RULES=off` runs the container without the rules. The entrypoint loads
 none and the service does not check for them. Started as root, the entrypoint
@@ -245,6 +272,7 @@ SIGINT.
 |---|---|---|---|
 | `API_PORT` | off | 1 to 65535 | Port for the API |
 | `API_HOSTS` | none | | Space-separated host names the API answers to, besides an IP address |
+| `API_KEYS` | none | | Keys the API requires, as space-separated `name:hash` entries. Unset, it requires none |
 | `SEARXNG_URL` | none | | Your SearXNG instance, for search. Unset, search is off |
 | `UNATTENDED_CALLERS` | none | | Space-separated addresses and networks of callers that run with nobody watching |
 | `CRAWL_MAX_PAGES` | `10` | 1 or more | Maximum pages in one crawl |
@@ -284,6 +312,104 @@ answers 501 `SEARCH_NOT_CONFIGURED`. The error tells the caller not to search
 by scraping a search engine's results pages through the service, since every
 caller shares its browser identity and exit address. `GET /` reports
 `"search": false`. The MCP client then offers no search tool.
+
+### API keys
+
+With `API_KEYS` set, every request to the API needs a key, except `GET /` and
+`HEAD /`. Unset, the API takes no key. Anyone who can reach its port can use
+it.
+
+To make a key and its hash:
+
+```bash
+key="$(openssl rand -hex 32)"
+printf %s "$key" | sha256sum | cut -c1-64
+```
+
+On macOS, `shasum -a 256` takes the place of `sha256sum`. Give the key to the
+caller. rynocrawl needs only the hash. Add it to `API_KEYS` as
+`name:hash`, with a space between entries:
+
+```bash
+-e API_KEYS="hermes:<hash> openwebui:<hash>"
+```
+
+- The name is 1 to 32 lowercase letters, digits and hyphens, and starts with a
+  letter or a digit. The hash is 64 hex digits.
+- The environment holds the hashes alone. A copy of it gives away no key.
+- A caller sends its key as `Authorization: Bearer <key>`, as Firecrawl's
+  clients do. The scheme's case does not matter.
+- `GET /` and `HEAD /` take no key, for the image's health check and outside
+  monitors. They still need an allowed `Host` and no `Origin`. Without a key,
+  `GET /` reports the service's health, version, limits and search alone.
+  [API](api.md#get-) lists the fields a key adds.
+- The gate checks the key first, before it reads the body. A request without
+  a key in `API_KEYS` is a 401 `UNAUTHORIZED`.
+  [API](api.md#refusals) lists what it says.
+- A malformed entry stops the service at start. So do a name given twice, one
+  key under two names, and an empty `API_KEYS`. The error names `API_KEYS`
+  and the entry's place. It never quotes a hash.
+- The start line says whether the API requires a key. It names the keys. No
+  log line holds a key or a hash.
+- `API_KEYS` is read at start. To revoke a key, remove its entry and restart
+  the service. To rotate one, add the new key under a new name, move the
+  caller to it, then remove the old entry.
+- The keys cover the API alone. Browser sessions have tokens of their own, in
+  `SESSION_CALLERS`.
+
+The API speaks plain HTTP, so a key crosses the network in the clear. For a
+caller on another network, put a TLS proxy in front of the API. A proxy that
+passes its own name in `Host` needs that name in `API_HOSTS`. The MCP client
+reads its key from a file, as [MCP client](../mcp/README.md#the-api-key)
+describes.
+
+## The json and summary formats
+
+A scrape's `json` and `summary` formats are made by a model you run or rent,
+through its OpenAI-compatible API. They are off until `EXTRACT_URL` is set.
+[API](api.md#json-and-summary) describes the request and what the model is
+given.
+
+| Setting | Default | Range | Description |
+|---|---|---|---|
+| `EXTRACT_URL` | none | | The API's base URL, up to `/v1`, such as `http://192.0.2.10:8080/v1`. Unset, both formats are off |
+| `EXTRACT_MODEL` | none | | The model name each call sends. Required with `EXTRACT_URL` |
+| `EXTRACT_KEY_FILE` | none | | A file that holds the API's bearer key, for a provider that wants one |
+| `EXTRACT_MAX_CHARS` | `100000` | 1000 to 10000000 | Most characters of the page the model is given. The rest is cut, at the end of a line |
+| `EXTRACT_TIMEOUT_S` | `60` | 1 to 3600 | Seconds one call may take, and the longest wait for its turn |
+| `EXTRACT_PER_MINUTE` | `6` | 0 or more | Calls a minute across the service. `0` disables this limit |
+| `EXTRACT_PER_HOUR` | `60` | 0 or more | Calls an hour across the service. `0` disables this limit |
+
+The service stops at start, naming the setting, when:
+
+- `EXTRACT_URL` is not an `http` or `https` URL with a host
+- `EXTRACT_URL` holds a user name or password
+- `EXTRACT_URL` is set and `EXTRACT_MODEL` is not
+- `EXTRACT_KEY_FILE` cannot be read by uid 10001, or holds anything but one
+  line with the key
+
+Each call is a `POST` to `EXTRACT_URL/chat/completions`. No redirect is
+followed, so the key goes to that host alone. One call runs at a time. A
+scrape that asks for both formats makes two calls. Both are counted before its
+page loads. A slow scrape holds its place in both limits until its call is
+made.
+
+The key comes from a file. The browser runs with the service's environment,
+so a key in an environment variable would be in every browser process. The
+browser also runs as the same user as the service. A browser that a page took
+over could still read the file. Use a key made for rynocrawl alone, with a
+spend limit set at the provider.
+
+The page's text goes to whichever model `EXTRACT_URL` names. A scrape that
+sends a `Cookie` may load a signed-in page. That page's text goes to the model
+too. With a cloud provider, the provider reads every page a caller asks
+`json` or `summary` of.
+
+A model on a private address, such as llama-server or Ollama on your own
+network, is reached through the egress rules' exception for `EXTRACT_URL`. A
+model on a public address needs no exception. From a container, a model on
+the Docker host is at `host.docker.internal`, with
+`--add-host host.docker.internal:host-gateway`.
 
 ## Pacing
 
@@ -329,7 +455,7 @@ request.
 | `minute` | `GLOBAL_PER_MINUTE` pages loaded in the last minute |
 | `hour` | `GLOBAL_PER_HOUR` pages loaded in the last hour |
 | `busy` | Another load held the site, or every page slot, for the whole wait |
-| `cooling` | The site blocked rynocrawl within the last `BLOCK_COOLDOWN_S` seconds |
+| `cooling` | The site blocked rynocrawl within the last `BLOCK_COOLDOWN_S` seconds, or is held for the session it walled |
 
 [API](api.md#refusals) shows how each endpoint answers a refusal.
 `GET /` reports the Pacer under `pacer`: `minute` and `hour` are the pages
@@ -341,7 +467,7 @@ no limit, and `cooling` maps each cooling site to its seconds left.
 Each page load writes one log line, and so does each load the Pacer refuses:
 
 ```
-outcome site=<site> result=<word> wall=<vendor|-> status=<n|-> via=<api|session> caller=<name> ms=<n>
+outcome site=<site> result=<word> wall=<vendor|-> status=<n|-> via=<api|session|handoff> caller=<name> ms=<n>
 ```
 
 | `result` | Meaning |
@@ -352,10 +478,27 @@ outcome site=<site> result=<word> wall=<vendor|-> status=<n|-> via=<api|session>
 | `timeout`, `error` | The load failed, ran out of its request's `timeout`, or a crawl or map reached its seconds and stopped it |
 | `cancelled` | The caller disconnected, and the load was stopped |
 | `gap`, `minute`, `hour`, `busy`, `cooling` | The Pacer refused the load |
+| `handed` | A handoff ended with the page clear of the wall |
+| `unsolved` | A handoff ended with the page still walled |
+| `unanswered` | Nobody opened the handoff's link |
 
 A refused load has `status=-` and `ms=0`. `wall` is a guess at the bot wall's
 vendor from the page's headers, cookies and frames. The line carries no path,
 query or page text.
+
+A handoff writes one outcome line when it ends, with `via=handoff` and one of
+the last three results. Its `ms` is the handoff's length. The VNC view's one
+load of the page on its way in is logged with `via=handoff` too. Beside the
+outcome line goes one handoff line, which the outcome line's pattern never
+matches:
+
+```
+handoff site=<site> view=<live|vnc> end=<end> result=<word> caller=<name> wait_ms=<n> loads=<n> ms=<n>
+```
+
+`end` is the handoff's last state, such as `completed` or `expired`.
+`wait_ms` is how long the link waited to be opened, or the whole handoff when
+nobody opened it. `loads` counts the session's page loads during it.
 
 A refusal names the site to the caller only when its name reads as no
 instruction. Otherwise it says "the site".
@@ -364,7 +507,7 @@ instruction. Otherwise it says "the site".
 
 | Setting | Default | Range | Description |
 |---|---|---|---|
-| `CAMOUFOX_IDENTITY` | `preset:linux` | `preset:` or `synthetic:` and `linux`, `macos` or `windows` | Fingerprint source |
+| `CAMOUFOX_IDENTITY` | `preset:linux`, or `preset:macos` on a Mac | `preset:` or `synthetic:` and `linux`, `macos` or `windows` | Fingerprint source |
 | `CAMOUFOX_LOCALE` | `en-US` | | Browser language |
 | `CAMOUFOX_TIMEZONE` | `America/New_York` | | Browser time zone |
 | `CHALLENGE_WAIT_MS` | `15000` | 0 to 3600000 | How long a "checking your browser" page may take to clear |
@@ -376,8 +519,75 @@ instruction. Otherwise it says "the site".
 
 `preset:<os>` selects a fingerprint captured from a real computer and keeps it
 in `/data`, so the browser presents the same machine after every restart.
-`synthetic:<os>` generates a new fingerprint each time the browser starts. The
-image runs on Linux, so `preset:linux` matches its network stack.
+`synthetic:<os>` generates a new fingerprint each time the browser starts. A
+VNC handoff's browser presents the same one. The service draws it before the
+launch, so Camoufox logs a `LeakWarning` for a fingerprint passed in at each
+start.
+
+Unset, the identity follows the machine whose TCP handshake a site sees. On a
+Linux host, the container's own network stack makes the handshake. The
+identity is `preset:linux`. On a Mac, the Docker VM opens each of the
+container's connections again from macOS. A site sees the Mac's own
+handshake, so the identity is `preset:macos`.
+
+The service knows a Mac's VM by two signs:
+
+- OrbStack's kernel, by its name, on an Intel Mac or Apple Silicon.
+- An Apple CPU in a VM. In an arm64 container, `/proc/cpuinfo` names Apple
+  as the CPU's implementer. In an amd64 container under Rosetta, it names
+  `VirtualApple`. This covers Docker Desktop and Colima on Apple Silicon.
+  Both signs are checked under OrbStack only.
+
+Asahi Linux runs on Apple hardware with no VM, so its kernel gets
+`preset:linux`. Docker Desktop on an Intel Mac shows neither sign, so it is
+not detected. Its VM still opens connections from macOS. Set
+`CAMOUFOX_IDENTITY=preset:macos` there. A Linux VM on Apple Silicon whose
+network forwards packets, such as UTM's shared network, makes a Linux
+handshake and is still detected as a Mac. Set
+`CAMOUFOX_IDENTITY=preset:linux` there. When the service starts, its log
+names the identity and why. A `CAMOUFOX_IDENTITY` you set always wins.
+
+A preset's screen, less its taskbar, holds the browser's window of 1280 by
+806. A page reads both, and no desktop has a window larger than its screen.
+
+A macOS preset also names a GPU that fits the container's CPU. Firefox on a Mac
+offers WebGPU on Apple Silicon alone. A page can also read the CPU from the
+NaN a float holds.
+
+- On arm64, the service draws from the presets of Macs with Apple Silicon,
+  whose GPU is Apple's. A page in a secure context finds `navigator.gpu`.
+- On x86_64, it draws from the presets of Intel Macs, whose GPU is Intel's or
+  AMD's. A page finds no `navigator.gpu`. An amd64 container under Rosetta on
+  Apple Silicon is x86_64 too.
+
+A preset kept in `/data` that does not fit is drawn again when the browser
+starts, and written back. The log says why: its screen and the window, or its
+GPU and the CPU.
+
+A macOS identity's canvas reads back random pixels in the container, so two
+reads of one canvas differ. This is not measured against real sites. Its
+text is set in a Mac's fonts. Camoufox's browser carries font files for each
+system. A macOS identity renders with the macOS ones. The container's own
+fonts are out of its reach.
+
+On an arm64 host, a Linux identity reports `Linux x86_64` in its user agent,
+`navigator.platform` and `navigator.oscpu`. Firefox on Linux reports the same
+on any CPU. A page that tests the CPU's floating point finds ARM, as it would
+in Firefox on that machine. A macOS identity reports `MacIntel`, as Firefox
+does on Apple Silicon.
+
+With a Linux identity, a canvas reads back the pixels the browser drew, the
+same on every read, as in Firefox. A `macos` or `windows` identity reads back
+random pixels, because its drawing would show the Linux machine under it. A
+page can tell that from Firefox, where two reads of one canvas agree.
+
+A page gets no WebGL, whichever identity is set. The browser is launched with
+WebGL off and loads no graphics driver. A page that asks is told "WebGL is
+currently disabled." Camoufox logs a `LeakWarning` about it each time the
+browser starts, because most desktop browsers have WebGL.
+
+`CAMOUFOX_TIMEZONE` is the time zone a page reads. Set it to the zone of the
+address your page loads leave from. The service looks nothing up to find it.
 
 The browser starts no DNS prefetch, no predictor connection, and no
 speculative connection from its address bar or history. `<link rel=prefetch>`
@@ -427,15 +637,32 @@ defaults, a `timeout` of 30 seconds and a `CHALLENGE_WAIT_MS` of 15 seconds, a
 slow wall can end as a timeout.
 
 A crawl's page has its own `timeout` or what is left of `CRAWL_MAX_S`,
-whichever ends first. A map's loads end at `MAP_MAX_S`. `GET /` reports the
+whichever ends first. A crawl's patterns, and the wait for their worker, end
+at `CRAWL_MAX_S` too. A map's loads end at `MAP_MAX_S`. `GET /` reports the
 longest wait for a turn as `limits.queueS`. [GET /](api.md#get-) describes
 `limits.loadS`.
 
 A page over `PAGE_MAX_BYTES` is refused before its HTML leaves the browser.
 A PDF, JSON or text response is refused unread when its `Content-Length`, or
-the bytes it sent on the network, are over `FILE_MAX_BYTES`. A compressed
-response with no `Content-Length` is measured unpacked only once it has been
-read whole. A download is cancelled as soon as its file passes
+the bytes it sent on the network, are over `FILE_MAX_BYTES`. Both count a
+compressed response as it was sent. The browser's automation keeps a
+response's body up to 10 MB as it crossed the network. A larger PDF, and one
+sent compressed, is read from the browser's PDF viewer, which holds the same
+load's bytes. The viewer says the PDF's unpacked length first, and a PDF over
+`FILE_MAX_BYTES` is refused before any of it leaves the browser.
+
+A plain-text or JSON response over those 10 MB, or sent compressed, is read
+from the document the browser made of it, in the same load. The text is the
+response's own, with a CR LF or a lone CR read as an LF and a byte order mark
+dropped. Its length unpacked is measured in the browser, and one over
+`FILE_MAX_BYTES` is refused there. The browser holds no exact copy of an XML
+response, or of text in an encoding other than UTF-8 and windows-1252. One of
+those over 10 MB as sent is a 422 `FILE_UNREADABLE` that says so. One sent
+compressed is measured unpacked by the browser's own count before it is
+read. One over `FILE_MAX_BYTES`, or one the browser cannot count, is refused
+unread.
+
+A download is cancelled as soon as its file passes
 `FILE_MAX_BYTES`, so it writes to `/tmp` at most `FILE_MAX_BYTES` and what
 arrives in a fifth of a second.
 
@@ -472,15 +699,139 @@ the next job.
 | `SESSION_ACTION_MAX_S` | `140` | 100 to 3600 | Longest any action or open may take, from request to answer |
 | `SESSION_QUEUE_MS` | `30000` | 0 to 86400000 | Longest a session's navigation may wait for its turn. Never more than `MAX_QUEUE_MS` |
 
-`SESSION_ACTION_MAX_S` sets how much one `type` may type: 333 characters at
-140, and 66 at its floor of 100, since typing goes at a person's pace beside
-the action's other steps. Every session reply carries the limits in force
-under `limits`, and the MCP client waits by them.
+`SESSION_ACTION_MAX_S` sets how much one `type_secret` may type: 333
+characters at 140, and 66 at its floor of 100, since typing goes at a
+person's pace beside the action's other steps. `type` types up to 200
+characters and pastes longer text, up to 2000. With a lower
+`SESSION_ACTION_MAX_S`, `type` also refuses text of up to 200 characters that
+it cannot type in time. Every session reply carries the limits in force under
+`limits`, and the MCP client waits by them.
 
 An entry in `SESSION_CALLERS` that cannot be parsed is logged and skipped.
 Connections from outside `SESSION_SOURCES` are refused.
 [Browser sessions](browser-sessions.md) explains how to issue tokens and how
 the limits apply.
+
+## The handoff
+
+A handoff gives a person a session's page to finish in their own browser.
+[Browser sessions](browser-sessions.md#handing-a-session-to-a-person) says how
+an agent asks for one and who may open it.
+
+| Setting | Default | Range | Description |
+|---|---|---|---|
+| `HANDOFF_PORT` | off | 1 to 65535 | Port a person's browser opens a handoff on |
+| `HANDOFF_URL` | none | | The https address the link points at, such as `https://192.0.2.10:3011` |
+| `HANDOFF_SOURCES` | none | | Space-separated addresses and networks people's devices connect from |
+| `HANDOFF_CALLERS` | none | | Space-separated names of the `SESSION_CALLERS` tokens that may ask for a handoff |
+| `HANDOFF_TLS` | `on` | | Whether the port speaks TLS |
+| `HANDOFF_TLS_CERT` | none | | A PEM certificate for the port to serve |
+| `HANDOFF_TLS_KEY` | none | | The PEM private key of `HANDOFF_TLS_CERT` |
+| `HANDOFF_OPEN_S` | `600` | 10 to 86400 | Seconds a link waits to be opened |
+| `HANDOFF_IDLE_S` | `180` | 10 to 86400 | Seconds an open handoff lasts with no click, key or move |
+| `HANDOFF_TTL_S` | `900` | 30 to 86400 | Longest a handoff lasts, from the request to its end |
+| `HANDOFF_GRACE_S` | `90` | 0 to 600 | Seconds a walled site waits for its session's handoff. 0 turns the wait off |
+| `HANDOFF_VNC` | `off` | | Offer the VNC view. The `-vnc` image only |
+| `HANDOFF_VNC_MAX` | `1` | 1 to 4 | VNC handoffs open at once |
+| `HANDOFF_BROWSE_POSTS` | `off` | | Let a person's own form posts through in a browse session's handoff |
+
+`HANDOFF_PORT` turns the handoff on. It needs `HANDOFF_URL`, `HANDOFF_SOURCES`
+and `HANDOFF_CALLERS`, and the service exits at start naming the one that is
+missing. A name in `HANDOFF_CALLERS` that `SESSION_CALLERS` does not give is
+logged as a warning. The service listens on the port only while a handoff is
+live, and closes it after the last one ends. Publish it as you publish
+`SESSION_PORT`.
+
+`HANDOFF_URL` is the address a person's browser opens, and it takes https.
+The handoff's cookie is `Secure`, and a browser sends one over https alone.
+Every request to the port must name `HANDOFF_URL`'s host and port in its
+`Host` header. Every POST and WebSocket must carry `HANDOFF_URL` as its
+`Origin`.
+
+`HANDOFF_SOURCES` names the devices people open links on. Leave every agent's
+address out of it. The service exits at start when it overlaps
+`UNATTENDED_CALLERS`.
+
+### The port's certificate
+
+With `HANDOFF_TLS_CERT` and `HANDOFF_TLS_KEY` unset, the service makes a
+certificate for `HANDOFF_URL`'s host. It signs it with a certificate authority
+it makes at the same time, which can sign for that host alone. Both
+certificates are kept in `/data/handoff-tls`, and the authority's private key
+is never written to a file. Each device a person opens links on trusts the
+authority once:
+
+1. Copy the authority's certificate out of the container:
+
+   ```bash
+   docker cp rynocrawl:/data/handoff-tls/ca.pem handoff-ca.pem
+   ```
+
+2. Print its fingerprint:
+
+   ```bash
+   docker exec -u 10001 rynocrawl python -I /app/service.py --handoff-cert
+   ```
+
+3. Add `handoff-ca.pem` to the device's trusted authorities, and check its
+   fingerprint against the one printed. Each handoff request's reply carries
+   the same fingerprint.
+
+On a Mac, adding the certificate to a keychain does not trust it. Trust it
+for every use, then restart the browser, which keeps a refused certificate
+until it restarts. Safari and Chrome both read the Mac's trust settings:
+
+```bash
+sudo security add-trusted-cert -d -r trustRoot -k /Library/Keychains/System.keychain handoff-ca.pem
+```
+
+In Keychain Access the same setting is the certificate's Trust section, with
+When using this certificate set to Always Trust.
+
+The service makes a new authority when `HANDOFF_URL`'s host changes, or when
+under 30 days are left on either certificate. Each device then trusts the new
+one.
+
+`HANDOFF_TLS_CERT` and `HANDOFF_TLS_KEY` take a certificate and key of your
+own, both or neither. The service exits at start when it cannot read one.
+
+`HANDOFF_TLS=off` is for a TLS proxy on the same host. The port then speaks
+plain HTTP, `HANDOFF_URL` is the proxy's https address, and `HANDOFF_SOURCES`
+names the proxy. It is refused with `HANDOFF_TLS_CERT`, and with
+`HANDOFF_BROWSE_POSTS=on`.
+
+### The grace on a walled site
+
+When a site walls a session whose token is in `HANDOFF_CALLERS`, on a service
+with `HANDOFF_PORT` set, the Pacer holds the site for that session alone for
+`HANDOFF_GRACE_S`. Every other load
+of the site is refused as cooling meanwhile. A handoff asked for in that time
+holds the site until it ends. A handoff that leaves the page clear of the wall
+frees the site with no cooldown. Any other end starts the site's
+`BLOCK_COOLDOWN_S`. After a grace, the site gets no other until the
+cooldown that was to follow it has passed, served or not. A wall in that time
+starts the cooldown at once.
+
+### The -vnc image
+
+The VNC view gives a person their own pointer, for a challenge that scores
+movement or wants something dragged. It runs in a variant of the image built
+with a build argument. Releases publish the default image alone, so build the
+variant from a checkout:
+
+```bash
+docker build --build-arg VNC=on -t rynocrawl:vnc service/
+```
+
+The variant adds TigerVNC's X server, noVNC and the browser policies a person
+at the VNC view works under. It is about 224 MB larger. Set `HANDOFF_VNC=on`
+in it to offer the view. In the default image, `HANDOFF_VNC=on` stops the
+service at start, naming what the image lacks.
+
+Each open VNC handoff runs an X server and a second browser, about half a
+gigabyte, so `HANDOFF_VNC_MAX` caps them. One starts only while the container
+has 900 MB of memory free. The
+[README](../README.md#licence-and-credits) lists the variant's licences.
 
 ## Blocked destinations and storage
 
@@ -527,6 +878,12 @@ private key. Treat it as a secret. The service writes the cookie jars, in
 `sites/` and `accounts/<caller>/`, with mode 0600 in directories of mode 0700,
 and the fingerprint, `identity-<os>.json`, with mode 0600. Each time it
 starts, it sets those modes on the jars already there.
+
+A site's jar holds its cookies and up to 256 KB of its pages' localStorage,
+where a site may keep a consent choice or its bot wall's mark. Past 256 KB the
+largest items are dropped first. Those are a page's caches, such as a wiki's
+copy of its own scripts. The service logs a jar's first cut. An account's jar
+keeps its localStorage whole.
 
 ## Search engines' results pages
 

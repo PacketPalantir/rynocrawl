@@ -72,10 +72,11 @@ DENY_FILE_MAX = 1024 * 1024
 LOAD_MAX_BYTES = whole("LOAD_MAX_BYTES", 200 * 1024 * 1024, 0, 2**40)
 
 
-# Names are resolved on threads of the Guard's own, two for vet()'s direct
-# callers and two for each Guard, never on the loop's default pool. A page
-# whose hundreds of subresources resolve slowly then holds up its own lookups
-# and nothing else: not PDF parsing, and not another load's names.
+# Names are resolved on threads kept for lookups, never on the loop's default
+# pool. Each Guard has two of its own, and check_target (fetch.py) gives each
+# check one. RESOLVER's two serve a caller of vet() that brings none. A name
+# that resolves slowly holds up its own lookups alone. PDF parsing, another
+# load's names and another caller's check go on without it.
 RESOLVER_THREADS = 2
 RESOLVER = concurrent.futures.ThreadPoolExecutor(RESOLVER_THREADS, thread_name_prefix="guard-dns")
 FILES = concurrent.futures.ThreadPoolExecutor(1, thread_name_prefix="guard-deny")

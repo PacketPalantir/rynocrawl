@@ -1,0 +1,43 @@
+/* The handoff's live view, beside handoff.css: the tab's frames on a canvas,
+   fitted to the stage, and the field that takes the person's keys. */
+
+.stage main {
+  position: relative;
+  display: grid;
+  place-items: center;
+  box-sizing: border-box;
+  width: 100%;
+  height: 100%;
+  padding: 14px;
+}
+
+#screen {
+  display: block;
+  max-width: 100%;
+  max-height: 100%;
+  background: #fff;
+  border: 1px solid var(--line);
+  box-shadow: var(--shadow);
+  cursor: default;
+  touch-action: none;
+}
+
+/* The person's keys go to the page while this outline shows. */
+.stage main:focus-within #screen {
+  outline: 3px solid var(--accent);
+  outline-offset: 2px;
+}
+
+/* Holds the keyboard's focus, so keys, pastes and composed characters all
+   arrive in one place. It is never seen. */
+#keys {
+  position: absolute;
+  top: 0;
+  left: 0;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  border: 0;
+  opacity: 0;
+  resize: none;
+}

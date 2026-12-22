@@ -10,7 +10,6 @@ import json
 import logging
 import os
 import re
-import socket
 import stat
 import sys
 import time
@@ -36,14 +35,28 @@ harness.load_service(
     }
 )
 
-from rynocrawl import api, base, browser, document, fetch, loading, pacing, session, visible, worker
+from rynocrawl import (
+    api,
+    base,
+    browser,
+    document,
+    fetch,
+    handoff_jar,
+    loading,
+    mapping,
+    pacing,
+    reading,
+    session,
+    visible,
+    worker,
+)
 from rynocrawl import main as entry
 
 from aiohttp import ClientSession, web
 
 # The waits a stuck page is given, cut down so a test of one takes seconds.
-loading.TITLE_S = 2
-loading.READ_S = 3
+loading.TITLE_S = reading.TITLE_S = 2
+reading.READ_S = 3
 loading.CLOSE_S = 5
 loading.HARD_MARGIN_S = 5
 
@@ -87,6 +100,15 @@ async def site_handler(fx, request):
     if path == "/tick":
         await asyncio.sleep(0.3)
         return web.Response(text="tick")
+    if path == "/stored":
+        # A page that keeps a cache of 300 KB, a state of 100 KB and a consent mark in
+        # localStorage, as a wiki keeps its scripts.
+        return html(
+            "<!doctype html><title>Stored</title><p>stored</p><script>"
+            "localStorage.setItem('cache', 'c'.repeat(300 * 1024));"
+            "localStorage.setItem('state', 's'.repeat(100 * 1024));"
+            "localStorage.setItem('consent', 'yes');</script>"
+        )
     if path == "/big.html":
         return html("<!doctype html><title>Big</title>" + "<p>%s</p>" % ("x" * 100) * 3000)
     if path == "/wide.html":
@@ -285,7 +307,7 @@ async def t_unread(http, fx):
         for path in ("/big.html", "/wide.html"):
             await page.goto(site(path))
             size = len((await page.content()).encode())
-            expect(size > loading.PAGE_MAX_BYTES, "%s is %d bytes, under the limit" % (path, size))
+            expect(size > reading.PAGE_MAX_BYTES, "%s is %d bytes, under the limit" % (path, size))
             answers: list[object] = []
             real, whole = page.evaluate, page.content
 
@@ -339,6 +361,36 @@ async def t_robots(http, fx):
     )
     d = await scrape(http, site("/pages", "other.test"))
     expect(d["metadata"]["statusCode"] == 200, "a page after a blocked robots.txt: %s" % d["metadata"])
+
+
+def jar_storage(path):
+    """The names of the localStorage items in the jar at path."""
+    with open(path, encoding="utf-8") as f:
+        state = json.load(f)
+    return sorted(i["name"] for o in state.get("origins") or [] for i in o.get("localStorage") or [])
+
+
+async def t_jar_storage(http, fx):
+    """A site's jar keeps its cookies and at most JAR_STORAGE_MAX of localStorage, the
+    largest items dropped first, written by a load or by a handoff's merge."""
+    jar = browser.jar_path("site.test")
+    with Lines("localStorage item") as logged:
+        await scrape(http, site("/stored"))
+    expect(jar_storage(jar) == ["consent", "state"], "the jar keeps %s" % jar_storage(jar))
+    expect(os.path.getsize(jar) < base.JAR_STORAGE_MAX, "the jar is %d bytes" % os.path.getsize(jar))
+    cut = logged.lines
+    expect(len(cut) == 1 and "300 KB" in cut[0] and "site.test.json" in cut[0], "the log: %s" % cut)
+    # A jar an earlier version wrote whole is cut when a handoff merges a wall's cookie in.
+    big = {"name": "cache", "value": "c" * (300 * 1024)}
+    with open(jar, "w", encoding="utf-8") as f:
+        json.dump({"cookies": [], "origins": [{"origin": "http://site.test", "localStorage": [big]}]}, f)
+    cookie = {"name": "cf_clearance", "value": "v", "domain": "site.test", "path": "/"}
+    await asyncio.to_thread(handoff_jar.merge_jar, jar, [cookie])
+    with open(jar, encoding="utf-8") as f:
+        merged = json.load(f)
+    expect(
+        merged["origins"] == [] and merged["cookies"] == [cookie], "the merged jar: %s" % str(merged)[:300]
+    )
 
 
 def mode(path):
@@ -497,7 +549,15 @@ async def t_kinds(http, fx):
 
             # A session's navigation is refused the same way, and counted the same way.
             pacer.site_next["site.test"] = time.monotonic() + 5
-            tab = types.SimpleNamespace(waiting=0, caller="agent", tag="agent/test", let_through=0.0, halts=0)
+            tab = types.SimpleNamespace(
+                id="test",
+                waiting=0,
+                caller="agent",
+                tag="agent/test",
+                let_through=0.0,
+                halts=0,
+                via="session",
+            )
             try:
                 await session.Session.turn(tab, site("/kinds/session"))  # type: ignore[arg-type]
                 raise harness.Fail("a session's navigation inside the gap was let through")
@@ -598,6 +658,8 @@ async def t_cause(http, fx):
         ("Page.goto: NS_ERROR_CONNECTION_REFUSED\nCall log:\n  - navigating to %s" % hostile, None),
         ("Page.goto: Timeout 30000ms exceeded.\nCall log: %s" % hostile, "Timeout 30000ms exceeded"),
         ("Timeout 18000ms exceeded: the load was stopped", "Timeout 18000ms exceeded"),
+        ('Page.goto: Page crashed\nCall log:\n  - navigating to "%s"' % hostile, fetch.CRASHED),
+        ("Page.goto: Page crashed by %s" % hostile, "RuntimeError"),
         ("Page.goto: Navigation to %s was interrupted by another one" % hostile, "RuntimeError"),
         ("%s Timeout 5ms exceeded" % hostile, "RuntimeError"),
     ):
@@ -969,15 +1031,15 @@ async def t_stuck_browser(http, fx):
 
 async def t_map_limit(http, fx):
     """A map's limit that stops its start page's load is that load's timeout: its caller is still there."""
-    was = api.MAP_MAX_S
-    api.MAP_MAX_S = 3
+    was = mapping.MAP_MAX_S
+    mapping.MAP_MAX_S = 3
     try:
         with Outcomes() as seen:
             st, b = await within(
                 60, post(http, "/v2/map", {"url": site("/stall"), "sitemap": "skip"}), "a map past its limit"
             )
     finally:
-        api.MAP_MAX_S = was
+        mapping.MAP_MAX_S = was
     expect(st == 200 and "limit of 3 s" in b.get("warning", ""), "the map: %s %s" % (st, b))
     expect_outcomes(seen.lines, [{"site": "site.test", "result": "timeout", "via": "api"}])
     await idle("the map past its limit")
@@ -985,9 +1047,7 @@ async def t_map_limit(http, fx):
 
 async def served():
     """The API as main.py serves it, on a port of its own: (its runner, its address)."""
-    with socket.socket() as probe:
-        probe.bind(("127.0.0.1", 0))
-        port = probe.getsockname()[1]
+    port = harness.spare_port()
     was = entry.API_PORT
     entry.API_PORT = port
     try:
@@ -1048,6 +1108,7 @@ async def main():
         ("a page over its limit is refused before its HTML is read", t_unread),
         ("a blocked robots.txt or sitemap", t_robots),
         ("a jar's mode", t_jar_modes),
+        ("a site's jar keeps a bounded localStorage", t_jar_storage),
         ("two loads of one site at once", t_concurrent),
         ("the minute cap off at 0", t_minute_off),
         ("the minute cap", t_minute),

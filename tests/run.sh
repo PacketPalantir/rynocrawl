@@ -14,6 +14,19 @@
 #
 #   docker build --platform linux/amd64 -t rynocrawl-test:base service/
 #
+# PLATFORM is the platform the container runs as, linux/amd64 by default. An
+# arm64 image, built natively on an arm64 host, runs with PLATFORM=linux/arm64:
+#
+#   docker build --platform linux/arm64 -t rynocrawl-test:arm64 service/
+#   PLATFORM=linux/arm64 IMAGE=rynocrawl-test:arm64 tests/run.sh . tests/api_test.py
+#
+# The -vnc image, for tests/vnc_test.py, is the same build with --build-arg
+# VNC=on, and its test wants the memory the service runs under, since a VNC
+# handoff is a second browser:
+#
+#   docker build --platform linux/amd64 --build-arg VNC=on -t rynocrawl-test:vnc service/
+#   IMAGE=rynocrawl-test:vnc MEMORY=3g tests/run.sh . tests/vnc_test.py
+#
 # The image's own copy of the code does not run. SERVICE_FILE points the test
 # at /src/service/service.py and the package beside it, so only a change to
 # service/install.sh, requirements.txt or the Dockerfile needs a rebuild.
@@ -41,6 +54,7 @@ if [ ! -f "$file" ]; then echo "run.sh: no test file at $file" >&2; exit 2; fi
 shift 2
 
 image="${IMAGE:-rynocrawl-test:base}"
+platform="${PLATFORM:-linux/amd64}"
 max="${MAX_RUNNING:-3}"
 lane="$(basename "$src" | tr -c 'A-Za-z0-9_.\n-' '-')"
 name="rc-test-$lane-$$"
@@ -103,7 +117,7 @@ while :; do
 done
 
 started=1
-docker run -d --name "$name" --platform linux/amd64 --network none --cap-add NET_ADMIN --shm-size 1g --memory 2g \
+docker run -d --name "$name" --platform "$platform" --network none --cap-add NET_ADMIN --shm-size 1g --memory "${MEMORY:-2g}" \
   -v "$src:/src:ro" -e SERVICE_FILE=/src/service/service.py "$@" \
   "$image" python -I "/src/$rel" > /dev/null
 drop_lock

@@ -14,7 +14,7 @@ to another namespace, such as an image sitemap's <image:loc>, and is left out.
 import re
 from html import unescape
 
-from .loading import FILE_MAX_BYTES
+from .reading import FILE_MAX_BYTES
 
 OPEN, CLOSE = b"<loc>", b"</loc>"
 CDATA_OPEN, CDATA_CLOSE = "<![CDATA[", "]]>"

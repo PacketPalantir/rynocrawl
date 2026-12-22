@@ -1,6 +1,7 @@
 """The shared part of the service tests: the service loaded from its entry, a
-guard that keeps every test off real sites, fixture servers on 127.0.0.1, the
-outcome-line catcher, and the runner.
+guard that keeps every test off real sites, fixture servers on 127.0.0.1, a fake
+model API for the json and summary formats, the outcome-line catcher, and the
+runner.
 
 Never against a real site. A test runs in a throwaway container with no network
 (tests/run.sh), where these names resolve to 127.0.0.1:
@@ -29,10 +30,12 @@ even where the network is up.
 """
 
 import asyncio
+import contextlib
 import importlib
 import importlib.util
 import logging
 import os
+import socket
 import sys
 import time
 import traceback
@@ -43,13 +46,19 @@ from aiohttp import ClientSession, web
 SITE_PORT = INSIDE_PORT = 0  # a test file's main() sets them before any test
 API = ""  # run() sets it: the base URL of the app under test
 PUBLIC: list[str] = []  # public addresses the service asked for, each refused
+_spare = 0  # spare_port()'s last step below the ephemeral range
 
 
 def load_service(settings):
     """Load the service's entry with settings in the environment, as the image starts it.
 
     It checks that the rynocrawl package imported is the one beside the entry,
-    and puts allowed() in front of the guard's own check."""
+    and puts allowed() in front of the guard's own check.
+
+    The identity is preset:linux unless the environment or settings name
+    another. Unset, it would follow the kernel, and a Mac's Docker VM would
+    make it preset:macos. A suite then tests one identity on a Mac and in CI."""
+    os.environ.setdefault("CAMOUFOX_IDENTITY", "preset:linux")
     os.environ.update(settings)
     os.makedirs(os.path.join(os.environ["DATA_DIR"], "sites"), exist_ok=True)
     entry = os.environ.get("SERVICE_FILE", "/app/service.py")
@@ -81,6 +90,35 @@ def load_service(settings):
 def service_log():
     """The service's logger, once load_service has run."""
     return importlib.import_module("rynocrawl.base").log
+
+
+def spare_port():
+    """A port free on every address, for a service the test starts and that binds the
+    port itself, some seconds later. Each call returns another port.
+
+    The port lies below the kernel's ephemeral range. A port inside it can go to any
+    outgoing connection between the pick and the bind, and the browser opens many to
+    the Guard while it launches. The bind then fails with EADDRINUSE. Below the range,
+    only a listener takes a port."""
+    global _spare
+    try:
+        with open("/proc/sys/net/ipv4/ip_local_port_range", encoding="ascii") as f:
+            low = int(f.read().split()[0])
+    except (OSError, ValueError, IndexError):
+        low = 32768
+    span = max(1, min(8000, low - 1024))
+    if not _spare:
+        _spare = os.getpid() % span
+    for _ in range(span):
+        _spare = _spare % span + 1
+        port = low - _spare
+        with socket.socket() as probe:
+            try:
+                probe.bind(("", port))
+            except OSError:
+                continue
+        return port
+    raise RuntimeError("no free port in the %d below %d" % (span, low))
 
 
 def bound_port(tcp):
@@ -135,13 +173,107 @@ class Fixture:
         return times[-1] if times else None
 
 
+def chat(content, finish="stop"):
+    """An OpenAI chat completion whose one choice holds content."""
+    return {
+        "id": "chatcmpl-test",
+        "object": "chat.completion",
+        "choices": [
+            {"index": 0, "message": {"role": "assistant", "content": content}, "finish_reason": finish}
+        ],
+    }
+
+
+class FakeModel(Fixture):
+    """An OpenAI-compatible chat completions API on 127.0.0.1, for the json and summary
+    formats. It never runs a model.
+
+    Each POST to /v1/chat/completions takes the next answer in script: a string,
+    sent as the reply's content, or a coroutine function of the request's body
+    that returns a web.Response. With the script empty it answers 500. bodies
+    holds the JSON of each call and calls its headers, in order. busy is the
+    most calls it held at once."""
+
+    def __init__(self):
+        super().__init__(FakeModel.answer)
+        self.script: list[Any] = []
+        self.bodies: list[dict] = []
+        self.calls: list[dict] = []
+        self.open = 0
+        self.busy = 0
+
+    async def answer(self, request):
+        if request.method != "POST" or request.path != "/v1/chat/completions":
+            return web.Response(status=404)
+        body = await request.json()
+        self.bodies.append(body)
+        self.calls.append(dict(request.headers))
+        if not self.script:
+            return web.json_response({"error": {"message": "the script is empty"}}, status=500)
+        step = self.script.pop(0)
+        self.open += 1
+        self.busy = max(self.busy, self.open)
+        try:
+            if isinstance(step, str):
+                return web.json_response(chat(step))
+            return await step(body)
+        finally:
+            self.open -= 1
+
+    def reset(self):
+        self.script, self.bodies, self.calls, self.busy = [], [], [], 0
+
+
 class Fail(Exception):
     pass
+
+
+class LinkLost(Fail):
+    """Playwright's link into a person's page, in a test's own Camoufox, died with the
+    handoff open: the page answers no evaluate and sends no event, while a fresh page
+    in the same browser still answers. It is a fault of Camoufox's agent for that
+    one page, in about 3% of the runs that open one, and the page itself works on.
+    run() runs a test that raises it once more."""
+
+
+async def link_lost(page):
+    """Whether Playwright's link into page is gone while its browser still answers."""
+    with contextlib.suppress(Exception):
+        await asyncio.wait_for(page.evaluate("() => 1"), 10)
+        return False
+    try:
+        fresh = await asyncio.wait_for(page.context.new_page(), 10)
+    except Exception:
+        return False
+    try:
+        return await asyncio.wait_for(fresh.evaluate("() => 1 + 1"), 10) == 2
+    except Exception:
+        return False
+    finally:
+        with contextlib.suppress(Exception):
+            await asyncio.wait_for(fresh.close(), 10)
 
 
 def expect(cond, what):
     if not cond:
         raise Fail(what)
+
+
+# Where Firefox says a script of its own came from, when its content blocker's
+# line 19 trips a handoff page's policy: a blob of the extension in a browser that
+# has loaded pages, and sandbox eval code in a new one. A page's own scripts are
+# files under /static/, and are named so.
+BROWSERS_OWN = ("moz-extension:", '{file: "sandbox eval code"')
+
+
+def page_clean(said):
+    """Nothing of a handoff page's refused by the door's policy, and no error from it,
+    in what the page logged. The browser's own scripts are left out."""
+    page_s = [line for line in said if not any(own in line for own in BROWSERS_OWN)]
+    refused = [line for line in page_s if "Content-Security-Policy" in line]
+    expect(not refused, "the door's policy refused something of the page's: %s" % refused[:3])
+    errors = [line for line in page_s if line.startswith("error")]
+    expect(not errors, "the page's errors: %s" % errors[:3])
 
 
 class Outcomes(logging.Handler):
@@ -203,14 +335,24 @@ async def run(tests, app, fx, during=(), after_each=None):
     async with ClientSession() as http:
         for name, test in tests:
             started = time.monotonic()
-            try:
-                await test(http, fx)
-                print("ok    %s (%.1fs)" % (name, time.monotonic() - started), flush=True)
-            except Exception as exc:
-                failed += 1
-                print("FAIL  %s: %s" % (name, exc), flush=True)
-                if not isinstance(exc, Fail):
-                    traceback.print_exc()
+            for attempt in (1, 2):
+                try:
+                    await test(http, fx)
+                    print("ok    %s (%.1fs)" % (name, time.monotonic() - started), flush=True)
+                except LinkLost as exc:
+                    if attempt == 1:
+                        print("again %s: the person's page lost its link: %s" % (name, exc), flush=True)
+                        if after_each is not None:
+                            await after_each()
+                        continue
+                    failed += 1
+                    print("FAIL  %s, run twice: %s" % (name, exc), flush=True)
+                except Exception as exc:
+                    failed += 1
+                    print("FAIL  %s: %s" % (name, exc), flush=True)
+                    if not isinstance(exc, Fail):
+                        traceback.print_exc()
+                break
             if after_each is not None:
                 await after_each()
     for task in tasks:

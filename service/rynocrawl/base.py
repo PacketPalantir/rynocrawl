@@ -102,6 +102,63 @@ def write_json(path, data):
     os.replace(tmp, path)
 
 
+# The most of its pages' localStorage a site's cookie jar keeps, in bytes of UTF-8
+# across all its origins. Consent, a bot wall's marks and a visitor's id are small.
+# What runs past this is a page's cache, such as a wiki's copy of its own scripts,
+# and the largest items go first. An account's jar is a person's login and keeps
+# its localStorage whole.
+JAR_STORAGE_MAX = 256 * 1024
+_jar_cut_told: set[str] = set()
+
+
+def jar_storage_size(item):
+    """The bytes of one localStorage item, its name and value in UTF-8."""
+    return sum(len(str(item.get(k, "")).encode("utf-8", "surrogatepass")) for k in ("name", "value"))
+
+
+def capped_jar(state, cap=JAR_STORAGE_MAX):
+    """(state, items dropped, bytes dropped): a context's storage state with its
+    localStorage cut to cap bytes, the largest items first. An origin left with
+    nothing is dropped. The cookies are kept as they are."""
+    origins = [o for o in state.get("origins") or [] if isinstance(o, dict)]
+    items = [
+        (jar_storage_size(i), i) for o in origins for i in o.get("localStorage") or [] if isinstance(i, dict)
+    ]
+    total = sum(size for size, _ in items)
+    dropped: set[int] = set()
+    cut = 0
+    for size, item in sorted(items, key=lambda t: t[0], reverse=True):
+        if total - cut <= cap:
+            break
+        dropped.add(id(item))
+        cut += size
+    if not dropped:
+        return state, 0, 0
+    kept = []
+    for o in origins:
+        left = [i for i in o.get("localStorage") or [] if id(i) not in dropped]
+        if left or set(o) - {"origin", "localStorage"}:
+            kept.append({**o, "localStorage": left})
+    return {**state, "origins": kept}, len(dropped), cut
+
+
+def write_site_jar(path, state):
+    """Write a site's cookie jar, its localStorage cut to JAR_STORAGE_MAX. Run in a
+    thread: a jar can be large. What was cut is logged once a jar in a process."""
+    state, n, cut = capped_jar(state)
+    if n and path not in _jar_cut_told:
+        _jar_cut_told.add(path)
+        log.info(
+            "jar %s: %d localStorage item%s, %s KB, dropped past the %d KB a site's jar keeps",
+            os.path.basename(path),
+            n,
+            "" if n == 1 else "s",
+            cut // 1024,
+            JAR_STORAGE_MAX // 1024,
+        )
+    write_json(path, state)
+
+
 def private_jars():
     """Close the cookie jars under DATA_DIR to every user but the service's: each
     directory of them 0700 and each file in one 0600.

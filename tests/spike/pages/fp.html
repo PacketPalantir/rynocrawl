@@ -1,0 +1,104 @@
+<!doctype html><title>fp</title><body><script>
+function hash(s) { let h = 2166136261; for (let i = 0; i < s.length; i++) { h ^= s.charCodeAt(i); h = Math.imul(h, 16777619); } return (h >>> 0).toString(16); }
+function gl(kind) {
+  const c = document.createElement('canvas');
+  const g = c.getContext(kind);
+  if (!g) return null;
+  const d = g.getExtension('WEBGL_debug_renderer_info');
+  const ext = g.getSupportedExtensions() || [];
+  const hp = g.getShaderPrecisionFormat(g.FRAGMENT_SHADER, g.HIGH_FLOAT);
+  return {vendor: g.getParameter(g.VENDOR), renderer: g.getParameter(g.RENDERER),
+    uvendor: d && g.getParameter(d.UNMASKED_VENDOR_WEBGL), urenderer: d && g.getParameter(d.UNMASKED_RENDERER_WEBGL),
+    version: g.getParameter(g.VERSION), sl: g.getParameter(g.SHADING_LANGUAGE_VERSION),
+    maxTex: g.getParameter(g.MAX_TEXTURE_SIZE), maxVp: Array.from(g.getParameter(g.MAX_VIEWPORT_DIMS)),
+    maxRb: g.getParameter(g.MAX_RENDERBUFFER_SIZE), maxAttr: g.getParameter(g.MAX_VERTEX_ATTRIBS),
+    line: Array.from(g.getParameter(g.ALIASED_LINE_WIDTH_RANGE)), point: Array.from(g.getParameter(g.ALIASED_POINT_SIZE_RANGE)),
+    ext: ext.length, extHash: hash(ext.join()), attrs: g.getContextAttributes(),
+    highp: hp && [hp.rangeMin, hp.rangeMax, hp.precision]};
+}
+const FONTS = ['Arial','Arial Black','Calibri','Cambria','Comic Sans MS','Consolas','Courier New','DejaVu Sans',
+  'DejaVu Sans Mono','DejaVu Serif','Droid Sans','Georgia','Helvetica','Helvetica Neue','Impact','Liberation Mono',
+  'Liberation Sans','Liberation Serif','Lucida Grande','Menlo','Monaco','Noto Color Emoji','Noto Sans','Noto Serif',
+  'Open Sans','Roboto','Segoe UI','Tahoma','Times New Roman','Trebuchet MS','Ubuntu','Ubuntu Mono','Verdana','Cantarell',
+  'FreeSans','FreeSerif','Nimbus Sans','URW Gothic','Fira Sans','Source Code Pro','SF Pro','Apple Color Emoji'];
+function fonts() {
+  const s = document.createElement('span');
+  s.style.cssText = 'position:absolute;left:-9999px;font-size:72px;white-space:nowrap';
+  s.textContent = 'mmmmmmmmmmlli WwQq 0123 \u00e9\u4e2d';
+  document.body.appendChild(s);
+  const size = f => { s.style.fontFamily = f; return [s.offsetWidth, s.offsetHeight]; };
+  const bases = {monospace: size('monospace'), 'sans-serif': size('sans-serif'), serif: size('serif')};
+  const found = FONTS.filter(f => Object.keys(bases).some(b => { const z = size("'" + f + "'," + b); return z[0] !== bases[b][0] || z[1] !== bases[b][1]; }));
+  const metrics = {...bases, cursive: size('cursive'), fantasy: size('fantasy'), 'system-ui': size('system-ui')};
+  s.remove();
+  return {found, metrics};
+}
+function colors() {
+  const out = {};
+  const e = document.createElement('div');
+  document.body.appendChild(e);
+  for (const c of ['Canvas','CanvasText','ButtonFace','ButtonText','ButtonBorder','Field','FieldText','Highlight',
+                   'HighlightText','GrayText','LinkText','VisitedText','ActiveText','Mark','MarkText','AccentColor',
+                   'AccentColorText','SelectedItem','SelectedItemText','-moz-dialog','-moz-dialogtext']) {
+    e.style.color = 'rgb(1, 2, 3)'; e.style.color = c; out[c] = getComputedStyle(e).color;
+  }
+  e.remove();
+  return out;
+}
+function widgets() {
+  const out = {};
+  for (const [k, html] of Object.entries({input: '<input>', button: '<button>Go</button>', select: '<select><option>a</option></select>',
+       checkbox: '<input type=checkbox>', range: '<input type=range>', textarea: '<textarea></textarea>'})) {
+    const w = document.createElement('div'); w.innerHTML = html; document.body.appendChild(w);
+    const r = w.firstChild.getBoundingClientRect(); out[k] = [r.width, r.height]; w.remove();
+  }
+  const sc = document.createElement('div'); sc.style.cssText = 'width:100px;height:100px;overflow:scroll';
+  document.body.appendChild(sc); out.scrollbar = sc.offsetWidth - sc.clientWidth; sc.remove();
+  return out;
+}
+window.collect = async () => {
+  const n = navigator, mq = q => matchMedia(q).matches;
+  const r = {};
+  r.screen = {w: screen.width, h: screen.height, aw: screen.availWidth, ah: screen.availHeight, al: screen.availLeft,
+    at: screen.availTop, cd: screen.colorDepth, pd: screen.pixelDepth, orient: screen.orientation && screen.orientation.type};
+  r.window = {iw: innerWidth, ih: innerHeight, ow: outerWidth, oh: outerHeight, sx: screenX, sy: screenY,
+    dpr: devicePixelRatio, vv: [visualViewport.width, visualViewport.height, visualViewport.scale],
+    client: [document.documentElement.clientWidth, document.documentElement.clientHeight],
+    mozInner: [window.mozInnerScreenX, window.mozInnerScreenY], fullScreen: window.fullScreen,
+    bars: ['locationbar','menubar','personalbar','scrollbars','statusbar','toolbar'].map(b => window[b].visible),
+    focus: document.hasFocus(), vis: document.visibilityState, history: history.length};
+  r.nav = {ua: n.userAgent, platform: n.platform, oscpu: n.oscpu, appVersion: n.appVersion, vendor: n.vendor,
+    product: n.product, productSub: n.productSub, buildID: n.buildID, hc: n.hardwareConcurrency, lang: n.language,
+    langs: n.languages, mtp: n.maxTouchPoints, wd: n.webdriver, ce: n.cookieEnabled, dnt: n.doNotTrack,
+    gpc: n.globalPrivacyControl, pdf: n.pdfViewerEnabled, plugins: n.plugins.length, mimes: n.mimeTypes.length,
+    gpu: 'gpu' in n, touch: 'ontouchstart' in window};
+  r.media = {hover: mq('(hover: hover)'), anyHover: mq('(any-hover: hover)'), pointer: mq('(pointer: fine)'),
+    anyPointer: mq('(any-pointer: fine)'), dark: mq('(prefers-color-scheme: dark)'),
+    reducedMotion: mq('(prefers-reduced-motion: reduce)'), contrast: mq('(prefers-contrast: more)'),
+    forced: mq('(forced-colors: active)'), gamut: ['srgb','p3','rec2020'].filter(g => mq('(color-gamut: ' + g + ')')),
+    hdr: mq('(dynamic-range: high)'), res: [1, 1.25, 1.5, 2, 3].filter(x => mq('(resolution: ' + x + 'dppx)')),
+    displayMode: ['browser','fullscreen','standalone','minimal-ui'].filter(m => mq('(display-mode: ' + m + ')')),
+    deviceSize: mq('(device-width: ' + screen.width + 'px)') && mq('(device-height: ' + screen.height + 'px)')};
+  const ro = Intl.DateTimeFormat().resolvedOptions();
+  r.tz = {zone: ro.timeZone, locale: ro.locale, jan: new Date(2026, 0, 1).getTimezoneOffset(),
+    jul: new Date(2026, 6, 1).getTimezoneOffset(), str: new Date(0).toString()};
+  r.webgl = gl('webgl'); r.webgl2 = gl('webgl2');
+  r.fonts = fonts(); r.colors = colors(); r.widgets = widgets();
+  try { const a = new AudioContext(); r.audio = {rate: a.sampleRate, base: a.baseLatency, ch: a.destination.maxChannelCount}; a.close(); }
+  catch (e) { r.audio = String(e); }
+  r.voices = speechSynthesis.getVoices().length;
+  try { const ds = await n.mediaDevices.enumerateDevices(); r.devices = ds.map(d => d.kind).sort(); } catch (e) { r.devices = String(e); }
+  try { r.notify = (await n.permissions.query({name: 'notifications'})).state; } catch (e) { r.notify = String(e); }
+  const cv = document.createElement('canvas'); cv.width = 200; cv.height = 50; const x = cv.getContext('2d');
+  x.font = '20px sans-serif'; x.fillText('h0 fingerprint', 4, 30);
+  r.canvasStable = cv.toDataURL() === cv.toDataURL();
+  return r;
+};
+// The reading goes into the DOM, for page.evaluate's isolated world (keys.html).
+addEventListener('load', () => collect().then(r => {
+  const out = document.createElement('pre');
+  out.id = 'out';
+  out.textContent = JSON.stringify(r);
+  document.body.appendChild(out);
+}));
+</script></body>

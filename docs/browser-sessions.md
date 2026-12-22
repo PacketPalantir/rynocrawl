@@ -48,8 +48,9 @@ a missing or unknown token answers 401.
 
 Each 401 and 403 writes a warning line to the service's log, such as
 `session API refused POST /session/open from 192.0.2.10: 401: unknown token`.
-The line never carries the token. An address that repeats a refusal writes one
-line a minute, and the next line counts the repeats.
+The line never carries the token. Its path stays percent-encoded, as the
+request sent it. An address that repeats a refusal writes one line a minute,
+and the next line counts the repeats.
 
 | Request | Body | Answer |
 |---|---|---|
@@ -58,10 +59,16 @@ line a minute, and the next line counts the repeats.
 | `POST /session/close` | `id` | `closed`, the id, and `saved`, whether the account's cookies were kept |
 | `GET /session` | none | The token's one open session, with `id`, `age` and `idle` |
 | `GET /sessions` | none | `sessions`, a list of `age` and `idle` for each, and `max` |
+| `POST /session/handoff` | `id`, `view` and `reason`, or `id` and `cancel` | The handoff's `link` and state |
+| `GET /session/handoff` | none; `id` and `wait` in the query | The handoff's state |
 
 The actions are `navigate`, `back`, `snapshot`, `click`, `type`, `press`,
 `select`, `scroll`, `wait`, `tabs`, `screenshot` and `type_secret`. Ages and
 idle times are in seconds.
+
+The two handoff requests are for a token named in `HANDOFF_CALLERS`.
+[Handing a session to a person](#handing-a-session-to-a-person) describes
+them.
 
 The open reply, `GET /session`, `GET /sessions`, and the 409s from
 `POST /session/open` and `GET /session` carry `limits`. These are the session
@@ -134,6 +141,11 @@ that for each call.
   opened; open another".
 - A client that disconnects does not stop its action, which runs to its own
   bound.
+- A session runs one action at a time. An action sent while another call on
+  the same session is running answers 409 `SESSION_BUSY` at once, and does
+  nothing. A client that retries after a dropped connection gets it until the
+  first action ends. `POST /session/handoff` waits for the action in hand to
+  end.
 - Each main-frame navigation waits its turn at the Pacer for up to
   `SESSION_QUEUE_MS`. A navigation the Pacer refuses is stopped, with a
   `refused:` note in the reply and an outcome line in the log.
@@ -145,6 +157,61 @@ nothing is typed. `type` types up to 200 characters at a person's pace, and
 pastes longer text, up to 2000 characters. With a lower
 `SESSION_ACTION_MAX_S`, `type` also refuses text under 200 characters that it
 cannot type in time.
+
+## How a click and a key reach the page
+
+A click lands near the middle of its target, at a point of its own each time.
+The point is one the target shows: where something is laid over part of the
+target, such as a badge or a banner, the click goes to a part left clear. A
+link that wraps is clicked on its first line. The browser draws the cursor's
+way to the point. A target inside a frame gets Playwright's click at its
+centre, since a frame may be scaled in its page. So does a target that shows
+nothing of its own yet, and that click waits for it and fails in its own words.
+
+`type` and `type_secret` press one key at a time:
+
+- Each key is held for a time of its own, mostly 35 to 75 ms.
+- The next key follows after a gap of its own, longer after a space or a mark,
+  with a pause now and then. A key takes about 95 ms on average.
+- A capital or a shifted mark comes with its Shift.
+- A character with no key on the keyboard, such as é, goes in as text.
+
+## Copy and paste
+
+Each session has a clipboard of its own, kept by the service in memory. Every
+session is a context in one browser process, and the browser's clipboard
+belongs to the process. A copy in one token's session would otherwise be there
+for another token's paste.
+
+`press` does these itself, and the browser never sees the keys:
+
+| Keys | What the service does |
+|---|---|
+| `Control+c`, `Control+Insert` | Keeps the text selected where the focus is |
+| `Control+x`, `Shift+Delete` | Keeps it, then deletes it from a field that can be edited |
+| `Control+v`, `Control+Shift+v`, `Shift+Insert` | Types the session's own text where the focus is |
+
+`Meta` works as `Control` does. `Control+a` and `Control+z` are still the
+browser's own keys. A person at a handoff copies and pastes as
+[their view](#the-keys-and-the-clipboard-in-each-view) says.
+
+- Plain text only, up to 2000 characters. A longer selection is not copied.
+- An empty clipboard pastes nothing. A copy with nothing selected leaves the
+  clipboard as it was.
+- The text goes when the session closes. It is never written to disk and never
+  sent in a reply. The reply's note gives a count of characters.
+- A handoff empties the clipboard when it starts and when it ends, however it
+  ends. The agent and the person pass no text to each other through it.
+- The page sees no `copy`, `cut` or `paste` event. A page that handles those
+  itself, such as an editor that fills the clipboard in its own `copy`
+  handler, does nothing.
+- Nothing is copied from a password field. Nothing is copied from a page that
+  shows a secret typed in the session. A screenshot is refused by the same
+  rule. A paste of text that holds such a secret is refused and the clipboard
+  is emptied.
+- A page's own copy button still writes the browser's clipboard. No session's
+  paste reads it, the session's own included. A page's own paste button
+  (`navigator.clipboard.readText()`) does not see what `press` copied.
 
 ## Secrets
 
@@ -229,6 +296,152 @@ no effect under Camoufox.
 Every connection a session's page makes goes through the Guard, which refuses
 private and denied addresses. WebRTC sends no UDP around the Guard, and the
 container's egress rules refuse it as well.
+
+## Handing a session to a person
+
+An agent whose token is named in `HANDOFF_CALLERS` can ask for a handoff. The
+service answers with a link. A person opens it and finishes, in their own
+browser, a page the agent cannot, such as a bot wall's challenge. Three
+settings decide who that person can be.
+
+- `HANDOFF_SOURCES` names the devices people open a link on, and nothing
+  else. Leave every agent's address out of it. The agent holds the link, so
+  an agent inside `HANDOFF_SOURCES` can open it. The service stops at start
+  when `HANDOFF_SOURCES` and `UNATTENDED_CALLERS` overlap.
+- An agent on the same machine as its person shares that machine's address.
+  Its claim is accepted only when it is attended and its token acts. A
+  browse token's link, and an unattended caller's, must be opened from
+  another address.
+- A view opened from the address that asked for it shows no more of what a
+  person typed in the session's earlier handoffs than the agent's own
+  screenshot would. When the page shows it, the handoff ends as `failed`,
+  the same user name typed again included. [SECURITY.md](../SECURITY.md)
+  gives the rule.
+- With `HANDOFF_TLS=off` a TLS proxy stands in front of the port, and
+  `HANDOFF_SOURCES` names the proxy. The proxy must admit only people's
+  devices, since the service sees its address on every request.
+  `HANDOFF_BROWSE_POSTS=on` is refused with it.
+
+### Asking for a handoff
+
+`POST /session/handoff` with the session's `id` makes a link. The person opens
+it, finishes the page, and hands the session back. The body's other fields:
+
+| Field | Value |
+|---|---|
+| `view` | `live`, the default, or `vnc` |
+| `reason` | One line of up to 500 characters, shown to the person above the page |
+| `cancel` | `true` ends the session's handoff, and takes nothing else |
+
+The reply carries the `link`, which no other reply repeats, and the
+handoff's state. It carries a `fingerprint` too: when the service made the
+port's certificate, the fingerprint of the certificate authority each device
+trusts. [Configuration](configuration.md#the-ports-certificate) says how a
+device trusts it. `GET /session/handoff?id=<id>&wait=<seconds>` reads the
+state. With `wait`, from 0 to 50, it answers as soon as the state changes, or
+when the time is up.
+
+| State | Meaning |
+|---|---|
+| `pending` | The link has not been opened |
+| `open` | A person holds the session |
+| `completed` | The person handed the session back |
+| `abandoned` | The person sent nothing for `HANDOFF_IDLE_S`, or left the page while the view opened |
+| `expired` | Nobody opened the link in `HANDOFF_OPEN_S`, or `HANDOFF_TTL_S` passed |
+| `cancelled` | The agent cancelled it, or asked for a new link |
+| `failed` | The session, the view or the closing check of the page's fields failed |
+
+A `failed` state carries `error`, which says why. A live handoff's state carries `expiresS`, the seconds until the limit that
+ends it next, and `endsS`, the seconds until `HANDOFF_TTL_S` ends it. An ended
+one carries `heldS`, how long the person held it, and the session's state. A
+`completed` one carries the page's snapshot too. Every state carries `left`,
+the handoffs the session has left. A session has three.
+
+While a handoff is live, every action on the session answers 409
+`HANDOFF_LIVE`. A new request while the link is still `pending` replaces it.
+The other refusals:
+
+| Status | Code | When |
+|---|---|---|
+| 501 | `HANDOFF_OFF` | The service has no `HANDOFF_PORT` |
+| 403 | `HANDOFF_REFUSED` | The token is not in `HANDOFF_CALLERS` |
+| 409 | `HANDOFF_LIVE` | A person has the session's handoff open |
+| 429 | `HANDOFF_LIMIT` | The session has had its three handoffs |
+| 409 | `SECRET_SHOWN` | A secret typed in the session shows on the page, or for `vnc` in a tab's address or title |
+| 409 | `VIEW_OFF` | `view` is `vnc`, and `HANDOFF_VNC` is off |
+| 409 | `VIEW_REFUSED` | The VNC view is full, or the container is short of memory |
+
+The live view streams the tab to the person's browser and relays their
+clicks, keys and scrolling. The VNC view moves the session into a browser on
+an X server of its own for the length of the handoff, and the person drives
+it with their own pointer. It loads the page once on the way in. It is in
+the `-vnc` image alone.
+[Configuration](configuration.md#the-vnc-image) says how to build it.
+
+### What the person sees
+
+The link opens on the agent's reason and the site's name. While the view
+starts, its steps show how long it has taken. The live view usually takes a
+few seconds, and the VNC view about 25.
+
+Once the page shows, the header holds:
+
+- the page's scheme and host, read from the tab's own address, in red when
+  it is not https
+- a clock to the limit that ends the handoff next: `HANDOFF_IDLE_S` from the
+  person's last input, or `HANDOFF_TTL_S` from the link
+- Hand back
+
+Under 30 seconds the clock turns amber, and a line asks whether the person
+is still there. When the handoff ends, the page says how it ended. Once the
+view shows, a reload brings it back. The page follows the device's light or
+dark setting.
+
+### The keys and the clipboard in each view
+
+On a Mac, Command works as Control in both views.
+
+| | Live view | VNC view |
+|---|---|---|
+| `Control+c`, `Control+x` | To the person's own clipboard | To the session's own clipboard |
+| `Control+v` | From the person's own clipboard | From the session's own clipboard |
+| Text cursor | Drawn by the person's page | The browser's own |
+
+The live view's copy and cut are refused as the agent's are: nothing from a
+password field, and nothing while a secret the agent typed, or a value read
+from a password or code field, shows on the page. What the person typed
+is no bar. In a view opened from the address that asked for it, what a
+person typed bars the copy too, as it bars the agent's. The note that says
+what happened carries none of the text.
+
+In the VNC view, the person's own clipboard and the session's are kept
+apart both ways. A copy in the page pastes in the page.
+
+Headless Firefox draws no text cursor in the live view's frames. The service
+reads where the focused field's cursor is after each input and twice a second,
+and the person's page draws it over the frame. A field the page focuses on its
+own shows the cursor too. In a field with its own alignment or letter spacing
+it can sit a little off.
+
+### What the person types
+
+What the person types comes back to the agent as `[secret]`. That covers
+passwords and one-time codes by their fields, and every run of typing or
+paste of four characters or more in either view. A handoff whose closing
+check of the page's fields fails ends as `failed`, and each action on the
+session answers 409 `UNSWEPT` until a check succeeds. While a handoff is
+live, `GET /session` returns the session's id, its ages and the handoff's
+state.
+
+The field a person types into stays masked as a whole, whatever the agent
+later does to its value. The person can still copy and paste what they typed
+in either view, and what they paste is masked too.
+
+Typed text is masked everywhere in what the agent reads. A screenshot, and
+the agent's own copy, are refused only while that text sits in clear in a
+form field. A results page that repeats a search in its own text can be
+photographed. A password or a one-time code blocks a screenshot wherever it
+shows.
 
 ## Clients
 

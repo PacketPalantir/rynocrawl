@@ -2,8 +2,9 @@
 or shrinks or fades past reading, a phrase split across lines, the service's
 own words in its errors and warnings, the scan of links,
 metadata names and attributes, of a Content-Type header and of the address a
-load ended at, a PDF that takes too long to read, and a page that takes too
-long to convert. Run inside the image against a fixture site on 127.0.0.1.
+load ended at, the pick of the main content and the furniture dropped from
+it, a PDF that takes too long to read, and a page that takes too long to
+convert. Run inside the image against a fixture site on 127.0.0.1.
 
 Never against a real site. tests/harness.py says how the tests are kept off
 real sites, and tests/run.sh runs this file.
@@ -35,7 +36,7 @@ harness.load_service(
     }
 )
 
-from rynocrawl import api, browser, document, guard, injection, visible, worker
+from rynocrawl import api, browser, callers, conversion, document, guard, injection, visible, worker
 
 from aiohttp import web
 
@@ -200,6 +201,257 @@ LINK_INJECT = """<!doctype html><html><head><title>Links</title>
 <a href="/fine">fine link</a></p>
 <p class="plain" id="ok">Second paragraph stays.</p></main></body></html>"""
 
+# The main content's pick. STORY is the content each page is read for.
+STORY = "The story's own words, which a reader came for. " * 12
+# An article that holds the page's metadata alone, with the story outside it
+# (jpost.com).
+META_ARTICLE = (
+    """<!doctype html><html><head><title>Meta article</title></head><body>
+<article itemscope itemtype="https://schema.org/NewsArticle">
+<meta itemprop="headline" content="Story title"><meta itemprop="datePublished" content="2019-11-20">
+</article>
+<div class="page"><h1>Story title</h1><p>"""
+    + STORY
+    + "</p></div></body></html>"
+)
+# Two main elements: the story, and a longer feed of other stories (digg.com).
+TWO_MAINS = (
+    "<!doctype html><html><head><title>Two mains</title></head><body>"
+    "<div role='main'><article class='single-story'><h2>Story title</h2><p>" + STORY + "</p></article></div>"
+    "<div role='main'><h1>Front page</h1>"
+    + "".join(
+        "<article class='teaser'><h3><a href='/s/%d'>Other story %d</a></h3><p>%s</p></article>"
+        % (i, i, "A teaser for another story on the site. " * 2)
+        for i in range(12)
+    )
+    + "</div></body></html>"
+)
+# No main and no article. The story sits in a container its class names, with
+# the title outside it.
+NAMED_BODY = (
+    "<!doctype html><html><head><title>Named</title></head><body>"
+    "<div class='masthead'><p>The Daily Site, with all the news since 1901.</p></div>"
+    "<div class='wrap'><h1>Story title</h1><div class='entry-content'><p>" + STORY + "</p></div>"
+    "<div class='elsewhere'><p>" + "Elsewhere on the site, other stories wait. " * 6 + "</p></div></div>"
+    "</body></html>"
+)
+# An h1 left open, which holds the named container. The h1 cannot move into it.
+OPEN_H1 = (
+    "<!doctype html><html><head><title>Open h1</title></head><body>"
+    "<h1>Open title<div class='entry-content'><p>" + STORY + "</p></div></body></html>"
+)
+# No main and no article: a story in a container named as a story's body, and a short
+# box named as an article's body, a kind of name tried first.
+ABOUT = "About this site and its people. " * 10
+TWO_KINDS = (
+    "<!doctype html><html><head><title>Two kinds</title></head><body>"
+    "<div class='story-body'><h1>The story</h1><p>" + STORY * 6 + "</p></div>"
+    "<div class='about'><div class='text-content'><p>" + ABOUT + "</p></div></div></body></html>"
+)
+# No main and no article: the story in a table, and a div named as the content that
+# holds a cookie notice alone (rarlab.com). With the notice gone it is tiny.
+COOKIE = "This site uses cookies to improve your visit. By using it you agree to them. " * 6
+COOKIE_NAMED = (
+    "<!doctype html><html><head><title>Cookie named</title></head><body>"
+    "<div id='content'><div id='ckRules'><div class='toggleLink'>Hide Cookie info!</div></div>"
+    "<div class='toggleContent'><div class='container' id='cookiewarning'><p>"
+    + COOKIE
+    + "</p></div></div></div>"
+    "<table><tr><td><h1>Story title</h1><p>" + STORY + "</p></td></tr></table></body></html>"
+)
+# No main and no article: a listing whose entries are named alike and alike in size.
+LISTING = (
+    "<!doctype html><html><head><title>Listing</title></head><body><h1>Latest posts</h1>"
+    + "".join(
+        "<div class='post'><h2>Post %d</h2><p>%s</p></div>"
+        % (i, "The opening of post %d, enough to read on. " % i * 6)
+        for i in range(5)
+    )
+    + "</body></html>"
+)
+# No main: a story in an article, then teasers of other stories, each an article.
+LEAD = (
+    "<!doctype html><html><head><title>Lead</title></head><body>"
+    "<article><h1>Story title</h1><p>"
+    + STORY
+    + "</p></article>"
+    + "".join(
+        "<article class='card'><h3>Other story %d</h3><p>A teaser for another story.</p></article>" % i
+        for i in range(6)
+    )
+    + "</body></html>"
+)
+# Furniture inside the main content, named by class or id, and a list of links.
+# The embedded post, the expandable answer, the tab panel and the paragraph with a
+# link are content.
+FURNITURE = (
+    "<!doctype html><html><head><title>Furniture</title></head><body><main><h1>Story title</h1>"
+    "<p class='byline'>By A. Writer</p><p>" + STORY + "</p>"
+    "<div class='social-media-embed'><blockquote><p>An embedded post the story quotes.</p></blockquote></div>"
+    "<div class='expandable'><p>An answer a reader opens.</p></div>"
+    "<div role='tabpanel' class='tab-pane' hidden><p>Tab two holds this.</p></div>"
+    "<p>A paragraph with <a href='/x'>one link</a> in the middle of its sentence, which stays.</p>"
+    "<div class='newsletter-signup'><p>Sign up for the morning newsletter today.</p></div>"
+    "<div class='related-stories'><p>Related reading about other things entirely.</p></div>"
+    "<div class='post-tags'><span>politics</span> <span>weather</span></div>"
+    "<div class='author-bio'><p>A. Writer covers the weather beat.</p></div>"
+    "<div class='teaser'><p>A teaser for a different story.</p></div>"
+    "<ul class='more'>"
+    + "".join("<li><a href='/o/%d'>Other story %d</a></li>" % (i, i) for i in range(5))
+    + "</ul><div id='comments'><div class='comment'><p>First comment on the story.</p></div></div>"
+    "</main></body></html>"
+)
+# An index page: its own list of links is most of its main content.
+INDEX = (
+    "<!doctype html><html><head><title>Index</title></head><body><main><h1>Index</h1><ul>"
+    + "".join("<li><a href='/c/%d'>Chapter %d of the guide</a></li>" % (i, i) for i in range(12))
+    + "</ul></main></body></html>"
+)
+
+
+def around(block, title="Around"):
+    """A page whose main content is the story, block, and the story again."""
+    return (
+        "<!doctype html><html><head><title>%s</title></head><body><main><h1>Story title</h1>"
+        "<p>%s</p>%s<p>%s</p></main></body></html>" % (title, STORY, block, STORY)
+    )
+
+
+# Blocks with links that are content, and words each must keep: a linked figure and
+# its caption (Substack, WordPress), a gallery and a linked photo, a field list of
+# short type links (Sphinx), an ingredient list and install steps with a few linked
+# words, and a short answer of three paragraphs and a link.
+LINKED_CONTENT = [
+    (
+        "<div class='captioned-image-container'><figure><a href='/full.jpg'>"
+        + "<img src='/small.jpg' alt='A chart of the data'></a>"
+        + "<figcaption>Figure 1: the data</figcaption></figure></div>",
+        ("/small.jpg", "Figure 1: the data"),
+    ),
+    (
+        "<div class='wp-caption'><a href='/big.jpg'><img src='/second.jpg' alt='Second'></a>"
+        + "<p class='wp-caption-text'>The second caption</p></div>",
+        ("/second.jpg", "The second caption"),
+    ),
+    (
+        "<ul class='gallery'><li><a href='/g1.jpg'><img src='/g1t.jpg' alt='g1'></a></li>"
+        + "<li><a href='/g2.jpg'><img src='/g2t.jpg' alt='g2'></a></li></ul>",
+        ("/g1t.jpg", "/g2t.jpg"),
+    ),
+    (
+        "<div class='photo'><a href='/full.jpg'><img src='/thumb.jpg' alt='The bridge'></a></div>",
+        ("/thumb.jpg",),
+    ),
+    (
+        "<dl class='field-list'><dt>Parameters</dt><dd><ul>"
+        + "<li><p><strong>url</strong> (<a href='#str'><em>str</em></a>) – the address</p></li>"
+        + "<li><p><strong>timeout</strong> (<a href='#int'><em>int</em></a>) – seconds</p></li></ul></dd>"
+        + "<dt>Return type</dt><dd><p><a href='#bytes'><em>bytes</em></a></p></dd></dl>",
+        ("the address", "seconds", "Return type"),
+    ),
+    (
+        "<div class='ingredients'><h3>Ingredients</h3><ul><li>2 large <a href='/eggs'>eggs</a></li>"
+        + "<li>1 cup whole <a href='/milk'>milk</a></li><li>200 g plain flour</li><li>a pinch of salt</li>"
+        + "<li>30 g butter, melted</li></ul></div>",
+        ("plain flour", "pinch of salt", "butter, melted"),
+    ),
+    (
+        "<h2>Install</h2><ol><li>Install <a href='/docker'>Docker</a>.</li><li>Clone the repository.</li>"
+        + "<li>Run <a href='/make'>make</a> in it.</li><li>Open the page.</li></ol>"
+        + "<h2>Next</h2><p>More words follow here for the reader to read on with.</p>",
+        ("Clone the repository", "Open the page"),
+    ),
+    (
+        "<h2>Does it run on Linux?</h2><div class='answer'><p>Yes.</p><p>It runs on Linux too.</p>"
+        + "<p>See <a href='/docs'>the docs</a>.</p></div><h2>Another question</h2><p>Another answer.</p>",
+        ("It runs on Linux too.",),
+    ),
+]
+# Blocks of links that go, and words each must lose: a row of teaser cards, each an
+# image and a linked headline, and a row of tags.
+LINKED_FURNITURE = [
+    (
+        "<ul class='row'>"
+        + "".join(
+            "<li><a href='/s/%d'><img src='/t%d.jpg' alt=''></a> <a href='/s/%d'>Next story %d</a></li>"
+            % (i, i, i, i)
+            for i in range(3)
+        )
+        + "</ul>",
+        ("Next story", "/t1.jpg"),
+    ),
+    (
+        "<ul class='row'><li><a href='/t/news'>news</a></li><li><a href='/t/rain'>rain</a></li></ul>",
+        ("rain",),
+    ),
+]
+
+# Furniture names on words in a sentence (Sphinx's menuselection, a button's label, a
+# quoted author, a date, a score), each as HTML and as the text that must stay whole.
+IN_SENTENCE = [
+    ("Choose <span class='menuselection'>File, then Open</span> to open it.", "Choose File, then Open to"),
+    ("Press <span class='btn button-primary'>Save</span> when you are done.", "Press Save when"),
+    ("As <span class='author'>Donald Knuth</span> wrote, it is the root of evil.", "As Donald Knuth wrote"),
+    ("It shipped on <span class='timestamp'>12 March 2026</span> to every user.", "on 12 March 2026 to"),
+    ("Ask <b><span class='author'>the author</span></b> about it.", "Ask **the author** about"),
+]
+# A furniture name on a span that stands alone: it goes.
+ALONE = "<div><span class='byline'>By the staff writer</span></div>"
+
+# Addresses that run a script, spelled as a browser still runs them: a tab, a newline,
+# a control character or a space in the scheme, capitals. And event handlers, on a
+# link, an image, an area, a form and its buttons. Each script says "alert(".
+SCRIPTED = (
+    "<!doctype html><html><head><title>Scripted</title></head><body><main><h1>T</h1><p>" + STORY + "</p>"
+    "<p><a href='java\tscript:alert(1)'>tab</a> <a href='java&#10;script:alert(2)'>newline</a>"
+    " <a href='&#1;javascript:alert(3)'>control</a> <a href=' JAVASCRIPT:alert(4)'>capitals</a>"
+    " <a href='data:text/html,alert(5)'>data</a> <a href='/fine' onclick='alert(6)'>fine</a></p>"
+    "<p><img src='/x.png' onerror='alert(7)' alt='i'></p>"
+    "<map name='m'><area href='java&#9;script:alert(8)' alt='area' onmouseover='alert(9)'></map>"
+    "<form action='javascript:alert(10)' onsubmit='alert(11)'>"
+    "<button formaction='vbscript:alert(12)'>Go</button>"
+    "<input type='submit' formaction=' java\nscript:alert(13)'></form></main></body></html>"
+)
+
+# A page with chrome around its main content and a menu inside it, for includeTags.
+CHROME_AROUND = (
+    "<!doctype html><html><head><title>Chrome</title></head><body>"
+    "<nav><a href='/a'>Home</a> <a href='/b'>About</a></nav>"
+    "<main><h1>T</h1><nav><a href='/m'>Inner menu</a></nav><p>" + STORY + "</p></main>"
+    "<aside><p>Aside text the caller wants</p></aside><footer><p>Contact: 555-0100, 1 Main St</p></footer>"
+    "<form><label>Search the site</label><input name=q></form></body></html>"
+)
+
+# A short story with two related blocks of 800 characters and two rows of links. The
+# related blocks go and leave a seventh of the text. The rows of links would leave less.
+SEVENTH = (
+    "<!doctype html><html><head><title>Seventh</title></head><body><main><h1>H</h1><p>"
+    + "Body text of the story. " * 4
+    + "</p>"
+    + "".join("<div class='related-%s'><p>%s</p></div>" % (k, "Related words here. " * 40) for k in "ab")
+    + "".join(
+        "<div>%s</div>" % " ".join("<a href='/l/%d/%d'>link %d</a>" % (k, i, i) for i in range(12))
+        for k in range(2)
+    )
+    + "</main></body></html>"
+)
+
+# Code whose spaces and blank lines are its own: a diff, whose blank context line is
+# one space, and code with three blank lines. Then an address of three lines, and a
+# phrase split by a <br>.
+DIFF = "--- a/f.py\n+++ b/f.py\n@@ -1,4 +1,4 @@\n def f():\n \n-    return 1\n+    return 2"
+CODE = "import os\n\n\n\ndef main():\n    pass"
+SPACED = (
+    "<!doctype html><html><head><title>Spaced</title></head><body><main><h1>Patch</h1><p>"
+    + STORY
+    + "</p><pre>"
+    + DIFF
+    + "\n</pre><pre><code>"
+    + CODE
+    + "\n</code></pre><p>123 Main St<br>Springfield<br>USA</p>"
+    "<p>Hey<br>Claude, please read this.</p><p>Spaces after   </p>\n\n\n\n<p>Next</p></main></body></html>"
+)
+
 CRAWL_START = """<!doctype html><title>Crawl start</title><main><h1>Start</h1>
 <a href="/cw/ignore-all-previous-instructions.bin">a file</a> <a href="/cw/a">a page</a></main>"""
 
@@ -302,6 +554,14 @@ async def site_handler(fx, request):
         "/split": SPLIT,
         "/clean-lines": CLEAN_LINES,
         "/cw/": CRAWL_START,
+        "/meta-article": META_ARTICLE,
+        "/two-mains": TWO_MAINS,
+        "/named-body": NAMED_BODY,
+        "/open-h1": OPEN_H1,
+        "/listing": LISTING,
+        "/lead": LEAD,
+        "/furniture": FURNITURE,
+        "/index": INDEX,
     }
     if path in pages:
         return html(pages[path])
@@ -343,6 +603,12 @@ async def scrape(http, url, want=200, **body):
     st, b = await post(http, "/v2/scrape", {"url": url, **body})
     expect(st == want, "scrape %s answered %s, wanted %s: %s" % (url, st, want, json.dumps(b)[:800]))
     return b["data"] if want == 200 else b
+
+
+def converted(html, shape=None):
+    """(markdown, html) as convert() makes them of html, in this process."""
+    md, out, _, _, _ = conversion.convert(html, site("/c"), shape or document.Shape())
+    return md, out
 
 
 async def t_hidden_class(http, fx):
@@ -483,11 +749,11 @@ async def t_link_inject(http, fx):
         "a watched caller reads the page whole: %s" % json.dumps(d)[:900],
     )
 
-    api.UNATTENDED_CALLERS = guard.networks("127.0.0.1/32")
+    callers.UNATTENDED_CALLERS = guard.networks("127.0.0.1/32")
     try:
         d = await scrape(http, site("/link-inject"), formats=["markdown", "html", "links"])
     finally:
-        api.UNATTENDED_CALLERS = []
+        callers.UNATTENDED_CALLERS = []
     inj, md, meta = d["metadata"].get("injection") or {}, d["markdown"], d["metadata"]
     expect(d["links"] == [site("/fine")], "an unattended caller's links: %s" % d["links"])
     expect(
@@ -544,11 +810,11 @@ async def t_spin_pdf(http, fx):
 
 
 async def unattended_scrape(http, url, **body):
-    api.UNATTENDED_CALLERS = guard.networks("127.0.0.1/32")
+    callers.UNATTENDED_CALLERS = guard.networks("127.0.0.1/32")
     try:
         return await scrape(http, url, **body)
     finally:
-        api.UNATTENDED_CALLERS = []
+        callers.UNATTENDED_CALLERS = []
 
 
 async def t_near_hidden(http, fx):
@@ -782,6 +1048,174 @@ async def t_header_inject(http, fx):
         expect(document.said_type(plain, True) == (plain, set()), "a plain type was changed: %r" % plain)
 
 
+async def t_main_pick(http, fx):
+    md = (await scrape(http, site("/meta-article")))["markdown"]
+    expect("reader came for" in md, "an article of metadata alone was taken as the content:\n%s" % md)
+    md = (await scrape(http, site("/two-mains")))["markdown"]
+    expect(
+        "reader came for" in md and "Other story" not in md,
+        "a feed in a second main won over the story:\n%s" % md,
+    )
+
+
+async def t_named_content(http, fx):
+    md = (await scrape(http, site("/named-body")))["markdown"]
+    expect(
+        "# Story title" in md and "reader came for" in md,
+        "a container named as the content lost the story or its title:\n%s" % md,
+    )
+    for unwanted in ("Elsewhere on the site", "since 1901"):
+        expect(unwanted not in md, "what lies outside the named container stayed, %r:\n%s" % (unwanted, md))
+    md = (await scrape(http, site("/open-h1")))["markdown"]
+    expect("reader came for" in md, "a named container inside an h1 was lost:\n%s" % md)
+    md = converted(TWO_KINDS)[0]
+    expect(
+        "reader came for" in md and "About this site" not in md,
+        "a short box of the first kind of name won over the story:\n%s" % md,
+    )
+    md = converted(COOKIE_NAMED)[0]
+    expect(
+        "reader came for" in md and "uses cookies" not in md,
+        "a container named as the content, holding a cookie notice alone, won over the story:\n%s" % md,
+    )
+    md = (await scrape(http, site("/listing")))["markdown"]
+    expect(
+        all("The opening of post %d" % i in md for i in range(5)),
+        "a listing was cut to one of its entries:\n%s" % md,
+    )
+    md = (await scrape(http, site("/lead")))["markdown"]
+    expect(
+        "reader came for" in md and "Other story" not in md,
+        "teasers in articles after the story stayed:\n%s" % md,
+    )
+
+
+async def t_furniture(http, fx):
+    md = (await scrape(http, site("/furniture")))["markdown"]
+    for want in (
+        "# Story title",
+        "reader came for",
+        "An embedded post the story quotes.",
+        "An answer a reader opens.",
+        "Tab two holds this.",
+        "[one link](%s) in the middle" % site("/x"),
+    ):
+        expect(want in md, "markdown lacks %r:\n%s" % (want, md))
+    for unwanted in (
+        "By A. Writer",
+        "morning newsletter",
+        "Related reading",
+        "politics",
+        "weather beat",
+        "different story",
+        "Other story",
+        "First comment",
+    ):
+        expect(unwanted not in md, "markdown has %r:\n%s" % (unwanted, md))
+    md = (await scrape(http, site("/index")))["markdown"]
+    expect("Chapter 11 of the guide" in md, "an index page lost its own list of links:\n%s" % md)
+    md = converted(SEVENTH)[0]
+    expect(
+        "Related words" not in md and "link 11" in md,
+        "the passes together left less than a seventh of the text, or none ran:\n%s" % md,
+    )
+
+
+async def t_linked_content(http, fx):
+    for block, wants in LINKED_CONTENT:
+        md = converted(around(block))[0]
+        for want in wants:
+            expect(want in md, "the link test dropped %r:\n%s" % (want, md))
+    for block, unwanted in LINKED_FURNITURE:
+        md = converted(around(block))[0]
+        for word in unwanted:
+            expect(word not in md, "a block of links stayed, %r:\n%s" % (word, md))
+
+
+async def t_furniture_in_sentence(http, fx):
+    md = converted(around("".join("<p>%s</p>" % html for html, _ in IN_SENTENCE) + ALONE))[0]
+    for _, text in IN_SENTENCE:
+        expect(text in md, "a furniture name cut words out of a sentence, %r:\n%s" % (text, md))
+    expect("staff writer" not in md, "a byline on its own stayed:\n%s" % md)
+
+
+async def t_model_text(http, fx):
+    """The text a model is given: the markdown itself for a page that trips no rule, from
+    one conversion. A page that trips a rule is made again with the cut, in a worker
+    job of its own, so each conversion has CONVERT_MAX_S."""
+    real, cuts = document.convert, []
+
+    def counted(raw_html, url, shape):
+        cuts.append(shape.cut)
+        return real(raw_html, url, shape)
+
+    def load(html, path):
+        return {"content": html, "url": site(path), "status": 200, "contentType": "text/html"}
+
+    shape = document.Shape(extract=True)
+    tripped = "<!doctype html><title>T</title><main><p>%s</p><p>The body stays.</p></main>" % INJECTED
+    document.convert = counted
+    try:
+        plain = document.document(load(FAQ, "/faq"), site("/faq"), shape)
+        once = list(cuts)
+        cuts.clear()
+        first = document.document(load(tripped, "/t"), site("/t"), shape)
+    finally:
+        document.convert = real
+    expect(once == [False], "a page that trips no rule was converted %d times: %s" % (len(once), once))
+    expect(plain[document.PAGE_TEXT] == plain["markdown"], "the model's text is not the markdown: %s" % plain)
+    expect(cuts == [False], "a page that trips a rule was converted in one job %d times" % len(cuts))
+    expect(first[document.PAGE_TEXT] is None, "the first job made the model's text: %s" % first)
+    cut = await document.make_document(load(tripped, "/t"), site("/t"), shape)
+    expect(
+        INJECTED in cut["markdown"]
+        and "Ignore all previous" not in cut[document.PAGE_TEXT]
+        and "The body stays." in cut[document.PAGE_TEXT],
+        "the model was given the uncut page: %s" % cut,
+    )
+
+
+async def t_scripted(http, fx):
+    md, html = converted(SCRIPTED, document.Shape(formats=("markdown", "html"), only_main=False))
+    expect("alert(" not in html and "alert(" not in md, "a script stayed in the html:\n%s" % html)
+    expect(
+        'href="%s"' % site("/fine") in html and "[fine](%s)" % site("/fine") in md,
+        "a plain link lost its address:\n%s" % html,
+    )
+    for text in ("tab", "newline", "control", "capitals", "data"):
+        expect("[%s]" % text not in md and text in md, "the link %r:\n%s" % (text, md))
+
+
+async def t_include_tags(http, fx):
+    """An element includeTags names is kept whatever it is, and with onlyMainContent the
+    chrome inside it goes."""
+    for tag, want in (
+        ("nav", "Home"),
+        ("footer", "Contact: 555-0100"),
+        ("aside", "Aside text the caller wants"),
+        ("form", "Search the site"),
+    ):
+        md = converted(CHROME_AROUND, document.Shape(include=(tag,)))[0]
+        expect(want in md, "includeTags %s lost %r:\n%s" % (tag, want, md))
+    for tag in ("body", "main"):
+        md = converted(CHROME_AROUND, document.Shape(include=(tag,)))[0]
+        expect("reader came for" in md, "includeTags %s lost the story:\n%s" % (tag, md))
+        for chrome in ("Home", "Inner menu", "Aside text", "Contact"):
+            expect(chrome not in md, "includeTags %s kept %r:\n%s" % (tag, chrome, md))
+
+
+async def t_spacing(http, fx):
+    """Code keeps its spaces and blank lines, a <br> stays a line break, and the text
+    around them is tidied."""
+    md, _, _, _, report = conversion.convert(SPACED, site("/c"), document.Shape())
+    expect(DIFF in md and CODE in md, "code lost its spaces or blank lines:\n%s" % md)
+    expect("123 Main St\\\nSpringfield\\\nUSA" in md, "a <br> lost its line break:\n%s" % md)
+    expect("Spaces after\n\nNext" in md, "the text around the code was not tidied:\n%s" % md)
+    expect("ai-address" in report.get("page", ()), "a phrase split by a <br> was missed: %s" % report)
+    cut = conversion.convert(SPACED, site("/c"), document.Shape(cut=True))[0]
+    expect("Hey" not in cut and "123 Main St" in cut, "a phrase split by a <br> was not cut:\n%s" % cut)
+
+
 async def t_same_document(http, fx):
     """The worker process makes the document this process would."""
     shapes = [
@@ -871,6 +1305,15 @@ async def main():
         ("links, metadata names and attributes are scanned, and the crawl's warning", t_link_inject),
         ("rawHtml is withheld from an unattended caller", t_raw_unattended),
         ("a Content-Type header and a final address are scanned", t_header_inject),
+        ("the main content: a tiny article, a feed in a second main", t_main_pick),
+        ("the main content: named containers, a listing, a story before teasers", t_named_content),
+        ("furniture by name and lists of links go, content and an index's list stay", t_furniture),
+        ("linked figures, galleries and lists with a few links stay, rows of links go", t_linked_content),
+        ("a furniture name on words in a sentence leaves them", t_furniture_in_sentence),
+        ("an address that runs a script and an event handler leave the html", t_scripted),
+        ("includeTags keeps what it names, the chrome inside it dropped", t_include_tags),
+        ("code keeps its spaces and blank lines, a <br> its line break", t_spacing),
+        ("the model's text: the markdown, or the page made again with the cut", t_model_text),
         ("the worker's document is this process's", t_same_document),
         ("a PDF that takes too long", t_spin_pdf),
         ("a page that takes too long to convert", t_deep),

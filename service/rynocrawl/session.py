@@ -4,33 +4,41 @@ Guard, driven one step at a time.
 
 import asyncio
 import contextlib
-import json
 import secrets
 import os
 import random
 import re
-import string
 import threading
 import time
-from urllib.parse import quote, quote_plus, urlsplit
+from typing import Any
+from urllib.parse import urlsplit
 
-from . import session_scan, urls
+from . import handoff, session_scan, urls
 from .base import ApiError, DATA_DIR, first_line, log, log_line, registrable_domain, span, whole
 from .browser import holder, jar_path
 from .pacing import BLOCK_COOLDOWN_S, MAX_QUEUE_MS, Cooling, Refused, named, pacer, site_gap
-from .loading import (
-    CHALLENGE_WAIT_MS,
-    SETTLE_MS,
-    challenged,
-    failed_as,
-    log_outcome,
-    title_of,
-    token,
-    wait_out,
-    wall_of,
-)
+from .loading import CHALLENGE_WAIT_MS, SETTLE_MS, challenged, title_of, wait_out
+from .outcomes import failed_as, log_outcome, token, wall_of
 from .engines import refusal as results_refusal
 from .guard import Guard, literal_refusal
+from .session_mask import (
+    CLEAR_FIELD_JS,
+    FIELD_JS,
+    FIELD_LINES_MAX,
+    FIELD_ROLES,
+    FIELD_TEXT_JS,
+    FIELD_TEXT_MAX,
+    IS_FIELD_JS,
+    SHOWN_JS,
+    SHOWS_DOTS_JS,
+    field_lines,
+    fields_masked,
+    frame_of,
+    line_parts,
+    secret_forms,
+    shown_weights,
+    spaced,
+)
 
 
 SESSION_MAX_TABS = whole("SESSION_MAX_TABS", 4, 1, 100)
@@ -90,57 +98,6 @@ REF = re.compile(r"[A-Za-z0-9_-]{1,24}")
 READ_METHODS = ("GET", "HEAD", "OPTIONS")
 
 
-# What a screenshot could show: every frame's text, and the value of every
-# field that is not a password field, inside open shadow roots too. Read in the
-# page, compared here, so the secrets themselves are never handed to a page or a
-# frame. A closed shadow root cannot be read from the page; shows_secret also
-# reads the aria snapshot, which is the browser's own view of what is shown.
-SHOWN_JS = """() => {
-  const out = [document.body ? document.body.innerText : ""];
-  const walk = (root) => {
-    for (const e of root.querySelectorAll("*")) {
-      if ((e.localName === "input" || e.localName === "textarea")
-          && e.type !== "password" && e.type !== "hidden") out.push(e.value);
-      if (e.shadowRoot) {
-        out.push(e.shadowRoot.textContent || "");
-        walk(e.shadowRoot);
-      }
-    }
-  };
-  walk(document);
-  return out.join("\\n");
-}"""
-
-
-SHOWS_DOTS_JS = "e => e.localName === 'input' && e.type === 'password'"
-
-
-SNAPSHOT_REF = re.compile(r"\[ref=([A-Za-z0-9_-]{1,24})\]")
-
-
-# A field a concealed value was typed into is masked by what it is, whatever its
-# value has become: a page reformats a card number, upper-cases a code or cuts a
-# value at maxlength, and no list of forms holds those. FIELD_JS reads one such
-# field: whether it shows dots, whether it holds anything, and whether it names
-# a role of its own.
-FIELD_JS = """e => e.isConnected
-  ? [e.localName === "input" && e.type === "password", !!e.value, e.hasAttribute("role")]
-  : null"""
-
-
-# The roles a snapshot gives a field's line.
-FIELD_ROLES = ("textbox", "searchbox", "spinbutton", "combobox")
-
-
-# How many snapshot lines are asked whether they are such a field. Past it, a
-# line that could be one is masked unasked.
-FIELD_LINES_MAX = 200
-
-
-# A ref inside a frame starts with the frame's number.
-FRAME_REF = re.compile(r"f[0-9]+e")
-
-
 # The longest snapshot a reply carries, in characters. A longer one is cut at
 # the end of a line, with a note, before it is masked and scanned.
 SNAPSHOT_MAX = 2_000_000
@@ -156,99 +113,6 @@ CONTROL = re.compile(r"[\x00-\x1f\x7f-\x9f\u2028\u2029]+")
 def one_line(text):
     """text for a log line: its control characters and line ends as spaces, at most 300 long."""
     return CONTROL.sub(" ", str(text))[:300]
-
-
-# How many snapshot lines are read for fields between two looks at whether the
-# reply still wants them.
-FIELD_LINES_STEP = 256
-
-
-def field_lines(text, stop):
-    """(a snapshot's lines, [(index, field_line)] for each that has one). Run in a thread:
-    it reads every line, and raises session_scan.Stopped once stop, an event, is set."""
-    lines = text.split("\n")
-    found = []
-    for i, raw in enumerate(lines):
-        if not i % FIELD_LINES_STEP and stop.is_set():
-            raise session_scan.Stopped
-        field = field_line(raw)
-        if field is not None:
-            found.append((i, field))
-    return lines, found
-
-
-def fields_masked(lines, wanted, hits):
-    """The snapshot with the value of each wanted line that is a hit as [secret]. Run in a
-    thread: wanted can be most of a long snapshot's lines."""
-    for (i, f), hit in zip(wanted, hits, strict=True):
-        if hit:
-            lines[i] = lines[i][: f[2]] + " [secret]"
-    return "\n".join(lines)
-
-
-def field_line(raw):
-    """(role, ref, where the value starts) of a snapshot line that has a ref and a value, else None."""
-    item = session_scan.ITEM.match(raw)
-    if item is None:
-        return None
-    rest = item.group(2)
-    quoted = session_scan.QUOTED_KEY.match(rest)
-    key, after = (quoted.group(1), quoted.group(2)) if quoted else (rest, None)
-    parts = session_scan.KEY.match(key)
-    if parts is None:
-        return None
-    role, _, attrs, tail = parts.groups()
-    value = after if after is not None else tail
-    ref = SNAPSHOT_REF.search(attrs)
-    if ref is None or not value.startswith(":") or not value[1:].strip():
-        return None
-    return role, ref.group(1), len(raw) - len(value) + 1
-
-
-# The forms a typed secret can come back in. Each set is what Firefox leaves
-# unencoded, read off the wire and off page.url by tests/session_many_test.py:
-# a form field keeps only * - . _ and sends a space as +; a query or a fragment
-# set by script encodes only a space, " < > and `; a path encodes { } ^ as well
-# and turns a backslash into a slash. The others are what a page's own script or
-# its server is likely to write: encodeURIComponent, and everything encoded.
-QUERY_SAFE = "".join(c for c in string.punctuation if c not in '"<>`')
-
-
-PATH_SAFE = "".join(c for c in QUERY_SAFE if c not in "{}^")
-
-
-COMPONENT_SAFE = "-_.!~*'()"
-
-
-def lower_hex(text):
-    return re.sub(r"%[0-9A-F]{2}", lambda m: m.group(0).lower(), text)
-
-
-def secret_forms(value):
-    """The forms of value a reply is masked in: as typed, as a URL or a form carries
-    it, and each of those as the aria snapshot's YAML escapes it. A page that
-    writes the value another way, such as base64, is not masked."""
-    urls = {
-        value,
-        quote_plus(value, safe="*").replace("~", "%7E"),  # a form field, GET or POST
-        quote(value, safe="*").replace("~", "%7E"),
-        quote(value, safe=QUERY_SAFE),
-        quote(value, safe=QUERY_SAFE.replace("'", "")),
-        quote(value, safe=PATH_SAFE),
-        quote(value.replace("\\", "/"), safe=PATH_SAFE),
-        quote(value, safe=COMPONENT_SAFE),
-        quote(value, safe=""),
-        quote_plus(value),
-    }
-    urls |= {lower_hex(u) for u in urls}
-    forms = set()
-    for u in urls:
-        # A snapshot value is double-quoted with JSON's escapes. A name is that
-        # inside a single-quoted key, where each ' is doubled.
-        for text in (u, json.dumps(u)[1:-1], json.dumps(u, ensure_ascii=False)[1:-1]):
-            forms.add(text)
-            forms.add(text.replace("'", "''"))
-    return forms
 
 
 # A browse-only session's rule covers requests, and a WebSocket's frames are not
@@ -326,13 +190,19 @@ async def discard(context):
         await asyncio.wait_for(context.close(), ACTION_TIMEOUT_MS / 1000)
 
 
+def dropped(context):
+    """Close a context no session holds, in a task of its own: the caller may be stopped,
+    or may not wait on a browser that does not answer."""
+    task = asyncio.ensure_future(discard(context))
+    discarding.add(task)
+    task.add_done_callback(discarding.discard)
+
+
 def unwanted(making):
     """A context was asked for by a session that no longer wants it: close it once it is made."""
     if making.cancelled() or making.exception() is not None:
         return
-    task = asyncio.ensure_future(discard(making.result()))
-    discarding.add(task)
-    task.add_done_callback(discarding.discard)
+    dropped(making.result())
 
 
 class Halted(Exception):
@@ -369,11 +239,33 @@ class Session:
         self.unsaid = 0  # notes left out since the last reply, past NOTES_MAX
         self.secrets = []  # values type_secret typed; memory only, gone at close
         self.masks = []  # those values in every form secret_forms knows, longest first
+        # The values masked only because a person typed them through a handoff's
+        # view (handoff.Typed), which may be a user name or a search. They are
+        # masked in every reply as any secret is. They are no bar to that
+        # person's own copy and paste, which goes by field_masks: the forms of
+        # every other value.
+        self.typed = set()
+        self.field_masks = []
         self.fields = []  # (page, element, in the main frame) a concealed value was typed into
+        # (frame, element, typed) of the fields above that a handoff's sweep or its
+        # view found: a person's, where every other one was filled by the agent's
+        # type_secret. typed says the field is known only as one the person
+        # typed into, and holds what self.typed holds: no secret by its kind.
+        self.swept_fields = []
+        # The addresses, with no fragment, of the documents a person typed on
+        # through a handoff's view. Every filled text field of a document at one
+        # of them is watched (handoff_sweep.watch_typed).
+        self.typed_urls = set()
+        # A handoff ended with its fields unread: nothing of the session's pages
+        # is sent back until a sweep succeeds (handoff.sweep).
+        self.unswept = False
+        self.clipboard = ""  # what this session copied (clipboard.py); memory only, gone at close
         self.closing = set()  # tasks closing a tab over the limit, held until done
         self.flagged = None  # the last injection report logged, so a reread logs once
         self.until = None  # when the waits inside the action in hand must be over
         self.halts = 0  # times halt() stopped the tabs' loading
+        self.headed: Any = None  # the headed browser its context is in, during a VNC handoff
+        self.via = "session"  # what its loads' outcome lines say made them
 
     @property
     def tag(self):
@@ -387,17 +279,36 @@ class Session:
             return seconds
         return max(0.1, min(seconds, self.until - time.monotonic()))
 
-    def hide(self, value):
-        """Mask value in everything this session sends back from now on."""
-        if value in self.secrets:
-            return
-        self.secrets.append(value)
-        self.masks = sorted(set(self.masks) | secret_forms(value), key=len, reverse=True)
+    def handoff(self):
+        """The handoff a person holds this session through, its link unclaimed or claimed,
+        or None. While there is one the session is the person's: the port answers
+        the agent's actions 409, and the reaper leaves the session alone."""
+        return handoff.live_for(self)
 
-    def scrub(self, text):
-        if not self.masks or not isinstance(text, str):
+    def hide(self, value, typed=False):
+        """Mask value in everything this session sends back from now on. typed says a
+        person typed it through a view, and nothing else says it is a secret. A
+        value hidden both ways is a secret."""
+        known = value in self.secrets
+        if known and (typed or value not in self.typed):
+            return
+        forms = secret_forms(value)
+        if not known:
+            self.secrets.append(value)
+            self.masks = sorted(set(self.masks) | forms, key=len, reverse=True)
+        if typed:
+            self.typed.add(value)
+        else:
+            self.typed.discard(value)
+            self.field_masks = sorted(set(self.field_masks) | forms, key=len, reverse=True)
+
+    def scrub(self, text, typed=True):
+        """text with every masked value as [secret]. With typed off, only the values
+        that are more than a person's typing."""
+        masks = self.masks if typed else self.field_masks
+        if not masks or not isinstance(text, str):
             return text
-        for form in self.masks:
+        for form in masks:
             text = text.replace(form, "[secret]")
         return text
 
@@ -409,6 +320,8 @@ class Session:
             with contextlib.suppress(Exception):
                 if await known.evaluate("(a, b) => a === b", handle):
                     await handle.dispose()
+                    # A field a handoff's sweep found is the agent's from here on.
+                    self.swept_fields = [e for e in self.swept_fields if e[1] is not known]
                     return
         self.fields.append((page, handle, main))
 
@@ -428,83 +341,165 @@ class Session:
                     continue
                 if seen and seen[1]:
                     held.append((handle, main, seen[0], seen[2]))
-        self.fields = [e for e in self.fields if e not in gone]
+        if gone:
+            self.fields = [e for e in self.fields if e not in gone]
+            lost = [handle for _, handle, _ in gone]
+            self.swept_fields = [e for e in self.swept_fields if all(e[1] is not h for h in lost)]
         return held
 
     async def is_field(self, page, ref, held):
-        """Whether the element behind ref is one of held. One that cannot be asked counts."""
-        inner = FRAME_REF.match(ref) is not None
+        """Whether the element behind ref is one of held: 1, or 2 when it is an editable
+        field or inside one, else 0. One that cannot be asked counts, so held
+        is given as the fields of the ref's own kind of frame alone: another
+        frame's element cannot be compared, and is another element."""
         target = page.locator("aria-ref=" + ref)
-        for handle, main, _, _ in held:
-            if main == inner:
-                continue
+        for handle, _, _, _ in held:
             try:
-                if await target.evaluate("(e, field) => e === field", handle, timeout=ACTION_TIMEOUT_MS):
-                    return True
+                kind = await target.evaluate(IS_FIELD_JS, handle, timeout=ACTION_TIMEOUT_MS)
             except Exception:
-                return True
-        return False
+                return 1
+            if kind:
+                return kind
+        return 0
+
+    async def field_texts(self, held):
+        """What each of held shows, spaced(), for shown_weights(). A field that cannot be
+        read gives nothing, and its lines are asked in their turn."""
+        texts = set()
+        for handle, _, _, _ in held:
+            with contextlib.suppress(Exception):
+                for text in await handle.evaluate(FIELD_TEXT_JS, FIELD_TEXT_MAX):
+                    if isinstance(text, str) and spaced(text):
+                        texts.add(spaced(text))
+        return sorted(texts)
 
     async def mask_fields(self, page, text):
         """text, a snapshot of page, with the value of each concealed field as [secret]."""
         held = await self.concealed_fields(page) if self.fields else []
         if not held:
             return text
+        texts = await self.field_texts(held)
         # Every line of the snapshot is read, which for a long one takes long
         # enough to hold up every other caller: off the event loop, and stopped
         # with the reply as the scan is. Only the questions to the page stay here.
         stop = threading.Event()
         try:
-            lines, found = await asyncio.to_thread(field_lines, text, stop)
+            editable = any(own == 2 for _, _, _, own in held)
+            lines, found, bare, top = await asyncio.to_thread(field_lines, text, stop, editable)
             # A field's line has a field's role, unless the page gave the field another.
             wanted = [(i, f) for i, f in found if f[0] in FIELD_ROLES]
             if any(own for _, _, _, own in held):
                 wanted += [(i, f) for i, f in found if f[0] not in FIELD_ROLES]
-            asked = wanted[:FIELD_LINES_MAX]
-            hits = await asyncio.gather(*(self.is_field(page, f[1], held) for _, f in asked))
-            hits = [*hits, *(f[0] in FIELD_ROLES for _, f in wanted[FIELD_LINES_MAX:])]
+            bare_from = len(wanted)
+            if editable:
+                # An editable field's own line may hold no text, with all of it under it.
+                wanted += bare
+            # The lines that show a field's text are asked first, those that show most
+            # of it before the rest. On a long page they would come past the cap.
+            weights = await asyncio.to_thread(shown_weights, lines, wanted, bare_from, texts, stop)
+            order = sorted(range(len(wanted)), key=lambda k: -weights[k])
+            asked = order[:FIELD_LINES_MAX]
+            # Each line is asked only of the fields its frame could hold.
+            outer = [h for h in held if h[1]]
+            inner = [h for h in held if not h[1]]
+            answers = await asyncio.gather(
+                *(
+                    self.is_field(page, ref, outer if frame_of(ref) == top else inner)
+                    for ref in (wanted[k][1][1] for k in asked)
+                )
+            )
+            # Past the cap, unasked: a line with a field's role, and one that shows a
+            # field's text, with what is under it when it is a bare line.
+            hits = [
+                (2 if k >= bare_from else 1) if weights[k] else int(f[0] in FIELD_ROLES)
+                for k, (_, f) in enumerate(wanted)
+            ]
+            for k, answer in zip(asked, answers, strict=True):
+                hits[k] = answer
             return await asyncio.to_thread(fields_masked, lines, wanted, hits)
         finally:
             stop.set()
 
-    async def shows_secret(self, page):
-        """Whether a secret typed in this session can be seen on page, in any frame."""
-        if not self.secrets:
+    async def shows_secret(self, page, person=False, only=None, strict=True):
+        """Whether a secret typed in this session can be seen on page, in any frame.
+
+        A value the agent typed, or a sweep read from a secret's field, counts
+        wherever it shows: in a field or in the page's text. A value known only
+        because a person typed it through a view (self.typed) may be a search
+        or a name, and the page it leads to says it back in its text. That
+        value counts only while it shows in clear in a form field: an input, a
+        textarea, or something the page made editable. With person, which is
+        that person's own copy asking in the view, it does not count at all.
+
+        only, a handoff_shown.Earlier, is what a person had typed when a view
+        was claimed from the agent's own address. The rule is then asked of
+        its values and its fields alone. A frame that cannot be read counts as
+        showing one when strict. A view's look during a handoff is not strict:
+        frames come and go with every load, and its next look reads them."""
+        known = self if only is None else only
+        secret = [v for v in known.secrets if v not in known.typed]
+        loose = [] if person else [v for v in known.secrets if v in known.typed]
+        if not secret and not loose and (only is None or not only.fields):
             return False
         # A field a secret went into that no longer shows dots, or never did,
         # shows what it holds, whatever the page has made of the value.
-        if any(not dots for _, _, dots, _ in await self.concealed_fields(page)):
-            return True
+        for handle, _, dots, _ in await self.concealed_fields(page):
+            if only is not None and all(handle is not h for h in only.fields):
+                continue
+            typed = any(e[1] is handle and e[2] for e in self.swept_fields)
+            if not dots and not (person and typed):
+                return True
         for frame in page.frames:
             if frame.is_detached():
                 continue
             try:
-                shown = await frame.evaluate(SHOWN_JS)
+                text, fields = await frame.evaluate(SHOWN_JS)
             except Exception:  # a frame that cannot be read might show it
+                if strict:
+                    return True
+                continue
+            if any(value in text or value in fields for value in secret):
                 return True
-            if any(value in (shown or "") for value in self.secrets):
+            if any(value in fields for value in loose):
                 return True
-        return await self.snapshot_shows_secret(page)
+        return await self.snapshot_shows_secret(page, person, only, strict)
 
-    async def snapshot_shows_secret(self, page):
+    async def snapshot_shows_secret(self, page, person=False, only=None, strict=True):
         """Whether the aria snapshot carries a secret anywhere but as a password field's
-        value, which the screen shows as dots."""
+        value, which the screen shows as dots. What a person only typed counts
+        as a form field's value alone, and with person not at all. only and
+        strict are shows_secret()'s."""
+        known = self if only is None else only
         try:
             snap = await page.aria_snapshot(mode="ai", timeout=ACTION_TIMEOUT_MS)
         except Exception:  # a page that cannot be read might show it
-            return True
+            return strict
         for line in snap.split("\n"):
-            if self.scrub(line) == line:
+            if known.scrub(line) == line:
                 continue
-            ref = SNAPSHOT_REF.search(line)
-            if ref is None or self.scrub(line[: ref.start()]) != line[: ref.start()]:
+            # Only what a person typed is in this line, when no other mask changes it.
+            typed = known.scrub(line, False) == line
+            if typed and person:
+                continue
+            # The line's own ref, from its attributes. A name that spells a ref
+            # is the page's text, and may name any element it likes.
+            parts = line_parts(line)
+            value = parts[2] if parts is not None else ""
+            before = line[: len(line) - len(value)]
+            if typed:
+                # The page's own text may say it. A form field's value may not.
+                if parts is None or known.scrub(value) == value:
+                    continue
+            elif parts is None or known.scrub(before, False) != before:
                 return True
             try:
-                field = page.locator("aria-ref=" + ref.group(1))
-                if not await field.evaluate(SHOWS_DOTS_JS, timeout=ACTION_TIMEOUT_MS):
+                field = page.locator("aria-ref=" + parts[1])
+                asked = CLEAR_FIELD_JS if typed else "e => !(%s)(e)" % SHOWS_DOTS_JS
+                if await field.evaluate(asked, timeout=ACTION_TIMEOUT_MS):
                     return True
             except Exception:
-                return True
+                if strict:
+                    return True
         return False
 
     # -- events, all synchronous except routing -------------------------------
@@ -537,6 +532,13 @@ class Session:
     def on_page(self, page):
         if page in self.tabs:
             return
+        # A file input the page's click opens asks for a file. While a tab has a
+        # listener, Playwright refuses the browser's own picker. Without one, a
+        # headless browser opens a picker no one sees, and the tab asks for no
+        # other until it closes.
+        page.on(
+            "filechooser", lambda chooser: self.note("the page asked for a file, and a session sends none")
+        )
         if len(self.tabs) >= SESSION_MAX_TABS:
             self.note("a new tab was closed: a session has at most %d" % SESSION_MAX_TABS)
             # Its navigation will never commit, so the action that opened it stops waiting.
@@ -663,14 +665,14 @@ class Session:
             await asyncio.wait_for(self.turn(request.url), SESSION_QUEUE_MS / 1000 + 2)
         except TimeoutError:
             site = registrable_domain(request.url)
-            log_outcome(site, "session", self.caller, SESSION_QUEUE_MS, "busy")
+            log_outcome(site, self.via, self.caller, SESSION_QUEUE_MS, "busy")
             busy_s = SESSION_QUEUE_MS // 1000
             self.refuse("%s was busy with other loads for %ds" % (named(site), busy_s))
             await route.abort("blockedbyclient")
             return False
         except Refused as exc:
             if isinstance(exc, Cooling):
-                log_outcome(registrable_domain(request.url), "session", self.caller, 0, "cooling")
+                log_outcome(registrable_domain(request.url), self.via, self.caller, 0, "cooling")
             self.refuse(str(exc))
             await route.abort("blockedbyclient")
             return False
@@ -702,13 +704,13 @@ class Session:
         deadline = time.monotonic() + SESSION_QUEUE_MS / 1000
         self.waiting += 1
         try:
-            async with pacer.hold(site, deadline) as took:
+            async with pacer.hold(site, deadline, self.id) as took:
                 if self.halts != halts:
                     pacer.refund(took)
                     raise Halted
         except Refused as exc:
             if exc.kind != "cooling":
-                log_outcome(site, "session", self.caller, 0, exc.kind)
+                log_outcome(site, self.via, self.caller, 0, exc.kind)
             raise
         finally:
             self.waiting -= 1
@@ -757,7 +759,14 @@ class Session:
 
     async def after_load(self, page, paced=True):
         """Wait out a challenge like a scrape does, then let the page settle. A paced
-        load, one that went to the site, logs its outcome line."""
+        load, one that went to the site, logs its outcome line.
+
+        A page still walled starts the site's rest. When this session's token may
+        open a handoff (HANDOFF_CALLERS), the site is first held for this session
+        through the Pacer's grace, so a person can finish the page, and the rest
+        starts when the grace ends. A paced load with no wall within that grace
+        frees the site at once. A wall it shows again inside the same window gets
+        no second grace and starts the rest (Pacer.graced)."""
         if page.is_closed() or not page.url.startswith("http"):
             return
         try:
@@ -776,13 +785,29 @@ class Session:
                 "status": doc.status if doc else None,
                 "wall": await wall_of(page, doc),
             }
-            log_outcome(site, "session", self.caller, self.since_let_through(), seen)
-        if blocked:
+            log_outcome(site, self.via, self.caller, self.since_let_through(), seen)
+        # A grace is for a handoff, which a service without HANDOFF_PORT cannot give.
+        offered = handoff.HANDOFF_PORT and self.caller in handoff.HANDOFF_CALLERS
+        if blocked and offered and pacer.grace(site, self.id):
+            self.note(
+                "%s still reads as blocked (status %s). A handoff can let a person finish it: the "
+                "service holds the site for this session for %s, then leaves it alone for %s unless "
+                "the handoff clears it"
+                % (
+                    site,
+                    doc.status if doc else "?",
+                    span(round(pacer.held_left(site, self.id))),
+                    span(BLOCK_COOLDOWN_S),
+                )
+            )
+        elif blocked:
             pacer.block(site)
             self.note(
                 "%s still reads as blocked (status %s); the service leaves it alone "
                 "for %s" % (site, doc.status if doc else "?", span(BLOCK_COOLDOWN_S))
             )
+        elif paced and pacer.clear_grace(site, self.id):
+            self.note("%s loaded with no wall; the service no longer holds it for this session" % site)
         if paced:
             # The gap runs from the end of a load, as it does for scrapes.
             pacer.site_next[site] = max(pacer.site_next.get(site, 0), time.monotonic() + site_gap())
@@ -808,7 +833,7 @@ class Session:
             # the Pacer refused leaves failure unset; a cooling refusal has its line.
             if failure and self.requested != before[0]:
                 ms = self.since_let_through()
-                log_outcome(registrable_domain(url), "session", self.caller, ms, failed_as(failure))
+                log_outcome(registrable_domain(url), self.via, self.caller, ms, failed_as(failure))
             return
         await self.after_load(page, paced=self.requested != before[0])
 
@@ -855,14 +880,7 @@ class Session:
         elif url and not urls.refusal(url):
             jar = jar_path(registrable_domain(url))
             state = jar if os.path.exists(jar) else None
-        making = asyncio.ensure_future(
-            browser.new_context(
-                proxy={"server": "socks5://127.0.0.1:%d" % self.guard.port},
-                service_workers="block",
-                accept_downloads=False,
-                storage_state=state,
-            )
-        )
+        making = asyncio.ensure_future(self.context_in(browser, state))
         try:
             context = await asyncio.shield(making)
         except asyncio.CancelledError:
@@ -874,25 +892,118 @@ class Session:
             # Closed while the browser made it, when there was no context to close.
             await discard(context)
             raise ApiError(410, "the session was closed while it opened; open another")
-        self.context = context
-        self.context.set_default_timeout(ACTION_TIMEOUT_MS)
-        self.context.on("page", self.on_page)
-        self.context.on("requestfailed", self.on_failed)
-        self.context.on("response", self.on_response)
-        await self.context.route("**/*", self.on_route)
-        page = await self.context.new_page()
+        try:
+            await self.adopt(context)
+        except BaseException:
+            # Stopped, or failed, before the context was the session's: nothing else
+            # would ever close it.
+            dropped(context)
+            raise
+        if self.closed:
+            # Closed while its route went on, when the context was not yet the session's
+            # for the close to find.
+            self.context = None
+            await discard(context)
+            raise ApiError(410, "the session was closed while it opened; open another")
+        page = await context.new_page()
         self.on_page(page)
 
+    def context_in(self, browser, state):
+        """A context for this session in browser, behind its Guard, holding state: a
+        storage state, the path of one, or None."""
+        return browser.new_context(
+            proxy={"server": "socks5://127.0.0.1:%d" % self.guard.port},
+            service_workers="block",
+            accept_downloads=False,
+            storage_state=state,
+        )
+
+    async def adopt(self, context):
+        """Make context the session's, with the session's handlers on it. The route goes
+        on first, so the session never holds a context whose requests it does not see."""
+        await context.route("**/*", self.on_route)
+        context.set_default_timeout(ACTION_TIMEOUT_MS)
+        context.on("page", self.on_page)
+        context.on("requestfailed", self.on_failed)
+        context.on("response", self.on_response)
+        self.context = context
+
     def alive(self):
+        """Whether the session's context is in a browser that still runs: the shared
+        headless one, or during a VNC handoff the headed one launched for it on
+        the same driver."""
         try:
-            return (
-                self.context is not None
-                and holder.browser is not None
-                and holder.browser.is_connected()
-                and self.context.browser is holder.browser
-            )
+            if self.context is None or holder.browser is None or not holder.browser.is_connected():
+                return False
+            browser = self.context.browser
+            if browser is holder.browser:
+                return True
+            return browser is not None and browser is self.headed and browser.is_connected()
         except Exception:
             return False
+
+    async def move(self, browser, headed):
+        """Move the session into browser, the shared headless one or, with headed, the one
+        a VNC handoff launched beside it. Returns the address of the tab it was
+        on, or None when that was no http page.
+
+        The session gets a new context there, behind the same Guard, with the
+        same handlers, holding the old one's cookies, local storage and
+        IndexedDB, and one blank tab. Nothing is loaded. The old context is
+        closed, and with it go sessionStorage, the page and what it held, its
+        form's contents, its history and every other tab.
+
+        Until the new context is made the session is where it was, so a move
+        that fails or is stopped before then has changed nothing.
+        """
+        old, page = self.context, self.current
+        if old is None:
+            raise ApiError(410, "the session has no browser to move from; open another")
+        url = page.url if page is not None and not page.is_closed() else ""
+        url = url if url.startswith(("http://", "https://")) else None
+        state = await old.storage_state(indexed_db=True)
+        context = await self.context_in(browser, state)
+        try:
+            await self.adopt(context)
+        except BaseException:
+            # A task of its own, as the old context's is below. A move stopped
+            # here has used its time, and a VNC view's teardown counts none for
+            # this close, which waits on a browser that may not answer.
+            dropped(context)
+            raise
+        # The old tabs are let go of before their context closes, so their
+        # closing is no event of this session's.
+        self.tabs, self.current, self.docs, self.fields, self.last_commit = [], None, {}, [], None
+        self.swept_fields = []
+        self.headed = browser if headed else None
+        try:
+            self.on_page(await context.new_page())
+        finally:
+            # The session has left the old context, so nothing else would ever
+            # close it, or the cookies it holds. A task of its own: a move that
+            # is stopped here cannot wait for it.
+            closing = asyncio.ensure_future(discard(old))
+            discarding.add(closing)
+            closing.add_done_callback(discarding.discard)
+        await asyncio.shield(closing)
+        if not headed and url:
+            self.note(
+                "the session is in the headless browser again, on a blank tab, with the cookies and "
+                "storage it had in the person's hands. Nothing was loaded: navigate to %s to go on "
+                "from where the person finished" % one_line(url)
+            )
+        return url
+
+    async def reload(self, url):
+        """Load url in the current tab as a handoff's own load: the one load a VNC
+        handoff makes, of the page the session was on, once it is in the headed
+        browser. It waits its turn at the Pacer like any other, and its outcome
+        line says via=handoff."""
+        self.via = "handoff"
+        try:
+            await self.goto(self.page(), url)
+        finally:
+            self.via = "session"
 
     def page(self):
         if self.current is None:

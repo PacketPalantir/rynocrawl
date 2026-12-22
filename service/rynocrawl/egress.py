@@ -14,6 +14,7 @@ The table is inet rynocrawl_guard, one output chain, policy drop:
   accept   loopback, and replies on connections already open
   accept   DNS to each nameserver in /etc/resolv.conf that is not loopback
   accept   TCP to SEARXNG_URL's address and port, resolved when the rules load
+  accept   TCP to EXTRACT_URL's address and port, the same way, while it is set
   accept   new TCP to a public address that is not on the deny list
   reject   everything else, counted: TCP with a reset, the rest (all other UDP
            and ICMP, so WebRTC too) with an ICMP administratively-prohibited
@@ -112,8 +113,10 @@ def nameservers(path="/etc/resolv.conf"):
     return found
 
 
-def searxng(url):
-    """(addresses, port) of SEARXNG_URL, resolved now, or ([], 0) when it is unset."""
+def endpoint(setting, url):
+    """(addresses, port) of a setting's URL, resolved now, or ([], 0) when it is unset:
+    SEARXNG_URL, or EXTRACT_URL, the json and summary formats' model."""
+    url = url.strip()
     if not url:
         return [], 0
     try:
@@ -121,19 +124,23 @@ def searxng(url):
         port = parts.port or {"http": 80, "https": 443}[parts.scheme]
         host = parts.hostname or ""
     except (ValueError, KeyError) as exc:
-        raise RulesError("SEARXNG_URL is not an http or https URL with a host") from exc
+        raise RulesError("%s is not an http or https URL with a host" % setting) from exc
     if not host:
-        raise RulesError("SEARXNG_URL is not an http or https URL with a host")
+        raise RulesError("%s is not an http or https URL with a host" % setting)
     try:
         infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
     except OSError as exc:
-        raise RulesError("SEARXNG_URL's host %s does not resolve (%s)" % (host, exc.strerror or exc)) from exc
+        raise RulesError("%s's host %s does not resolve (%s)" % (setting, host, exc.strerror or exc)) from exc
     addrs = []
     for info in infos:
         addr = ipaddress.ip_address(str(info[4][0]).split("%")[0])
         if addr not in addrs:
             addrs.append(addr)
     return addrs, port
+
+
+# The settings whose address and port the rules accept, each with its rule's comment.
+ENDPOINTS = (("SEARXNG_URL", "searxng"), ("EXTRACT_URL", "extract"))
 
 
 # The same cap the Guard puts on the file.
@@ -191,7 +198,7 @@ def rules(env=None, resolv="/etc/resolv.conf"):
     """
     env = os.environ if env is None else env
     denied = deny_networks(env)
-    search, port = searxng(env.get("SEARXNG_URL", ""))
+    allowed = [(comment, *endpoint(setting, env.get(setting, ""))) for setting, comment in ENDPOINTS]
     out = [
         "table inet %s" % TABLE,
         "delete table inet %s" % TABLE,
@@ -218,9 +225,10 @@ def rules(env=None, resolv="/etc/resolv.conf"):
         chain.append(
             '%s daddr %s meta l4proto { tcp, udp } th dport 53 accept comment "nameserver"' % (family, ns)
         )
-    for addr in search:
-        family = "ip" if addr.version == 4 else "ip6"
-        chain.append('%s daddr %s tcp dport %d accept comment "searxng"' % (family, addr, port))
+    for comment, addrs, port in allowed:
+        for addr in addrs:
+            family = "ip" if addr.version == 4 else "ip6"
+            chain.append('%s daddr %s tcp dport %d accept comment "%s"' % (family, addr, port, comment))
     chain += [
         "ct state new meta l4proto tcp ip daddr != @internal4 ip daddr != @deny4 accept",
         "ct state new meta l4proto tcp ip6 daddr %s ip6 daddr != @internal6 ip6 daddr != @deny6 accept"
