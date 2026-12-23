@@ -24,10 +24,10 @@ dev = [
 [tool.uv]
 package = false
 # Semgrep 1.189 pins mcp==1.29.0 and wcmatch~=8.3. Both have advisories, fixed
-# in mcp 1.30.0 and wcmatch 11.2, and no Semgrep release takes either yet. The
+# in mcp 1.30.0 and wcmatch 13.0.0, and no Semgrep release takes either yet. The
 # overrides lift the pins; the gate's Semgrep run proves the tool still works.
 # Drop each once Semgrep's own pin moves past it.
-override-dependencies = ["mcp>=1.30.0,<2", "wcmatch>=11.2,<12"]
+override-dependencies = ["mcp>=1.30.0,<2", "wcmatch>=13.0.0,<14"]
 
 [tool.ruff]
 line-length = 110
