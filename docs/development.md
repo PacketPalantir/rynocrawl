@@ -229,7 +229,11 @@ workflow names them once and the job takes them by YAML alias. A change that
 breaks the arm64 image fails there, on its pull request, before a release tag
 builds it. It is not one of the checks `main` requires.
 
-The `vnc` job has 3 GB of memory, since the VNC view starts a second browser.
+Each part has 3 GB of memory, where `tests/run.sh` gives its container 2 GB.
+The install runs in the part's own container, and its file cache counts
+against the limit.
+
+The `vnc` job has 3 GB too, since the VNC view starts a second browser.
 On Forgejo it runs after the `service` job, because a self-hosted runner's job
 slots share its memory. On GitHub each job has a runner of its own, and it
 runs beside the parts. It fails when `install.sh --vnc on` fails on the base

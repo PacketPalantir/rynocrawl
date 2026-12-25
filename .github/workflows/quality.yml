@@ -738,9 +738,12 @@ jobs:
     container: &service-container
       # service/Dockerfile's FROM; the gate's image check fails if they differ.
       image: python:3.13-slim-bookworm@sha256:f0fa218d5b06f9b9235024fa061cde2cb141f726de52134471053d2d9b5324a3
-      # As tests/run.sh runs the tests. Forgejo's runner drops --shm-size from
-      # a workflow but keeps --tmpfs and --memory.
-      options: --tmpfs /dev/shm:rw,nosuid,nodev,exec,size=1g --memory 2g
+      # As tests/run.sh runs the tests, with 1 GB more memory. The install's
+      # file cache counts against the limit too. At 2 GB it pushed the tests'
+      # own memory out to swap, and reading that back stalled the service's
+      # event loop for 0.3 to 0.9 s, which map_test.py fails on. Forgejo's
+      # runner drops --shm-size from a workflow but keeps --tmpfs and --memory.
+      options: --tmpfs /dev/shm:rw,nosuid,nodev,exec,size=1g --memory 3g
     defaults:
       run:
         shell: bash

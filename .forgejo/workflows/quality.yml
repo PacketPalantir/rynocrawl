@@ -721,9 +721,12 @@ jobs:
     container:
       # service/Dockerfile's FROM; the gate's image check fails if they differ.
       image: python:3.13-slim-bookworm@sha256:f0fa218d5b06f9b9235024fa061cde2cb141f726de52134471053d2d9b5324a3
-      # As tests/run.sh runs the tests. Forgejo's runner drops --shm-size from
-      # a workflow but keeps --tmpfs and --memory.
-      options: --tmpfs /dev/shm:rw,nosuid,nodev,exec,size=1g --memory 2g
+      # As tests/run.sh runs the tests, with 1 GB more memory. The install's
+      # file cache counts against the limit too. At 2 GB it pushed the tests'
+      # own memory out to swap, and reading that back stalled the service's
+      # event loop for 0.3 to 0.9 s, which map_test.py fails on. Forgejo's
+      # runner drops --shm-size from a workflow but keeps --tmpfs and --memory.
+      options: --tmpfs /dev/shm:rw,nosuid,nodev,exec,size=1g --memory 3g
     defaults:
       run:
         shell: bash
@@ -1017,10 +1020,10 @@ jobs:
   # as the service job seals it.
   #
   # The VNC view starts a second browser and wants 900 MB free, so this job has
-  # 3 GB to a service part's 2 GB. It runs after the service job, so a run's
-  # vnc job never runs beside its parts, of which up to three run at once. The
-  # self-hosted runner's three job slots share 8 GB: only three vnc jobs at
-  # once, from three runs, could pass it, and each job's tests peak near 1.8 GB.
+  # 3 GB, as a service part has. It runs after the service job, so a run's vnc
+  # job never runs beside its parts, of which up to three run at once. The
+  # self-hosted runner's three job slots share 8 GB. Three jobs at their limit
+  # would pass it, but each job's tests peak near 1.8 GB, and the rest is cache.
   vnc:
     needs: [changes, service]
     # Skipped unless the service job ran, whatever its result.

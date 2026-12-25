@@ -88,10 +88,10 @@
 +
 -    runs-on: docker
 +    runs-on: ubuntu-24.04
--  # 3 GB to a service part's 2 GB. It runs after the service job, so a run's
--  # vnc job never runs beside its parts, of which up to three run at once. The
--  # self-hosted runner's three job slots share 8 GB: only three vnc jobs at
--  # once, from three runs, could pass it, and each job's tests peak near 1.8 GB.
+-  # 3 GB, as a service part has. It runs after the service job, so a run's vnc
+-  # job never runs beside its parts, of which up to three run at once. The
+-  # self-hosted runner's three job slots share 8 GB. Three jobs at their limit
+-  # would pass it, but each job's tests peak near 1.8 GB, and the rest is cache.
 +  # 3 GB. On GitHub each job has a runner of its own, so it runs beside the
 +  # service job. The Forgejo copy runs it after the service job.
 -    needs: [changes, service]
