@@ -360,6 +360,13 @@ def handoff_fingerprint():
     return _fingerprints["handoff"]
 
 
+def authority_fingerprint():
+    """The fingerprint a handoff's reply carries: that of the authority made here, which a
+    person checks as they add it to a device. None with HANDOFF_TLS_CERT, whose own
+    authority the service does not know, so there is nothing of ours to add."""
+    return None if handoff.HANDOFF_TLS_CERT else handoff_fingerprint()
+
+
 def handoff_context(make=True):
     """The handoff port's TLS, or None with HANDOFF_TLS off. With make, which is the
     start's, it makes the certificate when there is none, or the one there no

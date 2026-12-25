@@ -163,7 +163,7 @@ TOOLS = [
         "description": (
             "Open a browser session on rynocrawl: Firefox (Camoufox) with the same identity and "
             "exit as its scrapes, which can click, type and scroll. Use it "
-            "only for a page that has to be interacted with; a page that only has to be read is "
+            "only for a page that has to be interacted with; a page that only has to be read "
             "costs less without a browser session. Each conversation holds its own session, and this "
             "client's token may have a few open at once (3 by default). An account is open in one "
             "of them at a time. A session closes when idle or after a time in all, which the service "
@@ -367,8 +367,9 @@ TOOLS = [
             "the user asked to do themselves. The reply holds a link. Give it to the user, then "
             "call browser_handoff_wait. The session refuses your actions until the person hands it "
             "back. view live shows the session's own tab. view vnc, where the service offers it, "
-            "is a whole browser, for a puzzle that needs real mouse movement. cancel=true ends the "
-            "handoff and takes the session back."
+            "is a whole browser, for a puzzle that needs real mouse movement. Use it for a bot "
+            "wall's challenge too: the live view may not reach its checkbox. "
+            "cancel=true ends the handoff and takes the session back."
         ),
         "params": [
             P(
@@ -402,6 +403,14 @@ TOOLS = [
 ]
 BY_NAME = {t["name"]: t for t in TOOLS}
 
+# What scrape's description says besides, when the handoff tools are offered.
+SCRAPE_WITH_HANDOFF = (
+    " For a page you expect to show a bot wall or to need a sign-in, start with browser_open "
+    "instead: a person can finish it through browser_handoff. A scrape that meets a wall sets off "
+    "the site's cooldown. A session may then load the site once, and has to ask for the handoff "
+    "soon after, as its notes say."
+)
+
 
 def offered():
     """The tools this profile offers: all of them, or the browser's alone without secrets.
@@ -410,7 +419,7 @@ def offered():
     refuses a secret, on a host with no vault access. The full client offers
     browser_type_secret only when it has a vault to read, and search only when the
     service's GET / did not say it has none (read_service). Either offers the handoff
-    tools only when handoff_on().
+    tools only when handoff_on(), and scrape then says when to start with a session.
     """
     if PROFILE["browser_only"]:
         tools = [t for t in TOOLS if t["name"].startswith("browser_") and t["name"] != "browser_type_secret"]
@@ -421,7 +430,12 @@ def offered():
         elif not SECRET_VAULT:
             tools = [t for t in tools if t["name"] != "browser_type_secret"]
     if handoff_on():
-        return tools
+        if not SESSION_API:
+            return tools
+        return [
+            {**t, "description": t["description"] + SCRAPE_WITH_HANDOFF} if t["name"] == "scrape" else t
+            for t in tools
+        ]
     return [t for t in tools if t["name"] not in HANDOFF_TOOLS]
 
 

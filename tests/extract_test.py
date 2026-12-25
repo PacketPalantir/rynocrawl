@@ -867,6 +867,37 @@ async def t_ref(http, fx, model):
         b = await scrape(http, site("/plain"), 400, formats=[json_format(schema=bad)])
         issues = b.get("details") or []
         expect(issues and "points outside it" in issues[0]["message"], "a $ref in %s: %s" % (bad, b))
+    # One that points at nothing inside the schema is refused before the model is called.
+    for ref, name in (("#/$defs/gone", "a"), ("#gone", "a"), ("#/gone", "default"), ("#/gone", "enum")):
+        lost = {"type": "object", "properties": {name: {"$ref": ref}}}
+        b = await scrape(http, site("/plain"), 400, formats=[json_format(schema=lost)])
+        issues = b.get("details") or []
+        expect(issues and "points at nothing" in issues[0]["message"], "a $ref to %s: %s" % (ref, b))
+    # An id in example data is no $id, and turns the check off for nothing else.
+    for data in ({"examples": [{"id": "123"}]}, {"default": {"id": "x"}}, {"const": {"$id": "y"}}):
+        lost = {"type": "object", "properties": {"a": {"$ref": "#/$defs/gone"}, "b": data}}
+        b = await scrape(http, site("/plain"), 400, formats=[json_format(schema=lost)])
+        issues = b.get("details") or []
+        expect(issues and "points at nothing" in issues[0]["message"], "beside %s: %s" % (data, b))
+    for good in (
+        # A $ref in example data, which no validator follows.
+        {"type": "object", "examples": [{"a": {"$ref": "#/components/schemas/Pet"}}]},
+        {"properties": {"a": {"enum": [{"$ref": "#/gone"}], "default": {"$ref": "#gone"}}}},
+        {"$defs": {"x": {"$anchor": "here"}}, "properties": {"a": {"$ref": "#here"}, "b": {"$ref": "#"}}},
+        {"$id": "https://a.test/s", "$defs": {"x": {}}, "properties": {"a": {"$ref": "#/$defs/x"}}},
+        # Good against the $id beside it, and not against the root.
+        {
+            "properties": {
+                "a": {"$id": "https://a.test/in", "$defs": {"x": {}}, "items": {"$ref": "#/$defs/x"}}
+            }
+        },
+        {
+            "$schema": "http://json-schema.org/draft-07/schema#",
+            "definitions": {"a/b": {}},
+            "items": {"$ref": "#/definitions/a~1b"},
+        },
+    ):
+        expect(replies.schema_problem(good) is None, "%s: %s" % (good, replies.schema_problem(good)))
     loopback = "http://127.0.0.1:%d/schema.json" % fx.port
     for schema in (
         {"type": "object", "properties": {"a": {"$ref": loopback}}},

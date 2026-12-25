@@ -2856,6 +2856,15 @@ class Handoff(Browser):
                 self.assertEqual(
                     "browser_handoff gives the user a link" in client.instructions.instructions(), offered
                 )
+                # Where scrape is offered beside the handoff, both texts say when to start
+                # with a session. The tool's own entry is left as it was.
+                starts = offered and not browser_only
+                self.assertEqual("Start with browser_open" in client.instructions.instructions(), starts)
+                scrape = [t["description"] for t in client.tools.offered() if t["name"] == "scrape"]
+                self.assertEqual(
+                    [starts] if not browser_only else [], ["start with browser_open" in d for d in scrape]
+                )
+                self.assertNotIn("browser_open", client.tools.BY_NAME["scrape"]["description"])
                 if not offered:
                     replies: list[dict] = []
                     call = {"name": "browser_handoff", "arguments": {"reason": REASON}}
@@ -3192,6 +3201,18 @@ class BrowserOnly(unittest.TestCase):
         text, err = first.call("browser_close", {})
         self.assertIn("Session sid-1 closed", text)
         self.assertEqual(self.fake.sessions.open, {})
+
+    def test_a_rotated_token_file_is_read_with_no_401(self):
+        c = self.conversation()
+        text, err = c.call("browser_open", {"url": PUBLIC})
+        self.assertFalse(err, text)
+        # The fake knows a session by its token. The service knows it by the caller's name.
+        self.fake.routes[("POST", "/session/snapshot")] = (200, STATE)
+        rotated = "cd" * 32
+        Path(self.token_file).write_text(rotated + "\n")
+        text, err = c.call("browser_snapshot", {})
+        self.assertFalse(err, text)
+        self.assertEqual(self.fake.auth, [f"Bearer {TOKEN}", f"Bearer {rotated}"])
 
     def test_a_missing_or_malformed_token_file(self):
         for content in (None, "not-a-token\n"):

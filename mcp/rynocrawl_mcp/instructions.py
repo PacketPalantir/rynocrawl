@@ -38,6 +38,10 @@ HANDOFF_RULE = (
     "When a page needs a person, such as a challenge you cannot pass, or the user asks to do a "
     "step themselves, browser_handoff gives the user a link to finish it in their own browser. "
 )
+START_RULE = (
+    "Start with browser_open, and leave scrape out, for a page you expect to show a bot wall or to "
+    "need a sign-in. "
+)
 SESSION_RULE = (
     "The browser_* tools drive the same browser, with the same identity and exit, for a page "
     "that has to be clicked, typed into or scrolled: open a session, act on the refs in its "
@@ -73,4 +77,6 @@ def instructions():
     if PROFILE["browser_only"]:
         return BROWSER_INSTRUCTIONS + (" " + handoff.strip() if handoff else "")
     web = web_instructions(offers_search())
+    if handoff_on():
+        handoff += START_RULE
     return web + SESSION_RULE + handoff + REFUSED_RULE if SESSION_API else web + REFUSED_RULE

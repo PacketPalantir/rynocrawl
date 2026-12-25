@@ -450,7 +450,7 @@ async def t_bound(http, fx):
     # A navigation that cannot have its turn in SESSION_QUEUE_MS is refused and noted.
     real_turn, real_queue = session.Session.turn, session.SESSION_QUEUE_MS
 
-    async def slow_turn(self, url):
+    async def slow_turn(self, url, load=(None, 0)):
         await asyncio.sleep(20)
 
     session.Session.turn = slow_turn  # type: ignore[method-assign]

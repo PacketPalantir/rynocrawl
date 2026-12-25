@@ -20,6 +20,7 @@ from camoufox.pkgman import INSTALL_DIR
 from camoufox.utils import resolve_verstr
 from playwright.async_api import Playwright
 
+from . import probe
 from .base import DATA_DIR, flag, log, log_line, whole, write_json
 
 if TYPE_CHECKING:
@@ -31,6 +32,22 @@ MAX_PAGES = whole("MAX_CONCURRENT_PAGES", 3, 1, 100)
 
 # Loads before the browser is relaunched; 0 never relaunches an aged one.
 RECYCLE_AFTER = whole("RECYCLE_AFTER", 200, 0)
+
+
+# Whether a browser that runs and loads nothing is relaunched. The sign of one is
+# loads that time out on STUCK_SITES different sites with none that ended any
+# other way between them. One site that never answers is not enough, however
+# often it is loaded. An exit that is down looks the same, so the browser is
+# then asked for a page of the service's own (probe.loads), and only one that
+# fails that within PROBE_S is relaunched.
+RELAUNCH_STUCK = flag("RELAUNCH_STUCK", False)
+STUCK_SITES = 3
+PROBE_S = 10
+
+
+# Seconds a load must have had for its timeout to count toward that. A caller's
+# short timeout says nothing of the browser.
+STUCK_LOAD_S = 10
 
 
 # Seconds the browser has to launch. A launch still going then is killed, and
@@ -330,6 +347,20 @@ HEADED_PROTOCOLS = {
 }
 
 
+# A page that asks to be isolated (Cross-Origin-Opener-Policy with
+# Cross-Origin-Embedder-Policy) has Firefox put another site's frame in a
+# process of its own, where this Camoufox's Playwright cannot follow it. A bot
+# wall's challenge asks for that, and its checkbox is in such a frame. The
+# secret sweep cannot read the frame, so it fails, and every click it guards
+# is dropped: a person could not click anything on the page. With this pref off
+# the frame stays where the sweep reads it.
+#
+# A page that asks can tell: crossOriginIsolated is false, and it has no
+# SharedArrayBuffer. So it is off here alone, where a person needs to click,
+# and the headless browser isolates as a stock Firefox does.
+HEADED_ISOLATION = {"browser.tabs.remote.useCrossOriginOpenerPolicy": False}
+
+
 def headed_options(display, guard_port, xauthority=None):
     """The launch options of a VNC handoff's headed browser, on the X display display:
     the ones the headless browser was last launched with, so a page reads the
@@ -342,7 +373,13 @@ def headed_options(display, guard_port, xauthority=None):
     alone. A window the browser opens for itself is in no context, and would
     load straight from the container. The browser-wide proxy is what covers it."""
     opts = holder.options or launch_options()
-    prefs = {**opts["firefox_user_prefs"], **HEADED_COLOURS, **HEADED_WINDOWS, **HEADED_PROTOCOLS}
+    prefs = {
+        **opts["firefox_user_prefs"],
+        **HEADED_COLOURS,
+        **HEADED_WINDOWS,
+        **HEADED_PROTOCOLS,
+        **HEADED_ISOLATION,
+    }
     headed = {
         **opts,
         "headless": False,
@@ -489,7 +526,9 @@ class BrowserHolder:
 
     The age check runs when a load starts (begin), when one ends (end) and when
     a session closes (session_closed), and relaunches only while no load and no
-    session has a page open.
+    session has a page open. With RELAUNCH_STUCK on, a browser whose loads all
+    time out is checked (load_timed_out), and relaunched the same way if it is
+    the browser that does not load.
 
     A relaunch is a task of its own, so a caller that stops waiting for it,
     its request out of time or its client gone, leaves it running for the next
@@ -502,7 +541,9 @@ class BrowserHolder:
         self.browser = None
         self.served = 0
         self.active = 0
-        self.spoiled = False  # a page would not close: relaunch at the first chance
+        self.spoiled = False  # a page would not close, or none loads: relaunch at the first chance
+        self.timed_out: set[str] = set()  # the sites whose loads timed out since one last ended otherwise
+        self.checking: asyncio.Task | None = None  # the check of a browser that may be stuck
         self.recycling: asyncio.Task | None = None
         self.starting: asyncio.Task | None = None  # the relaunch under way
         self.lock = asyncio.Lock()
@@ -512,6 +553,42 @@ class BrowserHolder:
         """Whether the browser is due a relaunch and nothing has a page open in it."""
         aged = RECYCLE_AFTER > 0 and self.served >= RECYCLE_AFTER
         return (self.spoiled or aged) and self.active == 0 and not sessions
+
+    def load_timed_out(self, site, seconds):
+        """A load of site ran out of time after that many seconds. The one that makes
+        STUCK_SITES of them in a row starts a check of the browser."""
+        if not RELAUNCH_STUCK or seconds < STUCK_LOAD_S:
+            return
+        self.timed_out.add(site)
+        if len(self.timed_out) >= STUCK_SITES and (self.checking is None or self.checking.done()):
+            self.timed_out.clear()
+            self.checking = asyncio.create_task(self._check(self.browser))
+
+    async def _check(self, browser):
+        """Have browser relaunched if it does not load a page of the service's own. One
+        that does is left alone, and the next check needs STUCK_SITES more."""
+        works = browser is not None and await probe.loads(browser, PROBE_S)
+        if self.browser is not browser:
+            return  # relaunched meanwhile, for another reason
+        if works:
+            log.warning(
+                "loads of %d sites in a row timed out, and the browser works: "
+                "the sites are slow, or the exit is down",
+                STUCK_SITES,
+            )
+            return
+        log.warning(
+            "loads of %d sites in a row timed out, and the browser loads nothing; "
+            "it is relaunched once no load and no session is using it",
+            STUCK_SITES,
+        )
+        self.spoiled = True
+        self._retire()
+
+    def load_answered(self):
+        """A load ended any other way, a failure the browser named included: the browser
+        is not stuck."""
+        self.timed_out.clear()
 
     async def _ready(self):
         """Called holding the lock: the browser, launched or relaunched if need be.
@@ -550,6 +627,7 @@ class BrowserHolder:
         self.manager, self.browser, self.options = manager, browser, options
         self.served = 0
         self.spoiled = False
+        self.timed_out.clear()
         log.info("browser launched (identity=%s version=%s sha256=%s)", IDENTITY, *browser_build())
         return browser
 
@@ -627,8 +705,9 @@ class BrowserHolder:
                 await bounded(manager.__aexit__(None, None, None), manager, CLOSE_S, "close")
 
     async def close(self):
-        if self.recycling is not None:
-            self.recycling.cancel()
+        for task in (self.recycling, self.checking):
+            if task is not None:
+                task.cancel()
         async with self.lock:
             if self.starting is not None:
                 # A relaunch nobody waited out. It ends within its own bounds.

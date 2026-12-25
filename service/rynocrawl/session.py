@@ -14,10 +14,10 @@ from typing import Any
 from urllib.parse import urlsplit
 
 from . import handoff, session_scan, urls
-from .base import ApiError, DATA_DIR, first_line, log, log_line, registrable_domain, span, whole
+from .base import ApiError, DATA_DIR, at_pace, first_line, log, log_line, registrable_domain, span, whole
 from .browser import holder, jar_path
 from .pacing import BLOCK_COOLDOWN_S, MAX_QUEUE_MS, Cooling, Refused, named, pacer, site_gap
-from .loading import CHALLENGE_WAIT_MS, SETTLE_MS, challenged, title_of, wait_out
+from .loading import CHALLENGE_WAIT_MS, SETTLE_MS, challenged, finishable, title_of, wait_out
 from .outcomes import failed_as, log_outcome, token, wall_of
 from .engines import refusal as results_refusal
 from .guard import Guard, literal_refusal
@@ -125,15 +125,15 @@ def one_line(text):
 # What a browse-only session may still send something other than a GET to: a bot
 # wall's challenge answer, which acts on no site. host matches the host and its
 # subdomains, * the site of the page that sends it; /path is a prefix. Others
-# (Akamai posts to an obfuscated first-party path) are added as a browse session
-# is found stuck.
+# (some walls post to an obfuscated path on the site itself) are added as a
+# browse session is found stuck.
 #
 # The rule reads the request as the page sent it. A 307 or 308 answer sends the
 # same method and body on to wherever it names, and no route handler is asked
 # about a redirect, so a site can pass its own challenge answer on to another.
 CHALLENGE_POSTS = (
-    "*/cdn-cgi/challenge-platform/",  # Cloudflare, under the page's own site
-    "challenges.cloudflare.com",  # Turnstile
+    "*/cdn-cgi/challenge-platform/",
+    "challenges.cloudflare.com",
     "captcha-delivery.com",
     "datadome.co",
     "hcaptcha.com",
@@ -209,6 +209,15 @@ class Halted(Exception):
     """The navigation's action was stopped while it waited for its turn."""
 
 
+def tab_of(request):
+    """The tab a main-frame navigation loads in, or None for a new tab's first request,
+    whose frame Playwright cannot name."""
+    try:
+        return request.frame.page
+    except Exception:
+        return None
+
+
 class Session:
     """One caller's browser context, its tabs, its Guard and what happened since the last reply."""
 
@@ -259,6 +268,10 @@ class Session:
         # A handoff ended with its fields unread: nothing of the session's pages
         # is sent back until a sweep succeeds (handoff.sweep).
         self.unswept = False
+        # The cooling sites claimed by loads not yet judged (load_over): each with the
+        # tab that loads it, None for one not known yet, and the count of requests
+        # it was made at.
+        self.claims: dict[str, tuple[Any, int]] = {}
         self.clipboard = ""  # what this session copied (clipboard.py); memory only, gone at close
         self.closing = set()  # tasks closing a tab over the limit, held until done
         self.flagged = None  # the last injection report logged, so a reread logs once
@@ -660,9 +673,10 @@ class Session:
         """Wait for a main-frame navigation's turn at the Pacer. False when it gets none,
         with the request aborted: the site was busy, cooling or rate limited, or the
         navigation's action was stopped meanwhile."""
+        load = (tab_of(request), self.requested)
         try:
             # The Pacer refuses at SESSION_QUEUE_MS itself; this is the backstop.
-            await asyncio.wait_for(self.turn(request.url), SESSION_QUEUE_MS / 1000 + 2)
+            await asyncio.wait_for(self.turn(request.url, load), SESSION_QUEUE_MS / 1000 + 2)
         except TimeoutError:
             site = registrable_domain(request.url)
             log_outcome(site, self.via, self.caller, SESSION_QUEUE_MS, "busy")
@@ -686,14 +700,16 @@ class Session:
             return False
         return True
 
-    async def turn(self, url):
+    async def turn(self, url, load=(None, 0)):
         """A main-frame navigation waits its turn through the same Pacer as a scrape.
+        load is its tab and its place in the count of requests: see claims.
 
         The site's lock is held for the wait alone: the page loads after it. A
         refusal's outcome line is written here, but for a cooling site's, which
         on_route writes.
 
-        A navigation whose action was stopped while it waited is never sent. It
+        A navigation whose action was stopped, or whose session closed, while it
+        waited is never sent. It
         gives back what its turn took, as an API load that was never made does,
         and raises Halted: no load is counted or logged.
         """
@@ -704,10 +720,12 @@ class Session:
         deadline = time.monotonic() + SESSION_QUEUE_MS / 1000
         self.waiting += 1
         try:
-            async with pacer.hold(site, deadline, self.id) as took:
-                if self.halts != halts:
+            async with pacer.hold(site, deadline, self.id, self.may_claim()) as took:
+                if self.halts != halts or self.closed:
                     pacer.refund(took)
                     raise Halted
+                if took.cooled is not None:
+                    self.claims[site] = load
         except Refused as exc:
             if exc.kind != "cooling":
                 log_outcome(site, self.via, self.caller, 0, exc.kind)
@@ -719,6 +737,9 @@ class Session:
         log.info("session %s loads %s", self.tag, token(urlsplit(url).hostname))
 
     def mark(self):
+        """Where the counts stand as an action begins. A claim a page's own load took since
+        the last one, with no action to judge it, is given up here."""
+        self.load_over()
         return (self.requested, self.commits, self.stopped, self.failed, self.answered, self.refused)
 
     def moved(self, before):
@@ -736,13 +757,32 @@ class Session:
         # a 204 or a download, which never will.
         return self.answered == before[4] or time.monotonic() - self.answered_at < 3
 
+    def load_over(self):
+        """The action that loaded is over. A cooling site it claimed whose load was not
+        judged, because it failed or never committed, is given up (Pacer.spend)."""
+        for site in self.claims:
+            pacer.spend(site, self.id)
+        self.claims.clear()
+
+    def claimed_by(self, page, since):
+        """The cooling sites claimed by the loads page has made since the count of requests
+        was since: by the action now being judged, on the way to where it ended."""
+        return {s for s, (tab, asked) in self.claims.items() if asked > since and tab in (None, page)}
+
     async def settle(self, page, before):
         """After an action: if it started a navigation, wait for its turn and its load."""
+        try:
+            await self.settled(page, before)
+        finally:
+            self.load_over()
+
+    async def settled(self, page, before):
+        """settle()'s wait."""
         until = time.monotonic() + 0.6
         while time.monotonic() < until and not self.moved(before):
             await asyncio.sleep(0.05)
         if not self.moved(before):
-            await page.wait_for_timeout(random.randint(250, 600))
+            await page.wait_for_timeout(round(at_pace(random.randint(250, 600))))
             return
         deadline = time.monotonic() + self.left(GOTO_TIMEOUT_MS / 1000)
         while time.monotonic() < deadline and self.pending(before):
@@ -755,20 +795,40 @@ class Session:
             await target.wait_for_load_state("load", timeout=wait * 1000)
         except Exception:
             self.note("the page had not finished loading after %ds" % wait)
-        await self.after_load(target, paced=self.requested != before[0])
+        await self.after_load(target, before)
 
-    async def after_load(self, page, paced=True):
-        """Wait out a challenge like a scrape does, then let the page settle. A paced
-        load, one that went to the site, logs its outcome line.
+    def may_hand_off(self):
+        """Whether this session could ask for a handoff now, which is what a site's grace
+        is for: the service has a HANDOFF_PORT, the token is in HANDOFF_CALLERS, and
+        the session has handoffs left."""
+        allowed = handoff.HANDOFF_PORT and self.caller in handoff.HANDOFF_CALLERS
+        return bool(allowed) and handoff.handoffs_left(self) > 0
+
+    def may_claim(self):
+        """Whether a load of this session's may take a cooling site's one grace
+        (Pacer.claim): it could ask for a handoff, and no person holds one. A
+        person's own loads settle no claim, so one would end under them."""
+        return self.handoff() is None and self.may_hand_off()
+
+    async def after_load(self, page, before):
+        """Wait out a challenge like a scrape does, then let the page settle. before is the
+        mark() its action began at. A paced load, one that went to the site since,
+        logs its outcome line.
 
         A page still walled starts the site's rest. When this session's token may
         open a handoff (HANDOFF_CALLERS), the site is first held for this session
         through the Pacer's grace, so a person can finish the page, and the rest
         starts when the grace ends. A paced load with no wall within that grace
         frees the site at once. A wall it shows again inside the same window gets
-        no second grace and starts the rest (Pacer.graced)."""
+        no second grace and starts the rest (Pacer.graced). A page that is no wall a
+        person could finish, a plain 429 or 503, starts the rest too.
+
+        Such a session may also load a site already cooling, once, to hand it to a
+        person (Pacer.claim). When that load meets the wall, the site loads
+        nothing more for it until it asks for the handoff."""
         if page.is_closed() or not page.url.startswith("http"):
             return
+        paced = self.requested != before[0]
         try:
             waited = wait_out(page, lambda: self.docs.get(page), human=True)
             began = await asyncio.wait_for(waited, self.left(WAIT_OUT_S))
@@ -777,7 +837,8 @@ class Session:
             self.note("the page was still settling when the action's time ran out")
         site = registrable_domain(page.url)
         doc = self.docs.get(page)
-        blocked = challenged(doc, await title_of(page))
+        title = await title_of(page)
+        blocked = challenged(doc, title)
         if paced:
             seen = {
                 "blocked": blocked,
@@ -786,9 +847,10 @@ class Session:
                 "wall": await wall_of(page, doc),
             }
             log_outcome(site, self.via, self.caller, self.since_let_through(), seen)
-        # A grace is for a handoff, which a service without HANDOFF_PORT cannot give.
-        offered = handoff.HANDOFF_PORT and self.caller in handoff.HANDOFF_CALLERS
-        if blocked and offered and pacer.grace(site, self.id):
+        # A person who holds the session has its handoff, its last one included.
+        person = self.handoff() is not None and pacer.held_left(site, self.id) > 0
+        person = person or (self.may_hand_off() and finishable(doc, title))
+        if blocked and person and pacer.grace(site, self.id):
             self.note(
                 "%s still reads as blocked (status %s). A handoff can let a person finish it: the "
                 "service holds the site for this session for %s, then leaves it alone for %s unless "
@@ -801,13 +863,20 @@ class Session:
                 )
             )
         elif blocked:
+            pacer.spend(site, self.id)  # a claimed site's rest starts now, held for no one
             pacer.block(site)
             self.note(
                 "%s still reads as blocked (status %s); the service leaves it alone "
                 "for %s" % (site, doc.status if doc else "?", span(BLOCK_COOLDOWN_S))
             )
-        elif paced and pacer.clear_grace(site, self.id):
-            self.note("%s loaded with no wall; the service no longer holds it for this session" % site)
+        elif paced:
+            # A claimed site that sent the load on to this one, its sign-in's say,
+            # showed no wall either.
+            for free in sorted({site} | self.claimed_by(page, before[0])):
+                if pacer.clear_grace(free, self.id):
+                    self.note(
+                        "%s loaded with no wall; the service no longer holds it for this session" % free
+                    )
         if paced:
             # The gap runs from the end of a load, as it does for scrapes.
             pacer.site_next[site] = max(pacer.site_next.get(site, 0), time.monotonic() + site_gap())
@@ -819,6 +888,13 @@ class Session:
         if why:
             self.refuse(why)
             return
+        try:
+            await self.gone_to(page, url)
+        finally:
+            self.load_over()
+
+    async def gone_to(self, page, url):
+        """goto()'s navigation, its load judged by after_load()."""
         before = self.mark()
         failure = None
         try:
@@ -835,7 +911,7 @@ class Session:
                 ms = self.since_let_through()
                 log_outcome(registrable_domain(url), self.via, self.caller, ms, failed_as(failure))
             return
-        await self.after_load(page, paced=self.requested != before[0])
+        await self.after_load(page, before)
 
     async def halt(self):
         """Stop every tab's loading, as a person presses Stop: a navigation that has not

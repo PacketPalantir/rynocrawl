@@ -91,7 +91,7 @@ give:
 ```yaml
 services:
   rynocrawl:
-    image: ghcr.io/packetpalantir/rynocrawl:0.3.0@sha256:<digest from the release notes>
+    image: ghcr.io/packetpalantir/rynocrawl:0.3.1@sha256:<digest from the release notes>
     init: true
     restart: unless-stopped
     shm_size: 1g
@@ -202,6 +202,26 @@ checks the printed rules, but `nft` needs `NET_ADMIN` even to check.
 none and the service does not check for them. Started as root, the entrypoint
 still drops to uid 10001, so it still needs `SETUID`, `SETGID` and `SETPCAP`.
 Started with `--user 10001`, it needs no capabilities.
+
+### The browser's own requests
+
+Firefox fetches its media plugins by itself, 20 to 50 seconds after a browser
+starts on a new profile. Camoufox leaves this on, and so does rynocrawl. The
+requests go straight from the browser to public hosts. Only the egress rules
+see them, so `SESSION_DENY_DOMAINS` does not stop them. In a VNC handoff's
+browser they go through the Guard:
+
+| Host | For |
+|---|---|
+| `aus5.mozilla.org` | Firefox's list of plugin versions |
+| `ciscobinary.openh264.org` | Cisco's OpenH264, about 590 kB |
+| `update.googleapis.com` | A lookup of Google's Widevine. The plugin is not downloaded, because encrypted media is off |
+
+With OpenH264 there, the headless browser lists H264 among its video codecs, as
+a stock Firefox does. H264 calls carry no video. The plugin lands in the
+profile under `/tmp`. Docker mounts a tmpfs with `noexec` unless told
+otherwise, which keeps Firefox from loading it. A network that blocks these
+hosts costs only the entry in the codec list.
 
 ### When the entrypoint stops
 
@@ -514,6 +534,7 @@ instruction. Otherwise it says "the site".
 | `SETTLE_MS` | `3000` | 0 to 3600000 | Longest wait for the network to go quiet after a page loads. `0` skips it |
 | `MAX_CONCURRENT_PAGES` | `3` | 1 to 100 | API pages open at once |
 | `RECYCLE_AFTER` | `200` | 0 or more | Pages loaded before the browser restarts. `0` never restarts it for age |
+| `RELAUNCH_STUCK` | `false` | `true`, `false`, `1`, `0`, `yes`, `no`, `on`, `off` | `true` restarts a browser that runs and loads nothing |
 | `LAUNCH_S` | `60` | 5 to 3600 | Seconds the browser has to launch |
 | `BLOCK_IMAGES` | `false` | `true`, `false`, `1`, `0`, `yes`, `no`, `on`, `off` | `true` skips downloading images |
 
@@ -605,6 +626,16 @@ browser that does not close within 10 seconds is killed too, and the log says
 `the browser would not close within 10s, and N of its processes were killed`.
 A page that does not close within 10 seconds is left open, and the browser is
 relaunched once no load and no session is using it.
+
+A browser can keep running and stop loading pages, so that every load times
+out until it is restarted. With `RELAUNCH_STUCK` on, the service checks the
+browser when API loads of three different sites have timed out with no other
+result between them. A load counts once it has had 10 seconds. The check has
+the browser load a page the service answers itself, so nothing leaves the
+container. If that page does not load within 10 seconds, the browser is
+relaunched once no load and no session is using it. If it loads, the browser
+stays, and the log says `the sites are slow, or the exit is down`. One site
+that never answers starts no check, however often it is loaded.
 
 ## Page size and time limits
 
@@ -793,7 +824,9 @@ under 30 days are left on either certificate. Each device then trusts the new
 one.
 
 `HANDOFF_TLS_CERT` and `HANDOFF_TLS_KEY` take a certificate and key of your
-own, both or neither. The service exits at start when it cannot read one.
+own, both or neither. The service exits at start when it cannot read one. Each
+device must already trust the authority that signed it. The handoff's reply
+then carries no fingerprint.
 
 `HANDOFF_TLS=off` is for a TLS proxy on the same host. The port then speaks
 plain HTTP, `HANDOFF_URL` is the proxy's https address, and `HANDOFF_SOURCES`
@@ -806,11 +839,31 @@ When a site walls a session whose token is in `HANDOFF_CALLERS`, on a service
 with `HANDOFF_PORT` set, the Pacer holds the site for that session alone for
 `HANDOFF_GRACE_S`. Every other load
 of the site is refused as cooling meanwhile. A handoff asked for in that time
-holds the site until it ends. A handoff that leaves the page clear of the wall
+holds the site until it ends. One asked for later, with the wall still on the
+page, holds the site too, unless it is held for another session by then. A
+handoff that leaves the page clear of the wall
 frees the site with no cooldown. Any other end starts the site's
 `BLOCK_COOLDOWN_S`. After a grace, the site gets no other until the
 cooldown that was to follow it has passed, served or not. A wall in that time
-starts the cooldown at once.
+starts the cooldown at once. So does a 429 or a 503 that does not say it is a
+challenge, since a person cannot get past a rate limit or a site that is down.
+
+Such a session can also take the grace late, on a site that is cooling after
+another load's wall, such as a scrape's. The site must not have had its grace
+in that time.
+
+1. The session gets one load of the site, from any action. A load a person
+   makes during a handoff does not count, and is refused.
+2. When that load meets the wall, the Pacer holds the site for the session for
+   `HANDOFF_GRACE_S` from then. The session loads nothing more of the site
+   until it asks for a handoff. With no handoff, a full `BLOCK_COOLDOWN_S`
+   starts at the end of the grace.
+3. When that load fails, the site is held for no one, and the cooldown it was
+   in goes on.
+4. When that load meets no wall, the site is freed with no cooldown. A load the
+   site sends on to another site counts as one.
+
+`HANDOFF_GRACE_S=0` turns this off too.
 
 ### The -vnc image
 

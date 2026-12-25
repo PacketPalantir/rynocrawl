@@ -14,9 +14,10 @@
 #          the repository.
 #   push   loads both saved images. A version tag that already names an
 #          index of two other images, a finished release's, stops it there.
-#          It pushes each image in turn under the version tag. It reads back
-#          each image's manifest and checks, by config digest, that it is the
-#          image tested. It then points
+#          It pushes each image in turn under the version tag, and tries a
+#          failed push again, five times in all. It reads back each image's
+#          manifest and checks, by config digest, that it is the image
+#          tested. It then points
 #          ghcr.io/packetpalantir/rynocrawl:<version> at an image index of the
 #          two manifests, and checks the index. Its token can write packages.
 #   sign   signs the index and each image in it with cosign, keyless. It
@@ -258,7 +259,8 @@ jobs:
   push:
     needs: build
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    # A push of one image takes up to 3 minutes, and each image can take five.
+    timeout-minutes: 60
     permissions:
       packages: write
     defaults:
@@ -303,9 +305,14 @@ jobs:
             rm -f "$RUNNER_TEMP/image/rynocrawl-image-${arch}.tar.gz"
           done
 
-      # First, the step reads what the version tag names. Re-running every job
-      # of a release that passed builds new images. This check stops them
-      # before the push.
+      # Before each push, the step reads what the version tag names.
+      # Re-running every job of a release that passed builds new images. This
+      # check stops them before the first push.
+      #
+      # A docker push to GHCR can end part way with `unknown blob`, as three
+      # did for 0.3.0. The cause is not known. A failed push is tried again
+      # here, on the same Docker, which records the layers it has sent. A
+      # re-run of the job starts on a new runner, with no such record.
       #
       # Each image is pushed under the version tag in turn. The tag then names
       # the image's manifest, or with the containerd image store an index that
@@ -353,42 +360,59 @@ jobs:
             [[ "${tested[$arch]}" =~ ^sha256:[0-9a-f]{64}$ ]] \
               || { echo "the ${arch} build job saved the config '${tested[$arch]}'"; exit 1; }
           done
-          # What the version tag names before the first push. A tag the
-          # registry does not have yet is a first push. A tag on one image is
-          # left by a push job that stopped part way. A tag on an index of two
-          # images is a finished release's. It is pushed again only with the
-          # same two images. Anything else, or an error from the registry,
-          # pushes nothing.
-          if top="$(digest_of "${IMAGE}:${VERSION}" 2> "$RUNNER_TEMP/tag.err")"; then
-            held="$(docker buildx imagetools inspect --raw "${IMAGE}@${top}" \
-              | python3 -I -c 'import json, sys; print(len(json.load(sys.stdin).get("manifests", [])))')"
-            case "$held" in
-              0|1) echo "${IMAGE}:${VERSION} names one image, ${top}, which this push replaces" ;;
-              2)
-                for arch in amd64 arm64; do
-                  digest="$(platform_manifest "${IMAGE}@${top}" "$top" "$arch")"
-                  config=""
-                  if [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then config="$(config_of "${IMAGE}@${digest}")"; fi
-                  [[ "$config" == "${tested[$arch]}" ]] || {
-                    echo "${IMAGE}:${VERSION} names ${top}, a finished release's index, whose linux/${arch} image has config '${config}'."
-                    echo "The ${arch} build job tested ${tested[$arch]}. Nothing is pushed."
-                    exit 1
-                  }
-                done
-                echo "${IMAGE}:${VERSION} names ${top}, an index of the images tested" ;;
-              *) echo "${IMAGE}:${VERSION} names ${top}, which holds ${held} manifests. Nothing is pushed."; exit 1 ;;
-            esac
-          elif grep -qF "${IMAGE}:${VERSION}: not found" "$RUNNER_TEMP/tag.err"; then
-            echo "${IMAGE}:${VERSION} is not in the registry yet"
-          else
-            cat "$RUNNER_TEMP/tag.err"
-            echo "The registry did not say what ${IMAGE}:${VERSION} names. Nothing is pushed."
+          # What the version tag names before a push. A tag the registry does
+          # not have yet is a first push. A tag on one image is left by the
+          # push before this one, or by a push job that stopped part way. A tag
+          # on an index of two images is a finished release's. It is pushed
+          # again only with the same two images. Anything else, or an error
+          # from the registry, ends the job with nothing more pushed.
+          check_tag() {
+            local top held arch digest config
+            if top="$(digest_of "${IMAGE}:${VERSION}" 2> "$RUNNER_TEMP/tag.err")"; then
+              held="$(docker buildx imagetools inspect --raw "${IMAGE}@${top}" \
+                | python3 -I -c 'import json, sys; print(len(json.load(sys.stdin).get("manifests", [])))')"
+              case "$held" in
+                0|1) echo "${IMAGE}:${VERSION} names one image, ${top}, which this push replaces" ;;
+                2)
+                  for arch in amd64 arm64; do
+                    digest="$(platform_manifest "${IMAGE}@${top}" "$top" "$arch")"
+                    config=""
+                    if [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then config="$(config_of "${IMAGE}@${digest}")"; fi
+                    [[ "$config" == "${tested[$arch]}" ]] || {
+                      echo "${IMAGE}:${VERSION} names ${top}, a finished release's index, whose linux/${arch} image has config '${config}'."
+                      echo "The ${arch} build job tested ${tested[$arch]}. Nothing is pushed."
+                      exit 1
+                    }
+                  done
+                  echo "${IMAGE}:${VERSION} names ${top}, an index of the images tested" ;;
+                *) echo "${IMAGE}:${VERSION} names ${top}, which holds ${held} manifests. Nothing is pushed."; exit 1 ;;
+              esac
+            elif grep -qF "${IMAGE}:${VERSION}: not found" "$RUNNER_TEMP/tag.err"; then
+              echo "${IMAGE}:${VERSION} is not in the registry yet"
+            else
+              cat "$RUNNER_TEMP/tag.err"
+              echo "The registry did not say what ${IMAGE}:${VERSION} names. Nothing is pushed."
+              exit 1
+            fi
+          }
+          # Push the version tag, which locally names <arch>'s image. Call it
+          # as a plain command: under `if` or `||`, bash would ignore set -e
+          # in here and in check_tag.
+          push_tag() {
+            local arch="$1" attempt last=5
+            for ((attempt = 1; attempt <= last; attempt++)); do
+              check_tag
+              if docker push "${IMAGE}:${VERSION}"; then return 0; fi
+              echo "::warning::push ${attempt} of ${last} of the ${arch} image failed"
+              if ((attempt < last)); then sleep $((attempt * 15)); fi
+            done
+            echo "The ${arch} image was not pushed in ${last} tries. Re-run the failed jobs."
             exit 1
-          fi
+          }
           refs=()
           for arch in amd64 arm64; do
             docker tag "${IMAGE}:${VERSION}-${arch}" "${IMAGE}:${VERSION}"
-            docker push "${IMAGE}:${VERSION}"
+            push_tag "$arch"
             top="$(digest_of "${IMAGE}:${VERSION}")"
             [[ "$top" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "${IMAGE}:${VERSION} names '${top}'"; exit 1; }
             digest="$(platform_manifest "${IMAGE}@${top}" "$top" "$arch")"

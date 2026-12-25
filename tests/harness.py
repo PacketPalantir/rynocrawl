@@ -47,13 +47,20 @@ SITE_PORT = INSIDE_PORT = 0  # a test file's main() sets them before any test
 API = ""  # run() sets it: the base URL of the app under test
 PUBLIC: list[str] = []  # public addresses the service asked for, each refused
 _spare = 0  # spare_port()'s last step below the ephemeral range
+VISITOR: Any = None  # load_service() sets it: the service's own loading.act_human
+
+
+async def no_visitor(page, rounds=None):
+    """The suites' stand-in for loading.act_human: no move, no scroll, no wait."""
 
 
 def load_service(settings):
     """Load the service's entry with settings in the environment, as the image starts it.
 
     It checks that the rynocrawl package imported is the one beside the entry,
-    and puts allowed() in front of the guard's own check.
+    puts allowed() in front of the guard's own check, and takes out what runs at
+    a person's pace: the scrape's visitor (VISITOR keeps the real one) and the
+    waits base.PACE_SCALE scales.
 
     The identity is preset:linux unless the environment or settings name
     another. Unset, it would follow the kernel, and a Mac's Docker VM would
@@ -73,6 +80,16 @@ def load_service(settings):
     if os.path.dirname(os.path.abspath(base.__file__)) != beside:
         sys.exit("the rynocrawl package imported is %s, not the one beside %s" % (base.__file__, spec.origin))
     real_allowed = guard.address_allowed
+    # A scrape's visitor moves, scrolls and lingers about 3.6 s a page, and its moves
+    # alone are 2 s of round trips to the browser. A session waits after each action
+    # and between keys. Over the suites' hundreds of loads and actions that is most
+    # of their time. load_test.py's visitor test and input_test.py's rhythm test run
+    # the real ones at a person's pace.
+    global VISITOR
+    loading: Any = importlib.import_module("rynocrawl.loading")
+    VISITOR = loading.act_human
+    loading.act_human = no_visitor
+    base.PACE_SCALE = 0.0
 
     def allowed(addr, port):
         if str(addr) == "127.0.0.1" and port == SITE_PORT:

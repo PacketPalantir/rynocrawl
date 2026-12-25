@@ -10,6 +10,7 @@ them. The Pacer's own cases run on a Pacer of their own with a clock the test
 moves, so no case depends on how fast the machine runs.
 """
 
+import asyncio
 import contextlib
 import hashlib
 import json
@@ -18,6 +19,8 @@ import os
 import re
 import sys
 import time
+import types
+from typing import Any
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import harness
@@ -45,7 +48,7 @@ harness.load_service(
     }
 )
 
-from rynocrawl import browser, fetch, handoff, loading, outcomes, pacing, session_port
+from rynocrawl import browser, document, fetch, handoff, loading, outcomes, pacing, session, session_port
 
 from aiohttp import web
 
@@ -365,6 +368,370 @@ async def t_session_loop(http, fx):
     expect(len(fx.hits("/wall", "other.test")) == walls + 1, "a resting site was loaded")
 
 
+async def t_claim(http, fx):
+    """A cooling site's one grace, taken late: the rest goes on under the claim, a wall
+    spends it and starts the rest again, and the window gives no second one."""
+    with moved_by_hand() as (pacer, clock):
+        pacer.block("k.test")
+        rest = pacer.cooling["k.test"]
+        clock.now += 60
+        refused(pacer, "k.test", "A")
+        pacer.check_cooling("k.test", "A", may_claim=True)
+        turn = pacing.Turn("k.test")
+        expect(pacer.claim("k.test", "A", turn), "a cooling site was not claimed")
+        until = clock.now + pacing.CLAIM_S
+        held = pacer.held["k.test"]
+        expect(held == pacing.Hold("A", until, False, claimed=True), "the claim's hold: %s" % (held,))
+        expect(pacer.cooling["k.test"] == rest, "the claim moved the rest")
+        # Another session waiting for the same site is too late, may_claim or not.
+        expect(not pacer.claim("k.test", "B", pacing.Turn("k.test")), "a second session claimed it")
+        expect("held for the session" in refused(pacer, "k.test", "B"), "the second session's refusal")
+        # The load met the wall, after a slow one: the time to ask is whole from there, and
+        # the session loads nothing more until a handoff, which then lets it load.
+        clock.now += 100
+        expect(pacer.grace("k.test", "A"), "the wall was not the claim's")
+        until = clock.now + pacing.GRACE_S
+        expect(pacer.held["k.test"].until == until, "the time to ask does not run from the wall")
+        expect(pacer.cooling["k.test"] == until + COOLDOWN, "the second wall's rest")
+        expect("ask for a handoff within 90s" in refused(pacer, "k.test", "A"), "a spent claim's refusal")
+        late = pacing.Turn("k.test")
+        expect(not pacer.claim("k.test", "A", late), "a load waiting behind the spent one was let through")
+        expect(pacer.hold_for("k.test", "A", clock.now + 600), "a spent claim took no handoff")
+        pacer.check_cooling("k.test", "A")
+        pacer.release("k.test", "A", False)
+        refused(pacer, "k.test", "A")
+        expect(not pacer.claimable("k.test"), "a second claim in the window")
+
+
+async def t_claim_unused(http, fx):
+    """A claim whose load failed or was never sent, and a site that has none to give."""
+    with moved_by_hand() as (pacer, clock):
+        # A claim nothing came of leaves the first wall's rest, and no other claim in it.
+        pacer.block("n.test")
+        rest = pacer.cooling["n.test"]
+        expect(pacer.claim("n.test", "A", pacing.Turn("n.test")), "the claim")
+        pacer.spend("n.test", "B")
+        expect("n.test" in pacer.held, "another session ended the claim")
+        pacer.spend("n.test", "A")
+        expect("n.test" not in pacer.held, "a claim whose load failed still holds the site")
+        expect(pacer.cooling["n.test"] == rest, "an unused claim moved the rest")
+        expect("handoff" not in refused(pacer, "n.test", "A"), "a failed load's refusal offers a handoff")
+        for may_claim in (False, True):
+            try:
+                pacer.check_cooling("n.test", "A", may_claim)
+                raise Fail("the site was loaded after the claim ended")
+            except pacing.Cooling:
+                pass
+
+        # A load never sent gives the claim back.
+        pacer.block("r.test")
+        rest, turn = pacer.cooling["r.test"], pacing.Turn("r.test")
+        pacer.claim("r.test", "A", turn)
+        pacer.refund(turn)
+        expect("r.test" not in pacer.held and pacer.cooling["r.test"] == rest, "the refund kept the hold")
+        expect(pacer.claimable("r.test"), "the refund kept the window")
+
+        # The grace's own rest, and a grace that is off, give no claim.
+        pacer.grace("g.test", "A")
+        clock.now += pacing.GRACE_S
+        expect(not pacer.claimable("g.test"), "a site that had its grace could be claimed")
+        was, pacing.GRACE_S = pacing.GRACE_S, 0
+        try:
+            expect(not pacer.claimable("r.test"), "a claim with the grace off")
+        finally:
+            pacing.GRACE_S = was
+
+
+async def t_hold_late(http, fx):
+    """A handoff asked for after the grace ran out holds the cooling site all the same,
+    but takes no site held for another session and none that is not cooling."""
+    with moved_by_hand() as (pacer, clock):
+        pacer.grace("l.test", "A")
+        clock.now += pacing.GRACE_S + 5
+        end = clock.now + 600
+        expect(not pacer.hold_for("l.test", "A", end), "a grace that ran out was extended")
+        expect(pacer.hold_late("l.test", "A", end), "the late handoff did not hold the site")
+        held = pacer.held["l.test"]
+        expect(held == pacing.Hold("A", end, True), "its hold: %s" % (held,))
+        expect(pacer.cooling["l.test"] == end + COOLDOWN, "the rest after it")
+        pacer.check_cooling("l.test", "A")
+        expect("held for the session" in refused(pacer, "l.test", None), "a scrape's refusal")
+        expect(not pacer.hold_late("l.test", "B", end), "a second session took a held site")
+        expect(
+            pacer.release("l.test", "A", True) and not pacer.cooling_left("l.test"), "cleared, and resting"
+        )
+        expect(not pacer.hold_late("l.test", "A", end), "a site that is not cooling was held")
+
+
+async def scraped_wall(fx):
+    """Scrape other.test's wall, which starts its rest."""
+    result = await fetch.guarded(site("/wall", "other.test"), loading.Load(), caller="scraper")
+    expect(result["blocked"] and pacing.pacer.cooling_left("other.test"), "the scrape met no wall")
+    return len(fx.hits("/wall", "other.test"))
+
+
+async def t_session_claim(http, fx):
+    """On a site a scrape's wall left cooling, a HANDOFF_CALLERS session gets one load.
+    It is refused another until it asks for a handoff, and another token gets none."""
+    walls = await scraped_wall(fx)
+    b = await opened(http, {"url": site("/wall", "other.test")}, token="other-token")
+    expect(any("cooling down" in n for n in b["notes"]), "another token's load: %s" % b["notes"])
+    expect(len(fx.hits("/wall", "other.test")) == walls, "another token's session loaded a cooling site")
+    a = await opened(http, {"url": site("/wall", "other.test")})
+    expect(len(fx.hits("/wall", "other.test")) == walls + 1, "the claimed load did not reach the site")
+    expect(any("A handoff can let" in n for n in a["notes"]), "the claimed wall's note: %s" % a["notes"])
+    r = await act(http, "navigate", a["id"], url=site("/wall", "other.test"))
+    expect(any("ask for a handoff within" in n for n in r["notes"]), "the second load: %s" % r["notes"])
+    expect(len(fx.hits("/wall", "other.test")) == walls + 1, "a spent claim loaded the site")
+    # A second session of the same token is refused too.
+    c = await opened(http, {"url": site("/wall", "other.test")})
+    expect(any("held for the session" in n for n in c["notes"]), "a second session: %s" % c["notes"])
+    expect(len(fx.hits("/wall", "other.test")) == walls + 1, "a second session loaded the site")
+
+
+async def t_session_claim_clean(http, fx):
+    """A claimed load that meets no wall frees the site, as a clean load in a grace does."""
+    await scraped_wall(fx)
+    a = await opened(http, {"url": site("/", "other.test")})
+    expect(a["title"] == "Home", "the claimed load: %s" % a)
+    expect(any("no longer holds it" in n for n in a["notes"]), "the clean load's note: %s" % a["notes"])
+    expect(not pacing.pacer.cooling_left("other.test"), "the site still rests")
+
+
+async def t_session_claim_failed(http, fx):
+    """A claimed load that fails was the one load: the site is not asked again, its rest
+    is still the first wall's, and no handoff is offered for a page that never came."""
+    await scraped_wall(fx)
+    rest = pacing.pacer.cooling["other.test"]
+    a = await opened(http, {"url": site("/drop", "other.test")})
+    expect(any("navigation failed" in n for n in a["notes"]), "the claimed load: %s" % a["notes"])
+    drops = len(fx.hits("/drop", "other.test"))
+    expect(drops, "the claimed load did not reach the site")
+    r = await act(http, "navigate", a["id"], url=site("/drop", "other.test"))
+    expect(any("cooling down for" in n for n in r["notes"]), "the second load: %s" % r["notes"])
+    expect(not any("handoff" in n for n in r["notes"]), "a handoff is offered: %s" % r["notes"])
+    expect(len(fx.hits("/drop", "other.test")) == drops, "the site was asked again")
+    expect(pacing.pacer.cooling["other.test"] == rest, "a failed load moved the rest")
+
+
+async def t_session_claim_click(http, fx):
+    """A claimed load a click starts is the one load too, when it fails."""
+    await scraped_wall(fx)
+    a = await opened(http, {"url": site("/to-drop")})
+    ref = re.search(r'link "Go" \[ref=(\w+)\]', a["snapshot"])
+    if ref is None:
+        raise Fail("no link in %s" % a["snapshot"])
+    await act(http, "click", a["id"], ref=ref.group(1))
+    drops = len(fx.hits("/drop", "other.test"))
+    expect(drops, "the click did not reach the site")
+    b = await act(http, "snapshot", a["id"])
+    ref = re.search(r'link "Go" \[ref=(\w+)\]', b["snapshot"])
+    if ref is None:
+        # The browser shows its own error page: the link is loaded again to be clicked.
+        b = await act(http, "navigate", a["id"], url=site("/to-drop"))
+        ref = re.search(r'link "Go" \[ref=(\w+)\]', b["snapshot"])
+    if ref is None:
+        raise Fail("no link to click again in %s" % b["snapshot"])
+    r = await act(http, "click", a["id"], ref=ref.group(1))
+    expect(any("cooling down for" in n for n in r["notes"]), "the second click: %s" % r["notes"])
+    expect(len(fx.hits("/drop", "other.test")) == drops, "a second click asked the site again")
+
+
+async def t_session_claim_redirect(http, fx):
+    """A cooling site that sends its claimed load on to another, with no wall, is freed."""
+    await scraped_wall(fx)
+    a = await opened(http, {"url": site("/away", "other.test")})
+    expect(a["title"] == "Home" and "site.test" in a["url"], "the redirect landed on %s" % a["url"])
+    expect(
+        any("other.test loaded with no wall" in n for n in a["notes"]),
+        "the redirect's notes: %s" % a["notes"],
+    )
+    expect(not pacing.pacer.cooling_left("other.test"), "the site still rests")
+
+
+async def t_session_claim_left(http, fx):
+    """A load the page makes by itself, after its action was answered, can claim a cooling
+    site. No later clean load of another site frees that one, and the claim ends
+    with the next action."""
+    await scraped_wall(fx)
+    walls = len(fx.hits("/wall", "other.test"))
+    a = await opened(http, {"url": site("/later")})
+    expect(a["title"] == "Later", "the page: %s" % a)
+    s: Any = browser.sessions[a["id"]]
+    until = time.monotonic() + 15
+    while "other.test" not in s.current.url and time.monotonic() < until:
+        await asyncio.sleep(0.1)
+    expect(len(fx.hits("/wall", "other.test")) == walls + 1, "the page's own load did not reach the wall")
+    r = await act(http, "navigate", a["id"], url=site("/next"))
+    expect(r["title"] == "Next", "the clean load: %s" % r)
+    expect(not any("other.test" in n and "no wall" in n for n in r["notes"]), "its notes: %s" % r["notes"])
+    expect(pacing.pacer.cooling_left("other.test") > COOLDOWN - 60, "the wall's rest is gone")
+    r = await act(http, "navigate", a["id"], url=site("/wall", "other.test"))
+    expect(any("cooling down for" in n for n in r["notes"]), "a second load: %s" % r["notes"])
+    expect(len(fx.hits("/wall", "other.test")) == walls + 1, "the site was loaded twice")
+
+
+async def t_session_claim_two_tabs(http, fx):
+    """A claim belongs to its tab: a clean load in another frees nothing."""
+    a = await opened(http, {})
+    s: Any = browser.sessions[a["id"]]
+    here, there = object(), object()
+    s.claims = {"x.test": (here, 5), "y.test": (there, 5), "z.test": (None, 5), "w.test": (here, 3)}
+    try:
+        expect(s.claimed_by(here, 4) == {"x.test", "z.test"}, "the claims: %s" % s.claimed_by(here, 4))
+    finally:
+        s.claims.clear()
+
+
+async def t_session_not_finishable(http, fx):
+    """A rate limit or a site that is down starts the rest, holds nothing, and offers no
+    handoff, where a challenge with the same status does."""
+    for path, offered in (
+        ("/slow-down", False),
+        ("/down", False),
+        ("/mitigated", True),
+        ("/forbidden", True),
+    ):
+        a = await opened(http, {"url": site(path, "other.test")})
+        s: Any = browser.sessions[a["id"]]
+        said = " ".join(a["notes"])
+        expect("still reads as blocked" in said, "%s: %s" % (path, said))
+        expect(("A handoff can let" in said) == offered, "%s: %s" % (path, said))
+        expect(bool(pacing.pacer.held_left("other.test", s.id)) == offered, "%s: the hold" % path)
+        expect(pacing.pacer.cooling_left("other.test") > COOLDOWN - 60, "%s: no rest" % path)
+        way = session_port.way_on(s)
+        expect(("ask for a handoff" in way) == offered, "%s: %s" % (path, way))
+        await session_port.close_session(s, "the test's next case")
+        for entries in (pacing.pacer.held, pacing.pacer.cooling, pacing.pacer.site_next, pacing.pacer.graced):
+            entries.pop("other.test", None)
+
+
+async def t_session_claim_not_taken(http, fx):
+    """Neither a person's own load during a handoff nor a session that closed while it
+    waited takes a cooling site's one grace."""
+    await scraped_wall(fx)
+    a = await opened(http, {})
+    s: Any = browser.sessions[a["id"]]
+    real = s.handoff
+    s.handoff = lambda: True
+    try:
+        await s.turn(site("/", "other.test"))
+        raise Fail("a person's load of a cooling site was let through")
+    except pacing.Cooling:
+        pass
+    finally:
+        s.handoff = real
+    s.closed = True
+    try:
+        await s.turn(site("/", "other.test"))
+        raise Fail("a closed session's load was let through")
+    except session.Halted:
+        pass
+    finally:
+        s.closed = False
+    expect("other.test" not in pacing.pacer.held, "the site is held: %s" % pacing.pacer.held)
+    expect(pacing.pacer.claimable("other.test"), "the site's one grace is gone")
+
+
+async def t_session_last_handoff(http, fx):
+    """In a session's last handoff, a wall's note still says the handoff can clear it."""
+    a = await opened(http, {"url": site("/wall", "other.test")})
+    sid = a["id"]
+    expect(pacing.pacer.hold_for("other.test", sid, time.monotonic() + 600), "the handoff's hold")
+    past: Any = types.SimpleNamespace(live=False, claimed=None)
+    handoff.history[sid] = [past] * handoff.HANDOFFS_PER_SESSION
+    s: Any = browser.sessions[sid]
+    s.notes, s.handoff = [], lambda: True  # as the VNC view loads the page for the person
+    try:
+        await s.goto(s.current, site("/wall", "other.test"))
+    finally:
+        del handoff.history[sid], s.handoff
+    expect(any("unless the handoff clears it" in n for n in s.notes), "the note: %s" % s.notes)
+
+
+async def t_session_no_handoffs_left(http, fx):
+    """A session that has had its handoffs claims nothing."""
+    walls = await scraped_wall(fx)
+    a = await opened(http, {})
+    past: Any = types.SimpleNamespace(live=False, claimed=None)
+    handoff.history[a["id"]] = [past] * handoff.HANDOFFS_PER_SESSION
+    try:
+        r = await act(http, "navigate", a["id"], url=site("/wall", "other.test"))
+    finally:
+        del handoff.history[a["id"]]
+    expect(any("cooling down" in n for n in r["notes"]), "its load: %s" % r["notes"])
+    expect(len(fx.hits("/wall", "other.test")) == walls, "it loaded a cooling site")
+
+
+async def t_scrape_note(http, fx):
+    """A walled scrape's document says so, with the site's rest, and names the session
+    that may still load it only on a service that can give a handoff."""
+    was = fetch.HANDOFF_PORT
+    for port in (0, 1):
+        fetch.HANDOFF_PORT = port
+        try:
+            shape = document.Shape(formats=("markdown",))
+            doc = await fetch.scrape_doc(site("/wall", "other.test"), loading.Load(), shape, "scraper")
+        finally:
+            fetch.HANDOFF_PORT = was
+        said = doc["warning"]
+        expect(said.startswith("the page is still a bot wall"), "the warning: %s" % said)
+        expect("leaves other.test alone for 15 minutes" in said, "the rest: %s" % said)
+        expect(("can load it once in that time" in said) == bool(port), "port %s: %s" % (port, said))
+        expect(doc["metadata"]["statusCode"] == 403, "the metadata: %s" % doc["metadata"])
+        for entries in (pacing.pacer.cooling, pacing.pacer.site_next):
+            entries.pop("other.test", None)
+
+
+async def t_wall_note_time(http, fx):
+    """The warning gives the rest that is left in minutes, up to the whole minute, and in
+    seconds near its end."""
+    with moved_by_hand() as (pacer, clock):
+        was, fetch.pacer = fetch.pacer, pacer
+        try:
+            for left, want in (
+                (900, "15 minutes"),
+                (898.6, "15 minutes"),
+                (121, "3 minutes"),
+                (45.2, "46 seconds"),
+            ):
+                pacer.cooling["m.test"] = clock.now + left
+                said = fetch.wall_note("m.test", 403, True, True)
+                expect("leaves m.test alone for %s" % want in said, "%s s left: %s" % (left, said))
+            del pacer.cooling["m.test"]
+            expect(
+                "alone" not in fetch.wall_note("m.test", 403, True, True),
+                "a site with no rest: %s" % fetch.wall_note("m.test", 403, True, True),
+            )
+        finally:
+            fetch.pacer = was
+
+
+async def t_wall_note_words(http, fx):
+    """The warning names a bot wall only for a page that is one, and offers no person for a
+    rate limit or a site that is down, a vendor in front of it or not."""
+    was, fetch.HANDOFF_PORT = fetch.HANDOFF_PORT, 1
+    shape = document.Shape(formats=("markdown",))
+    try:
+        for path, wall, person in (
+            ("/wall", True, True),
+            ("/mitigated", True, True),
+            ("/forbidden", False, True),
+            ("/slow-down", False, False),
+            ("/down", False, False),
+        ):
+            for entries in (pacing.pacer.cooling, pacing.pacer.site_next):
+                entries.pop("other.test", None)
+            doc = await fetch.scrape_doc(site(path, "other.test"), loading.Load(), shape, "scraper")
+            said = doc["warning"]
+            expect(("the page is still a bot wall" in said) == wall, "%s: %s" % (path, said))
+            status = "status %s" % doc["metadata"]["statusCode"]
+            expect((status in said) == (not wall), "%s: %s" % (path, said))
+            expect(("for a person to finish" in said) == person, "%s: %s" % (path, said))
+    finally:
+        fetch.HANDOFF_PORT = was
+
+
 # -- the lines --------------------------------------------------------------------
 
 
@@ -438,9 +805,30 @@ async def site_handler(fx, request):
     pages = {
         "/": "<title>Home</title><h1>Home</h1>",
         "/next": "<title>Next</title><h1>Next</h1>",
+        "/to-drop": "<title>Links</title><a href='%s'>Go</a>" % site("/drop", "other.test"),
     }
+    if request.path == "/later":
+        # It goes on to the wall by itself, a while after its load was answered.
+        script = "<script>setTimeout(function () { location.href = '%s'; }, 4000);</script>"
+        pages["/later"] = "<title>Later</title>" + script % site("/wall", "other.test")
+    # Pages that read as blocked: (status, headers). The last has a vendor's sign that
+    # every page behind it carries.
+    blocked = {
+        "/mitigated": (503, {"cf-ray": "1", "cf-mitigated": "challenge"}),
+        "/forbidden": (403, {}),
+        "/slow-down": (429, {}),
+        "/down": (503, {"cf-ray": "1"}),
+    }
+    if request.path == "/away":
+        raise web.HTTPFound(site("/"))
+    if request.path in blocked:
+        status, headers = blocked[request.path]
+        return web.Response(text="<p>no</p>", status=status, headers=headers, content_type="text/html")
     if request.path in pages:
         body, status = pages[request.path], 200
+    elif request.path == "/drop":
+        request.transport.abort()  # the connection dies with no answer
+        body, status = "", 500
     elif request.path == "/wall":
         body, status = "<title>Just a moment...</title><p>checking</p>", 403
     else:
@@ -599,6 +987,23 @@ async def main():
         ("a session's wall holds the site for it", t_session_grace),
         ("the owner's own loads in its grace", t_session_owner),
         ("a clean load between two walls skips no rest", t_session_loop),
+        ("a claim on a cooling site", t_claim),
+        ("a claim nothing came of", t_claim_unused),
+        ("a handoff caller's one load of a cooling site", t_session_claim),
+        ("a claimed load with no wall frees the site", t_session_claim_clean),
+        ("a claimed load that fails is the one load", t_session_claim_failed),
+        ("a claimed load a click starts", t_session_claim_click),
+        ("a claimed load sent on to another site", t_session_claim_redirect),
+        ("a claim left by a page's own load", t_session_claim_left),
+        ("a claim in another tab", t_session_claim_two_tabs),
+        ("what a person cannot finish", t_session_not_finishable),
+        ("what takes no claim", t_session_claim_not_taken),
+        ("a wall in a session's last handoff", t_session_last_handoff),
+        ("a handoff asked for late", t_hold_late),
+        ("what a blocked scrape's warning calls the page", t_wall_note_words),
+        ("a session with no handoffs left claims nothing", t_session_no_handoffs_left),
+        ("a walled scrape's warning", t_scrape_note),
+        ("the time a walled scrape's warning gives", t_wall_note_time),
         ("a token outside HANDOFF_CALLERS", t_session_other_token),
         ("no grace on a service with no HANDOFF_PORT", t_session_no_port),
     ]

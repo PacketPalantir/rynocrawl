@@ -393,6 +393,26 @@ async def t_jar_storage(http, fx):
     )
 
 
+async def t_dwell(http, fx):
+    """The suites' loads go without the visitor, and harness.VISITOR is the real one.
+    At the service's pace it lingers as a person does: 2 to 4 moves of 150 to 600 ms,
+    1 or 2 scrolls of 400 to 1200 ms, then 500 to 2000 ms, so 1.2 s at the least."""
+    expect(loading.act_human is harness.no_visitor, "the suites' loads have the visitor")
+    engine = await holder.ensure()
+    context = await engine.new_context()
+    base.PACE_SCALE = 1.0
+    try:
+        page = await context.new_page()
+        await page.goto(site("/tick"))
+        started = time.monotonic()
+        await harness.VISITOR(page)
+        took = time.monotonic() - started
+    finally:
+        base.PACE_SCALE = 0.0
+        await context.close()
+    expect(1.2 <= took < 15, "the visitor at a person's pace took %.1fs" % took)
+
+
 def mode(path):
     return stat.S_IMODE(os.stat(path).st_mode)
 
@@ -557,6 +577,7 @@ async def t_kinds(http, fx):
                 let_through=0.0,
                 halts=0,
                 via="session",
+                may_claim=lambda: False,
             )
             try:
                 await session.Session.turn(tab, site("/kinds/session"))  # type: ignore[arg-type]
@@ -1109,6 +1130,7 @@ async def main():
         ("a blocked robots.txt or sitemap", t_robots),
         ("a jar's mode", t_jar_modes),
         ("a site's jar keeps a bounded localStorage", t_jar_storage),
+        ("the visitor, at a person's pace", t_dwell),
         ("two loads of one site at once", t_concurrent),
         ("the minute cap off at 0", t_minute_off),
         ("the minute cap", t_minute),

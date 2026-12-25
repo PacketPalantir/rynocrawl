@@ -249,6 +249,7 @@ sessions on the service and issue a token.
   `browser_handoff` needs a `reason`, a line of up to 500 characters the
   person reads above the page, unless it cancels. Its `view` is `live`, the
   session's own tab, or `vnc`, a whole browser where the service offers it.
+  A bot wall's challenge may need `vnc`.
   Until the person hands the session back, every other `browser_*` tool
   answers that a person holds it.
   [Browser sessions](../docs/browser-sessions.md#handing-a-session-to-a-person)
@@ -273,9 +274,8 @@ docker exec -u 10001 <container> python -I /app/service.py --tls-pin
 The server reads its token from the macOS keychain, under the service named in
 `RYNOCRAWL_KEYCHAIN_SERVICE` and the account `claude-code`. It never calls
 `op` for the token. With `--token-file <path>`, it reads the token from that
-file on the first call, and again after any 401. A new token in the file is
-read once the service refuses the old one, with no restart. Keep the file
-0600.
+file at each call, so a new token there is used with no restart. Keep the
+file 0600.
 
 The client follows no redirect from the API or the session API. A 3xx is
 reported as an error that names the status, and nothing is sent to the
@@ -345,7 +345,7 @@ RYNOCRAWL_SESSION_URL=https://rynocrawl.example:3010 RYNOCRAWL_SESSION_PIN='sha2
   tools. The handoff tools come with `RYNOCRAWL_HANDOFF=on`, as in the other
   modes.
 - Its server name is `camoufox`, and its instructions mention no scrape tools.
-- It reads the token file on the first call and again after any 401.
+- It reads the token file at each call.
 - The file holds the 64-character hex token and should have mode 0600.
 - A 401 tells the model to check the service's `SESSION_CALLERS`.
 - With a browse token, `browser_open` tells the model that forms and script

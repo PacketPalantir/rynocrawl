@@ -15,11 +15,24 @@ from aiohttp import web
 
 from . import handoff, session_scan, tls
 from .callers import unattended
-from .base import ApiError, first_line, log, log_line, network_list, remote_ip, span, whole, write_json
+from .base import (
+    ApiError,
+    first_line,
+    log,
+    log_line,
+    network_list,
+    registrable_domain,
+    remote_ip,
+    span,
+    whole,
+    write_json,
+)
 from .body import url_shape
 from .browser import holder, sessions
 from .gate import note
+from .loading import CHALLENGE_STATUS, finishable
 from .outcomes import token
+from .pacing import named, pacer
 from .session import (
     ACTION_TIMEOUT_MS,
     GOTO_TIMEOUT_MS,
@@ -437,6 +450,25 @@ async def session_action(request):
     return web.json_response(reply)
 
 
+def way_on(s):
+    """What an agent can do when its session's page could not be checked. A bot wall's
+    challenge is often such a page, and its wall note is withheld with the rest,
+    so a page a handoff could still clear is named here: from the Pacer, the
+    response's status and headers and the tab's address, and nothing the page
+    says. A plain 429 or 503 is no such page (loading.finishable)."""
+    page = s.current
+    if page is not None and page.url.startswith("http") and s.may_hand_off():
+        site, doc = registrable_domain(page.url), s.docs.get(page)
+        left = pacer.held_left(site, s.id)
+        walled = doc is not None and doc.status in CHALLENGE_STATUS and finishable(doc, None)
+        if (left or walled) and pacer.handoff_can_hold(site, s.id):
+            return "%s reads as a bot wall: ask for a handoff with view vnc%s, or navigate elsewhere" % (
+                named(site),
+                " within %ds" % left if left else "",
+            )
+    return "Ask again, navigate elsewhere, or close the session and open another"
+
+
 async def swept_or_refused(s):
     """Run the sweep on a session that needs it, and refuse to go on when it fails.
 
@@ -460,7 +492,7 @@ async def swept_or_refused(s):
         s.unswept = True
         raise ApiError(
             409,
-            "%s. Ask again, or close the session and open another" % handoff.UNSWEPT.capitalize(),
+            "%s. %s" % (handoff.UNSWEPT.capitalize(), way_on(s)),
             code="UNSWEPT",
             id=s.id,
             **ages(s),
@@ -499,7 +531,13 @@ async def acted(s, name, body, caller, cut):
     """Run one action and build its reply. cut is set for a caller no human watches.
 
     The sweep before the action runs here, inside the action's bound."""
-    await swept_or_refused(s)
+    try:
+        await swept_or_refused(s)
+    except ApiError:
+        # Navigating leaves the page that cannot be read. The reply is still behind
+        # the sweep, of the page that came.
+        if name != "navigate":
+            raise
     try:
         extra = await ACTIONS[name](s, body) or {}
     except ApiError:
@@ -629,7 +667,7 @@ async def session_handoff(request):
         if s.closed:
             find(caller, s.id)
         h, link = await handoff.begin(s, cls, reason, remote_ip(request), unattended(request))
-    told = {**h.described(), "link": link, "fingerprint": tls.handoff_fingerprint()}
+    told = {**h.described(), "link": link, "fingerprint": tls.authority_fingerprint()}
     return web.json_response({"id": s.id, **told})
 
 

@@ -430,7 +430,19 @@ jobs:
           if [[ -e "$GATE/semgrep.skipped" ]]; then rc=0
           elif [[ $rc == 0 && $n == 0 ]]; then rc=0
           elif [[ $rc == 1 && $n =~ ^[1-9] ]]; then rc=1
-          else rc=2; fi
+          else
+            # Stopped with nothing printed, its exit code is all there is to say why.
+            if ! grep -q . "$GATE/semgrep.txt"; then
+              case $rc in
+                2) why="a fatal error" ;;
+                137) why="killed, as when memory runs out" ;;
+                139) why="a segmentation fault" ;;
+                *) why="no known meaning here" ;;
+              esac
+              echo "semgrep printed nothing and exited $rc: $why" > "$GATE/semgrep.txt"
+            fi
+            rc=2
+          fi
           echo "$rc" > "$GATE/semgrep.rc"
 
           # --disable-ignore-pragma, as ruff has --ignore-noqa: an accepted
@@ -453,7 +465,7 @@ jobs:
           elif (( rc != 0 )); then rc=2; fi
           echo "$rc" > "$GATE/hadolint.rc"
 
-          # The service and vnc jobs test the image's runtime only if they run on
+          # The service-part and vnc jobs test the image's runtime only if they run on
           # the image's base: the same name and digest in the Dockerfile and in
           # both jobs of each copy of this workflow, Forgejo's and GitHub's.
           from="$(awk '$1 == "FROM" { print $2; exit }' service/Dockerfile)"
@@ -462,7 +474,7 @@ jobs:
           for wf in .forgejo/workflows/quality.yml .github/workflows/quality.yml; do
             [[ -f "$wf" ]] || continue
             seen=$(( seen + 1 ))
-            for name in service vnc; do
+            for name in service-part vnc; do
               job="$(awk -v at="  $name:" '$0 == at { s = 1 } s && $1 == "image:" { print $2; exit }' "$wf")"
               printf '%-48s %s\n' "$wf, $name job" "$job" >> "$GATE/image.txt"
               [[ -n "$from" && "$from" == "$job" ]] || ok=0
@@ -686,22 +698,26 @@ jobs:
   #     and fail on, any address the service's own check would let through.
   # What neither covers is a connection to a literal public address made
   # outside the Guard; the tests make none.
-  service:
+  service-part:
     needs: changes
     # Skipped unless the change touches the service, its tests or this host's
     # copy of this workflow.
     if: ${{ !cancelled() && needs.changes.outputs.service != 'false' }}
     runs-on: docker
-    # Install takes about a minute, and a test file from half a minute to five.
-    # Smoke, api_test.py and session_test.py take about 6 on GitHub's x86
-    # runners, little less than under Rosetta on a Mac: the time is the tests'
-    # own waits, which a faster runner does not shorten. The files take about
-    # 55 minutes in all, and 90 leaves room for more. When a run nears 90,
-    # cut the slowest files' waits before raising it again. Each file has 10
-    # of its own, so a hung one is reported and the rest still run.
-    # The files run in one job: a matrix would rename the `service` check that
-    # main's branch rules require, and install once per part.
-    timeout-minutes: 90
+    # The test files run in four parts at once, each part's files one after
+    # another in a container of its own. tests/parts.py splits them by their
+    # time, about 9 minutes a part. The service job below is the check main's
+    # branch rules require, and passes when every part does. A part that fails
+    # leaves the others running, so one run reports every failure.
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [1, 2, 3, 4]
+    # Install takes about a minute, and a file from seconds to five minutes:
+    # the time is the tests' own waits, which a faster runner does not
+    # shorten. 45 leaves room for a part twice its size. Each file has 10 of
+    # its own, so a hung one is reported and the rest still run.
+    timeout-minutes: 45
     container:
       # service/Dockerfile's FROM; the gate's image check fails if they differ.
       image: python:3.13-slim-bookworm@sha256:f0fa218d5b06f9b9235024fa061cde2cb141f726de52134471053d2d9b5324a3
@@ -726,6 +742,11 @@ jobs:
       # job has neither NET_ADMIN nor Docker. The Egress rules step parses the
       # rules instead.
       NOT_IN_CI: egress
+      # The part of the test files this job runs, of PARTS, the matrix's
+      # length: tests/parts.py says which files. Part 1 also runs the smoke
+      # check and the egress rules.
+      PART: ${{ matrix.part }}
+      PARTS: "4"
     steps:
       # The image has no git, so the commit comes as Forgejo's archive of it,
       # the job token in a header only.
@@ -802,6 +823,10 @@ jobs:
         run: |
           echo 2 > "$GATE/nft.rc"
           : > "$GATE/nft.txt"
+          if [[ "$PART" != 1 ]]; then
+            echo "nft: part 1 parses the rules" >> "$GATE/skipped"
+            echo 0 > "$GATE/nft.rc"; exit 0
+          fi
           if [[ ! -e service/entrypoint.sh ]]; then
             echo "skipped: the commit has no service/entrypoint.sh" | tee "$GATE/nft.txt"
             echo "nft: the commit has no service/entrypoint.sh" >> "$GATE/skipped"
@@ -844,7 +869,8 @@ jobs:
           exit 0
 
       # As the image runs them: user camoufox, the code from the checkout.
-      # Every tests/*_test.py runs but those NOT_IN_CI names, each writing
+      # This part's files, as tests/parts.py splits every tests/*_test.py but
+      # those NOT_IN_CI names, run one after another, each writing
       # tests-<name>.rc and .txt. Each prints "all N passed" or "N of M
       # failed" when it finishes; without either it did not finish. timeout
       # stops one that runs past 10 minutes, and says so in its output.
@@ -854,9 +880,10 @@ jobs:
           suites=(smoke)
           for f in tests/*_test.py; do
             t="${f#tests/}"; t="${t%_test.py}"
-            if [[ " ${NOT_IN_CI:-} " == *" $t "* ]]; then echo "$f: named in NOT_IN_CI" >> "$GATE/skipped"; continue; fi
-            suites+=("tests-$t")
+            if [[ " ${NOT_IN_CI:-} " == *" $t "* ]]; then echo "$f: named in NOT_IN_CI" >> "$GATE/skipped"; fi
           done
+          mapfile -t files < <(python3 -I tests/parts.py "$PART" "$PARTS")
+          for f in "${files[@]}"; do t="${f#tests/}"; suites+=("tests-${t%_test.py}"); done
           for t in "${suites[@]}"; do echo 2 > "$GATE/$t.rc"; done
           why=""
           [[ "$(cat "$GATE/install.rc")" == 0 ]] || why="service/install.sh failed"
@@ -880,11 +907,15 @@ jobs:
           sampler=$!
           # However the step ends: a child left holding its output open would hang it.
           trap 'kill "$sampler" 2>/dev/null' EXIT
-          rc=0; as_camoufox env DATA_DIR=/tmp/smoke timeout --verbose -k 30 600 python -I service/service.py --smoke \
-            > "$GATE/smoke.txt" 2>&1 || rc=$?
-          (( rc == 0 )) || rc=1
+          if [[ "$PART" == 1 ]]; then
+            rc=0; as_camoufox env DATA_DIR=/tmp/smoke timeout --verbose -k 30 600 python -I service/service.py --smoke \
+              > "$GATE/smoke.txt" 2>&1 || rc=$?
+            (( rc == 0 )) || rc=1
+            cat "$GATE/smoke.txt"
+          else
+            echo "smoke: part 1 runs it" >> "$GATE/skipped"; rc=0
+          fi
           echo "$rc" > "$GATE/smoke.rc"
-          cat "$GATE/smoke.txt"
           for t in "${suites[@]:1}"; do
             f="tests/${t#tests-}_test.py"
             rc=0; as_camoufox timeout --verbose -k 30 600 python -I "$f" > "$GATE/$t.txt" 2>&1 || rc=$?
@@ -920,11 +951,10 @@ jobs:
           check seal    "seal"
           check nft     "nft: service/entrypoint.sh --print-rules failed, or nft refused the rules it printed"
           check smoke   "smoke: service.py --smoke failed"
-          # The same files the Tests step ran.
-          shopt -s nullglob
-          suites=(tests/*_test.py)
+          # The same files the Tests step ran: this part's.
+          mapfile -t suites < <(python3 -I tests/parts.py "$PART" "$PARTS" 2> "$GATE/parts.err")
           if (( ${#suites[@]} == 0 )); then
-            echo "no tests/*_test.py in the checkout" > "$GATE/none.txt"
+            { echo "tests/parts.py gave part $PART of $PARTS no test files"; cat "$GATE/parts.err"; } > "$GATE/none.txt"
             fail=1; section "tests: none found" "$GATE/none.txt"
           fi
           for f in "${suites[@]}"; do
@@ -947,6 +977,39 @@ jobs:
           echo "===== QUALITY REPORT END ====="
           exit "$fail"
 
+  # The check main's branch rules require. It passes when every part of
+  # service-part passed, or when the changes job skipped them because the
+  # change touches nothing they test. A required check that is skipped counts
+  # as passed, so this job always runs, and fails for a part that failed, was
+  # cancelled, or was skipped for any other reason.
+  service:
+    needs: [changes, service-part]
+    if: ${{ always() }}
+    runs-on: docker
+    timeout-minutes: 5
+    container:
+      # The service parts' image. In both copies, so its digest is no recorded difference.
+      image: python:3.13-slim-bookworm@sha256:f0fa218d5b06f9b9235024fa061cde2cb141f726de52134471053d2d9b5324a3
+    steps:
+      - name: Every part passed
+        shell: bash
+        env:
+          CHANGES: ${{ needs.changes.result }}
+          WANTED: ${{ needs.changes.outputs.service }}
+          PARTS: ${{ needs.service-part.result }}
+        run: |
+          case "$PARTS" in
+            success) echo "every part passed" ;;
+            skipped)
+              if [[ "$CHANGES" == success && "$WANTED" == false ]]; then
+                echo "skipped: the change touches nothing the parts test"
+              else
+                echo "the parts were skipped, and the changes job did not skip them: changes $CHANGES, service $WANTED"
+                exit 1
+              fi ;;
+            *) echo "a part did not pass: the parts' result is $PARTS"; exit 1 ;;
+          esac
+
   # The VNC view's tests, tests/vnc_test.py, in the -vnc variant: the service
   # job's base image, with install.sh run as the Dockerfile runs it with
   # --build-arg VNC=on. The service job runs the same file in the default
@@ -954,10 +1017,10 @@ jobs:
   # as the service job seals it.
   #
   # The VNC view starts a second browser and wants 900 MB free, so this job has
-  # 3 GB to the service job's 2 GB. It runs after the service job, so a run
-  # holds one browser job at a time. The self-hosted runner's three job slots
-  # share 8 GB: only three vnc jobs at once, from three runs, could pass it,
-  # and each job's tests peak near 1.8 GB.
+  # 3 GB to a service part's 2 GB. It runs after the service job, so a run's
+  # vnc job never runs beside its parts, of which up to three run at once. The
+  # self-hosted runner's three job slots share 8 GB: only three vnc jobs at
+  # once, from three runs, could pass it, and each job's tests peak near 1.8 GB.
   vnc:
     needs: [changes, service]
     # Skipped unless the service job ran, whatever its result.

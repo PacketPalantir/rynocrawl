@@ -179,13 +179,13 @@ Each forge runs its own copy of the workflows.
   `build` and `push` jobs, all on GitHub.
 - Every job but the image and release jobs pins its image by digest. The gate
   and the audit use `ghcr.io/astral-sh/uv:<version>-python3.13-trixie`, and
-  the `service`, `service-arm64` and `vnc` jobs use the Dockerfile's base
-  image.
+  the `service-part`, `service`, `service-arm64` and `vnc` jobs use the
+  Dockerfile's base image.
 - On GitHub, every job's token can only read the repository, except two of
   `release.yml`'s. Its `push` job's token can write packages. Its `sign`
   job's can write packages and attestations, and request an OIDC token.
-- On GitHub, the `service`, `service-arm64` and `vnc` jobs pass their token
-  to `install.sh`, and the image jobs and the release's `build` job pass
+- On GitHub, the `service-part`, `service-arm64` and `vnc` jobs pass their
+  token to `install.sh`, and the image jobs and the release's `build` job pass
   theirs to `docker build` as a secret, which the Dockerfile mounts for
   `install.sh`.
   `camoufox fetch` calls GitHub's API, and shared runners often hit its
@@ -193,7 +193,7 @@ Each forge runs its own copy of the workflows.
 
 | Workflow | Runs |
 |---|---|
-| `quality.yml`, jobs `gate`, `service` and `vnc`, and `service-arm64` on GitHub | On every push to `main` and every pull request into it |
+| `quality.yml`, jobs `gate`, `service-part`, `service` and `vnc`, and `service-arm64` on GitHub | On every push to `main` and every pull request into it |
 | `audit.yml` | Mondays at 11:17 UTC, or on demand |
 | `image.yml`, jobs `image` and `image-vnc`, GitHub only | On pushes to `main` and pull requests into it that touch `service/`, `tests/`, `osv-scanner.toml` or `image.yml`, Mondays at 11:47 UTC, or on demand |
 | `release.yml`, jobs `build`, `push` and `sign`, GitHub only | On each `v*` tag pushed |
@@ -207,30 +207,33 @@ The `gate` job fails on any of the following:
 - a hadolint warning
 - a known vulnerability that the change adds to `service/requirements.txt`
   or `uv.lock` (osv-scanner)
-- a `service` or `vnc` job, in either copy of `quality.yml`, whose image does
-  not match the Dockerfile's base
+- a `service-part` or `vnc` job, in either copy of `quality.yml`, whose image
+  does not match the Dockerfile's base
 - two copies of a workflow that differ other than as
   `.github/workflow-diffs/<name>.diff` records
 - a failing MCP test
 
-The `service` job fails on any of the following:
+The test files run in four `service-part` jobs at once. The `service` job
+passes when all four pass, or when the change touches nothing they test, and
+it is the check `main` requires. A part fails on any of the following:
 
 - `install.sh` fails on the base image
-- the smoke check fails
-- a test file fails, other than one that `NOT_IN_CI` names
+- the smoke check fails, in part 1
+- a test file of the part fails, other than one that `NOT_IN_CI` names
 - `entrypoint.sh --print-rules` fails or prints nothing, or `nft` reports an
-  error in the rules it prints
+  error in the rules it prints, in part 1
 
-On GitHub, the `service-arm64` job runs the `service` job's container,
-environment and steps on an arm64 runner, `ubuntu-24.04-arm`. The workflow
-names them once and the job takes them by YAML alias. A change that breaks
-the arm64 image fails there, on its pull request, before a release tag builds
-it. It is not one of the checks `main` requires.
+On GitHub, the `service-arm64` job runs the parts' container, environment and
+steps, in the same four parts, on an arm64 runner, `ubuntu-24.04-arm`. The
+workflow names them once and the job takes them by YAML alias. A change that
+breaks the arm64 image fails there, on its pull request, before a release tag
+builds it. It is not one of the checks `main` requires.
 
-The `vnc` job runs after the `service` job, never beside it, with 3 GB of
-memory. A self-hosted runner's job slots share its memory, and the VNC view
-starts a second browser. It fails when `install.sh --vnc on` fails on the
-base image, or `vnc_test.py` fails in that install.
+The `vnc` job has 3 GB of memory, since the VNC view starts a second browser.
+On Forgejo it runs after the `service` job, because a self-hosted runner's job
+slots share its memory. On GitHub each job has a runner of its own, and it
+runs beside the parts. It fails when `install.sh --vnc on` fails on the base
+image, or `vnc_test.py` fails in that install.
 
 The audit fails on any known vulnerability in `service/requirements.txt` or
 `uv.lock` on `main`.
@@ -254,7 +257,7 @@ alone in place of the test files.
 
 `.github/workflow-diffs/<name>.diff` records the lines in which the two copies
 of a workflow differ: the runner label, the token's permissions and git
-username, git's `safe.directory`, the `service` job's source download, the
+username, git's `safe.directory`, the service parts' source download, the
 token `install.sh` gets on GitHub, and GitHub's `service-arm64` job. After a
 deliberate change to one copy, record it and commit the `.diff` files with
 the change:
@@ -286,7 +289,7 @@ and is listed in the gate's report.
 | hadolint | `service/Dockerfile` or `.hadolint.yaml` |
 | The MCP tests | `mcp/` |
 | osv-scanner | `service/requirements.txt` or `uv.lock` |
-| The `service` and `service-arm64` jobs, and the `vnc` job, after `service` on Forgejo | `service/` or `tests/` |
+| The `service-part`, `service` and `service-arm64` jobs, and the `vnc` job, after `service` on Forgejo | `service/` or `tests/` |
 
 A change to the host's own copy of `quality.yml` runs every check there, as
 does a failure in `changes`. A change to the other host's copy runs only what
@@ -372,9 +375,19 @@ prefix. `tests/egress_test.py` loads the rules for real, and `NOT_IN_CI` names
 it, since a job has neither `NET_ADMIN` nor Docker. The job's report lists the
 files it skipped.
 
-The job's limit is 90 minutes, and its files take about 55 in all. The
-smoke check and each test file get 10 minutes. A file that runs out reads as
-one that did not run to the end, and the rest still run.
+`tests/parts.py` splits the test files into the four parts by their time,
+longest first, each to the part with the least time so far, so the parts end
+close together. A file it has no time for counts as the median, and part 1
+also counts the smoke check and the rules. Each part takes about 9 minutes,
+and its limit is 45. The smoke check and each test file get 10 minutes. A
+file that runs out reads as one that did not run to the end, and the rest
+still run. A file can land in any part, so it must pass beside any other
+part's files on the same runner.
+
+The suites run without a person's pace. The harness sets `base.PACE_SCALE`
+to 0, which takes out a session's pause after an action and between its keys,
+and puts a stand-in for the scrape's visitor. `load_test.py` and
+`input_test.py` each run the real pace once and time it.
 
 ### The image job
 
@@ -447,7 +460,7 @@ containerd image store.
 
 On a Mac under Rosetta, the checks after the build take about 27 minutes, 24
 of them the test files, and the scan 2. The build adds a few more. The job's
-limit is 60 minutes. A test file gets 10, as in the `service` job.
+limit is 60 minutes. A test file gets 10, as in the `service-part` jobs.
 
 ### The release workflow
 
@@ -483,7 +496,10 @@ publishes nothing.
    index of two images, a finished release's, only when they have the
    config digests of the images tested. Anything else, an error from the
    registry included, fails the job before its first push. It then pushes
-   each image in turn under the version tag. It reads back the image's
+   each image in turn under the version tag. A push to GHCR can end
+   part way with `unknown blob`, so a failed push is tried again on the same
+   runner, five times in all. The tag is read again before each try. The job
+   then reads back the image's
    manifest for its platform, and checks that the manifest's config digest
    is the tested image's. It then points the version tag at an image index
    of the two manifests with `docker buildx imagetools create`, and checks
@@ -534,9 +550,9 @@ does. It scrubs every token from `tests/image-check.sh` and from Syft.
 
 A failure after the push leaves the images in the registry without their
 signatures or attestations. A failure inside the push job can leave the
-version tag on one image alone. Re-run only the failed jobs, within 7 days,
-while the saved images and SBOMs last. Never re-run all jobs on a run that
-passed. That builds both images again, with that day's Debian packages. The
+version tag on one image alone. In either case, use "Re-run failed jobs" on
+the run's page, within 7 days, while the saved images and SBOMs last. Never
+re-run all jobs on a run that passed. That builds both images again, with that day's Debian packages. The
 push job then fails on the finished release's tag. A re-run uses the
 workflow file at the tag, and a `v*` tag cannot be moved, so a fix to the
 workflow itself ships with a new version.
@@ -734,9 +750,10 @@ work, the test prints a line that says so.
 
 ## Releases
 
-Versions follow semantic versioning within 0.x. A release that adds a feature,
-or changes what a caller sees, raises the minor version. A release of fixes
-alone raises the patch version.
+Versions follow semantic versioning within 0.x. A release that adds a large
+feature, or breaks what a caller relies on, raises the minor version. Any other
+release raises the patch version. It can hold fixes, settings that are off by
+default, and small changes to what a caller sees, each named in the changelog.
 
 The version is set in two files:
 

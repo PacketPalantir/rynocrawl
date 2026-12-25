@@ -214,6 +214,19 @@ class ApiError(Exception):
         self.body = {"error": message, **extra}
 
 
+# What the service's waits at a person's pace are multiplied by: a scraped page's
+# visitor lingering between moves and scrolls, a session's pause after an action,
+# a typed key's hold and gap, and the pauses in a scroll. The service keeps 1. The
+# test harness sets 0, so the suites' hundreds of loads and actions do not each
+# wait out a person; the moves, keys and scrolls still happen, in order.
+PACE_SCALE = 1.0
+
+
+def at_pace(seconds):
+    """seconds at the service's pace: PACE_SCALE times them."""
+    return seconds * PACE_SCALE
+
+
 def span(seconds):
     """seconds in words: whole minutes where they are, else seconds."""
     seconds = int(seconds)

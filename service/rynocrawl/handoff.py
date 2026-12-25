@@ -334,7 +334,9 @@ class Handoff:
                         # The agent's own address: what a person typed before
                         # now, as the sweep has it.
                         self.view.earlier = await Earlier.at_claim(s)
-                    why = await withheld(s, self.view.earlier, strict=True, chrome=self.view_type.chrome)
+                    # Strict for the page as it is; see begin() for a view that moves it.
+                    chrome = self.view_type.chrome
+                    why = await withheld(s, self.view.earlier, strict=not chrome, chrome=chrome)
                     if why is not None:
                         raise ApiError(409, why)
                     await asyncio.wait_for(self.view.open(), VIEW_OPEN_S)
@@ -683,7 +685,10 @@ async def begin(session, view, reason, asker=None, unattended=False):
             "this session has had its %d handoffs; close it and open another" % HANDOFFS_PER_SESSION,
             code="HANDOFF_LIMIT",
         )
-    if await shows_secret(session, strict=True, chrome=view.chrome):
+    # A view with a browser of its own loads the page again there, and looks at every
+    # frame before it shows a pixel (Vnc.clear_to_show). A frame that only the
+    # headless browser cannot read, a challenge's, is no reason to refuse it.
+    if await shows_secret(session, strict=not view.chrome, chrome=view.chrome):
         raise ApiError(
             409, SHOWN_REFUSAL + "; leave the page, or clear the field, first", code="SECRET_SHOWN"
         )
@@ -723,10 +728,12 @@ async def begin(session, view, reason, asker=None, unattended=False):
             pacer.release(current.site, session.id, False)
         raise
     if h.site is not None:
-        # Only this session loads the walled site until the handoff ends. With no
-        # hold of the session's to extend, its grace having run out, the site
-        # rests and the person's own loads of it are refused like any other.
-        pacer.hold_for(h.site, session.id, h.made + HANDOFF_TTL_S)
+        # Only this session loads the walled site until the handoff ends. An agent
+        # that asked after its grace ran out gets the hold late. A site held for
+        # another session stays that session's, and refuses the person's loads.
+        until = h.made + HANDOFF_TTL_S
+        if not pacer.hold_for(h.site, session.id, until):
+            pacer.hold_late(h.site, session.id, until)
     h.watch = asyncio.ensure_future(h.watching())
     log.info("handoff of session %s asked: view %s, %s", session.tag, view.name, h.site or "no wall")
     return h, "%s/h/%s#%s" % (HANDOFF_URL.origin, h.id, link_token)
