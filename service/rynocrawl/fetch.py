@@ -5,6 +5,7 @@ Pacer, and what came back made into a document.
 import asyncio
 import base64
 import concurrent.futures
+import math
 import re
 import time
 import zlib
@@ -12,9 +13,10 @@ from dataclasses import replace
 from urllib.parse import urlsplit
 
 from . import urls, worker
-from .base import ApiError, first_line, log, log_line, registrable_domain
+from .base import ApiError, first_line, log, log_line, registrable_domain, span
 from .browser import jar_path
-from .pacing import MAX_QUEUE_MS, Refused, pacer, site_gap
+from .handoff_settings import HANDOFF_PORT
+from .pacing import MAX_QUEUE_MS, Refused, named, pacer, site_gap
 from .loading import REASONS, UNREACHABLE, Load, LoadFailed, NoBrowser, render, reply_margin
 from .outcomes import failed_as, log_outcome, token
 from .reading import FILE_MAX_BYTES, FileProblem, is_raw
@@ -342,9 +344,46 @@ async def scrape_doc(url, how, shape, caller="-", need_links=False):
     report = doc["metadata"].get("injection")
     if report:
         log_injection(url, caller, report)
+    if result["blocked"]:
+        # Before metadata's own warnings: it says what the rest of the document is.
+        site = registrable_domain(result.get("url") or url)
+        # Every page behind some vendors carries their sign, a site's own 503 included.
+        vendor = result["status"] == 403 and result.get("wall") not in (None, "-")
+        wall = wall_note(site, result["status"], result["named"] or vendor, result["finishable"])
+        doc["warning"] = "; ".join(w for w in (wall, doc.get("warning")) if w)
     if unread:
         doc[PAGE_UNREAD] = unread
     return doc
+
+
+def wall_note(site, status, known, finishable):
+    """The warning on a scrape whose page still reads as blocked: what its text is, how
+    long the service now leaves site alone, and the way through when there is
+    one. A session may load the site meanwhile when it can ask for a handoff and
+    the site has not had its grace (Pacer.claim).
+
+    known says the page is a bot wall's. A 403, 429 or 503 that does not say so may
+    be the site's own error. finishable is loading.finishable()'s answer: a
+    person is offered nothing else."""
+    if known:
+        note = "the page is still a bot wall, and what it returned is the wall's own page"
+    else:
+        note = (
+            "the page still reads as blocked (status %s), and what it returned may be a bot wall or "
+            "the site's own error page" % status
+        )
+    left = math.ceil(pacer.cooling_left(site))
+    if left >= 120:
+        # Up to the minute: the rest began a moment ago, and 899 seconds is 15 minutes.
+        left = math.ceil(left / 60) * 60
+    if left:
+        note += "; the service leaves %s alone for %s" % (named(site), span(left))
+    if HANDOFF_PORT and finishable and pacer.claimable(site):
+        note += (
+            "; a browser session whose token may ask for a handoff can load it once%s, for a person "
+            "to finish the page" % (" in that time" if left else "")
+        )
+    return note
 
 
 def unread_by_model(result):

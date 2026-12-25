@@ -44,6 +44,11 @@ MAX_QUEUE_MS = whole("MAX_QUEUE_MS", 60000, 0, 86_400_000)
 GRACE_S = whole("HANDOFF_GRACE_S", 90, 0, 600)
 
 
+# The longest a claimed load (Pacer.claim) may hold its site before it is judged:
+# a session's navigation, its challenge wait and its settle, with time to spare.
+CLAIM_S = 120
+
+
 # The longest a hold lasts from when hold_for() sets it, whatever its until
 # says. A handoff ends well before this. The bound keeps a hold whose
 # handoff never ends, or an until on the wrong clock, from shutting a site away
@@ -90,21 +95,29 @@ class Hold(NamedTuple):
 
     owner names the session: a session passes its id. until is the
     time.monotonic() at which the hold ends, and handoff says whether a
-    handoff has extended it past the grace."""
+    handoff has extended it past the grace.
+
+    claimed marks a grace taken on a site that was already cooling (claim()).
+    spent says its one load has met the wall again: owner then loads nothing
+    more of the site until it asks for a handoff."""
 
     owner: str
     until: float
     handoff: bool
+    claimed: bool = False
+    spent: bool = False
 
 
 class Turn:
     """What one load took from the Pacer for its turn: the time it was counted in
-    the minute and the hour, and the gap it set for its site."""
+    the minute and the hour, the gap it set for its site, and the cooldown's end
+    when it claimed a cooling site."""
 
     def __init__(self, site):
         self.site = site
         self.counted: float | None = None
         self.gap: float | None = None
+        self.cooled: float | None = None
 
 
 class Pacer:
@@ -125,6 +138,10 @@ class Pacer:
     wall, load a clean page of the site and meet the wall again for as long as
     it liked, with a new grace each time and never a rest. The second wall in a
     window gets no grace, so it starts the rest, as any other token's wall does.
+
+    A session that may ask for a handoff can take that one grace late, on a site
+    already cooling from another load's wall: see claim(). It is the window's
+    one grace all the same, so a site rests at most once more for it.
     """
 
     def __init__(self):
@@ -167,13 +184,19 @@ class Pacer:
         until = self.cooling.get(site, 0)
         return max(0, until - time.monotonic())
 
-    def check_cooling(self, site, owner=None):
+    def check_cooling(self, site, owner=None, may_claim=False):
         """Raise Cooling while site is left alone: after a block, or while it is held
         for a session other than owner. The session it is held for passes until
-        its hold ends, and is refused with the rest from then."""
+        its hold ends, and is refused with the rest from then. may_claim lets a
+        load through that claim() would take the cooling site for."""
         held = self.held.get(site)
         if held is not None and time.monotonic() < held.until:
             if owner is not None and owner == held.owner:
+                if held.spent and not held.handoff:
+                    raise Cooling(
+                        "%s is cooling down, and this session has had its one load of it; ask for a "
+                        "handoff within %ds, or leave it alone" % (named(site), held.until - time.monotonic())
+                    )
                 return
             # A cleared handoff frees the site sooner, so the time is the most it waits.
             raise Cooling(
@@ -181,7 +204,7 @@ class Pacer:
                 "to %ds more" % (named(site), self.cooling_left(site))
             )
         left = self.cooling_left(site)
-        if left:
+        if left and not (may_claim and self.claimable(site)):
             raise Cooling("%s blocked us recently; cooling down for %ds more" % (named(site), left))
 
     def block(self, site):
@@ -206,6 +229,8 @@ class Pacer:
 
         True when owner holds site: the grace began, or owner held the site
         already, and a second wall within its hold leaves the end where it was.
+        The wall a claimed hold's load meets spends it. The time to ask starts
+        there, and the site's rest is a whole one from the hold's end.
         False, holding nothing, when the grace is off, or site is held for
         another session, already cooling, or has had its grace for this window
         (graced). The caller then blocks the site, as for any wall.
@@ -215,6 +240,10 @@ class Pacer:
         now = time.monotonic()
         held = self.held.get(site)
         if held is not None and now < held.until:
+            if held.owner == owner and held.claimed and not held.spent:
+                until = now + GRACE_S
+                self.held[site] = held._replace(until=until, spent=True)
+                self.cooling[site] = self.graced[site] = until + BLOCK_COOLDOWN_S
             return held.owner == owner
         if self.cooling_left(site) or now < self.graced.get(site, 0):
             return False
@@ -228,6 +257,51 @@ class Pacer:
             BLOCK_COOLDOWN_S,
         )
         return True
+
+    def claimable(self, site):
+        """Whether claim() would take site, which is cooling and held for no one: the
+        grace is on, and the site has had none in this window."""
+        return bool(GRACE_S) and time.monotonic() >= self.graced.get(site, 0)
+
+    def claim(self, site, owner, turn):
+        """Take a cooling site's one grace for a load of owner's, a session that may ask
+        for a handoff, whose turn has come. The load is let through so a person can
+        be handed the wall it is expected to meet.
+
+        The hold lasts until the load is judged, CLAIM_S at most, and the rest goes
+        on under it: it ends when it was to end, or with the hold when that is
+        later. A wall starts it again, after a grace (grace()). No wall frees the
+        site (clear_grace()), and a load that ends any other way ends the claim
+        (spend()). True when owner may load site: it claimed it, holds it
+        already, or site is not cooling. False, changing nothing, when another
+        took it while owner waited, owner's one load of it is spent, or its
+        window's grace is gone.
+        """
+        now = time.monotonic()
+        held = self.held.get(site)
+        if held is not None and now < held.until:
+            return held.owner == owner and (held.handoff or not held.spent)
+        if not self.cooling_left(site):
+            return True
+        if not self.claimable(site):
+            return False
+        until = now + max(GRACE_S, CLAIM_S)
+        turn.cooled = self.cooling[site]
+        self.held[site] = Hold(owner, until, False, claimed=True)
+        self.cooling[site] = max(turn.cooled, until)
+        self.graced[site] = until + BLOCK_COOLDOWN_S
+        log.info("%s is cooling; one load let through for a handoff", site)
+        return True
+
+    def spend(self, site, owner):
+        """End a claim whose one load is over and met no wall and no clean page: it
+        failed, or never came. There is nothing a person could finish, so the
+        site is held for no one, and its rest goes on as it was. The window's
+        grace is used. A claim whose load met the wall, and a hold owner did not
+        claim, are left alone."""
+        held = self.held.get(site)
+        if held is not None and held.owner == owner and held.claimed and not held.spent:
+            del self.held[site]
 
     def held_left(self, site, owner):
         """Seconds left of owner's hold on site, or 0 when owner holds no live hold there."""
@@ -257,6 +331,33 @@ class Pacer:
         self.held[site] = Hold(owner, until, True)
         self.cooling[site] = self.graced[site] = until + BLOCK_COOLDOWN_S
         log.info("%s held for a handoff for up to %ds", site, until - now)
+        return True
+
+    def handoff_can_hold(self, site, owner):
+        """Whether a handoff of owner's session, asked for now on a walled page of site,
+        would hold it: owner holds it already, or it is cooling and held for no one."""
+        held = self.held.get(site)
+        if held is not None and time.monotonic() < held.until:
+            return held.owner == owner
+        return self.cooling_left(site) > 0
+
+    def hold_late(self, site, owner, until):
+        """Hold a cooling site for a handoff of the walled page owner's session shows,
+        when owner has no live hold there for hold_for() to extend: its grace ran
+        out before its agent asked, or the site had none to give. Without it the
+        person's own loads would be refused, the challenge's among them. Each
+        such handoff is one of the session's few, and a person opens it.
+
+        True when the site is held as hold_for() holds it. False, changing
+        nothing, when it is held for another session, or is not cooling, where
+        loads need no hold."""
+        if self.held_left(site, owner) or not self.handoff_can_hold(site, owner):
+            return False
+        now = time.monotonic()
+        until = min(until, now + HOLD_MAX_S)
+        self.held[site] = Hold(owner, until, True)
+        self.cooling[site] = self.graced[site] = until + BLOCK_COOLDOWN_S
+        log.info("%s is cooling; held for a handoff for up to %ds", site, until - now)
         return True
 
     def release(self, site, owner, cleared):
@@ -318,7 +419,7 @@ class Pacer:
             del self.site_locks[site]
 
     @contextlib.asynccontextmanager
-    async def hold(self, site, deadline, owner=None):
+    async def hold(self, site, deadline, owner=None, may_claim=False):
         """The site's turn, held for the body of the with block.
 
         Waits until deadline (a monotonic time) for the site's lock, its gap and
@@ -330,8 +431,10 @@ class Pacer:
         session's. While site is held for a session (grace(), hold_for()), that
         session's loads pass as owner and every other load is refused as
         cooling. A held site's loads still wait their gap and a global slot.
+        may_claim says that session may ask for a handoff, so its load may
+        claim() a cooling site.
         """
-        self.check_cooling(site, owner)
+        self.check_cooling(site, owner, may_claim)
         self.users[site] = self.users.get(site, 0) + 1
         lock = self.site_locks[site]
         held = False
@@ -347,7 +450,11 @@ class Pacer:
                 ) from None
             held = True
             turn = Turn(site)
-            await self.wait_turn(site, deadline, turn, owner)
+            await self.wait_turn(site, deadline, turn, owner, may_claim)
+            if may_claim and not self.claim(site, owner, turn):
+                # Another session took the site while this one waited for its slot.
+                self.refund(turn)
+                self.check_cooling(site, owner)
             yield turn
         finally:
             if held:
@@ -398,7 +505,8 @@ class Pacer:
 
     def refund(self, turn):
         """Give back what a load that was never made took for its turn: its place in
-        the minute and in the hour, and the gap it set for its site. Called
+        the minute and in the hour, the gap it set for its site, and its claim on a
+        cooling site, which goes back to the rest it was in. Called
         holding the site's lock, as the block of hold() does.
 
         The gap goes only while it is still the one this turn set. The gap before
@@ -412,15 +520,20 @@ class Pacer:
         if turn.gap is not None and self.site_next.get(turn.site) == turn.gap:
             del self.site_next[turn.site]
         turn.gap = None
+        if turn.cooled is not None:
+            self.held.pop(turn.site, None)
+            self.graced.pop(turn.site, None)
+            self.cooling[turn.site] = turn.cooled
+            turn.cooled = None
 
-    async def wait_turn(self, site, deadline, turn=None, owner=None):
+    async def wait_turn(self, site, deadline, turn=None, owner=None, may_claim=False):
         """Called holding the site's lock: space loads out, then take a global slot.
-        turn, when given, records what was taken. owner is hold()'s.
+        turn, when given, records what was taken. owner and may_claim are hold()'s.
 
         The gap is slept under the site's lock, which only another load of the
         same site wants, and that load waits for it no longer than its own deadline.
         """
-        self.check_cooling(site, owner)
+        self.check_cooling(site, owner, may_claim)
         gap = self.site_next.get(site, 0) - time.monotonic()
         if gap > 0:
             if time.monotonic() + gap > deadline:

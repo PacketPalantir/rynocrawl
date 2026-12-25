@@ -92,6 +92,27 @@ REFUSAL = "WebGL is currently disabled."
 
 CLEARANCE = "answered-by-a-person"
 
+# Firefox isolates a page only when it came over a secure connection, and blocks a
+# frame in it that did not. This has it take both names for secure, in the
+# headless browser and so in the headed one, for t_isolated. It is set before
+# the first launch. Firefox asks, in a dialog of its own, before a secure
+# page's form goes to an http address, as the other tests' forms then do, so
+# that question is off.
+browser.LAUNCH["firefox_user_prefs"].update(
+    {
+        "dom.securecontext.allowlist": "site.test,other.test",
+        "security.warn_submit_secure_to_insecure": False,
+    }
+)
+
+# The headers a bot wall's challenge asks for a process of its own with, and
+# sends on the frame that holds its checkbox too.
+ISOLATED = {
+    "Cross-Origin-Opener-Policy": "same-origin",
+    "Cross-Origin-Embedder-Policy": "require-corp",
+    "Cross-Origin-Resource-Policy": "cross-origin",
+}
+
 # Every page a test reads the person's input from counts it, in its own script.
 # Camoufox evaluates a test's script in a world of its own, which shares the
 # document and none of the page's variables, so the counts are kept on the
@@ -188,6 +209,13 @@ WALL = (
 )
 
 
+# What /isolated frames: a password, sent by GET to a page over the whole tab.
+FRAMED = (
+    "<form method='get' action='/next' target='_top'>"
+    "<input name='pass' type='password' id='field' style='width:400px;height:40px;font-size:20px'></form>"
+)
+
+
 async def site_handler(fx, request):
     path = request.path
 
@@ -208,6 +236,19 @@ async def site_handler(fx, request):
         answer.set_cookie("cf_clearance", CLEARANCE, path="/")
         answer.set_cookie("sid", "the-person", path="/")
         return answer
+    if path == "/isolated":
+        # A frame of another site, in a page that asks to be isolated.
+        frame = "<iframe id='frame' src='%s' style='width:600px;height:300px'></iframe>"
+        return html("<title>Isolated</title>" + frame % site("/framed", "other.test"), headers=ISOLATED)
+    if path == "/isolated-wall":
+        frame = "<iframe id='frame' src='%s' style='width:600px;height:300px'></iframe>"
+        return html(
+            "<title>Just a moment...</title>" + frame % site("/framed", "other.test"),
+            status=403,
+            headers={**ISOLATED, "cf-mitigated": "challenge"},
+        )
+    if path == "/framed":
+        return html(FRAMED, headers=ISOLATED)
     if path == "/stored":
         # Writes local storage, so a move can be seen to carry it.
         return html(
@@ -1605,7 +1646,12 @@ async def t_fingerprint(http, fx):
         "other options",
     )
     added = {k: v for k, v in options["firefox_user_prefs"].items() if base["firefox_user_prefs"].get(k) != v}
-    want = {**browser.HEADED_COLOURS, **browser.HEADED_WINDOWS, **browser.HEADED_PROTOCOLS}
+    want = {
+        **browser.HEADED_COLOURS,
+        **browser.HEADED_WINDOWS,
+        **browser.HEADED_PROTOCOLS,
+        **browser.HEADED_ISOLATION,
+    }
     expect(added == want, "the prefs added: %s" % added)
     with_cookie = browser.headed_options(":1", 1080, "/some/Xauthority")
     expect(with_cookie["env"] == {**os.environ, "XAUTHORITY": "/some/Xauthority"}, "the headed launch's env")
@@ -1772,6 +1818,74 @@ async def t_secret(http, fx):
             "hunter2" not in text and "Tr0ub4dor" not in text, "the password is in the reply: %s" % text[:400]
         )
         expect("[secret]" in text, "nothing is masked in the reply: %s" % text[:400])
+
+
+async def t_isolated(http, fx):
+    """A person can click and type in another site's frame on a page that asks to be
+    isolated, as a bot wall's challenge does, and a password typed there is
+    masked. The headless browser cannot read that frame, so there the sweep
+    still fails: the first half says so, and that the page is isolated at all."""
+    sid = (await opened(http, site("/isolated")))["id"]
+    s = session_of(sid)
+    isolated = await s.current.evaluate("window.crossOriginIsolated")
+    expect(isolated is True, "headless, the page is not isolated, so this tests nothing")
+    try:
+        await handoff.sweep(s)
+    except handoff_sweep.Unread:
+        pass
+    else:
+        raise Fail("headless, the frame was read: HEADED_ISOLATION may no longer be needed")
+    async with held_on(http, sid) as v:
+        await handoff.sweep(v.s)
+        frame = next((f for f in v.page.frames if f.url == site("/framed", "other.test")), None)
+        expect(frame is not None, "the frames are %s" % [f.url for f in v.page.frames])
+        x, y = await v.at("#frame")
+        box = await v.page.locator("#frame").bounding_box()
+        # The field is at the frame's top left, and at() gives the frame's middle.
+        await v.rfb.click(round(x - box["width"] / 2) + 60, round(y - box["height"] / 2) + 30)
+        await v.rfb.text("hunter2 Tr0ub4dor")
+        await v.rfb.chord("Enter")
+        await until(lambda: titled(v.s, "Next"), 10, "the click or the typing never reached the frame")
+        expect("hunter2" in v.page.url, "the form did not send the password: %s" % v.page.url)
+        expect(v.view.dropped == 0, "%d inputs were dropped" % v.view.dropped)
+        await v.done()
+        b = await state(http, v.sid)
+        text = json.dumps(b)
+        expect(b["state"] == "completed", "the handoff is %s" % text[:400])
+        expect("hunter2" not in text and "Tr0ub4dor" not in text, "the password is in: %s" % text[:400])
+    await walled_again(http, s)
+
+
+async def walled_again(http, s):
+    """After a session's first handoff the sweep runs before each reply. It cannot read a
+    wall that isolates itself, so the agent is told what the page is and what it
+    can still do, and a second handoff of the page opens."""
+    sid, wall = s.id, site("/isolated-wall")
+    st, b = await call(http, "/session/navigate", {"id": sid, "url": wall})
+    said = b.get("error", "")
+    expect(st == 409 and b.get("code") == "UNSWEPT", "the wall answered %s %s" % (st, b))
+    expect("reads as a bot wall" in said and "a handoff with view vnc" in said, "its reason: %s" % said)
+    b = await act(http, "navigate", sid, url=site("/reading"))
+    expect(b["title"] == "Reading", "navigating away: %s" % b)
+    # A handoff of it opens, though the session holds a secret of the agent's and
+    # what a person typed, and the link is claimed from the agent's own address.
+    s.hide("the-agents-own-secret")
+    st, b = await call(http, "/session/navigate", {"id": sid, "url": wall})
+    expect(st == 409, "the wall again answered %s" % st)
+    # The site's one grace is gone, so nothing holds it, and a handoff can all the same.
+    expect(not pacing.pacer.held_left("site.test", sid), "the second wall got a grace")
+    said = b.get("error", "")
+    expect("ask for a handoff with view vnc, or" in said, "the second wall's reason: %s" % said)
+    try:
+        async with held_on(http, sid, own=True) as v:
+            expect(v.page.url == wall, "the person was given %s" % v.page.url)
+            await v.rfb.frame()
+            await v.done()
+            b = await state(http, sid)
+            expect(b["state"] == "completed", "the second handoff: %s" % json.dumps(b)[:400])
+    finally:
+        for entries in (pacing.pacer.held, pacing.pacer.cooling, pacing.pacer.graced):
+            entries.pop("site.test", None)
 
 
 async def t_agent_secret(http, fx):
@@ -2212,6 +2326,7 @@ async def main():
             ("a file input opens no chooser", t_upload),
             ("a sized popup is a whole window", t_popup),
             ("a typed password comes back as [secret]", t_secret),
+            ("another site's frame on an isolated page", t_isolated),
             ("no screen with an agent's secret in view", t_agent_secret),
             ("an agent's secret in a tab's address or title", t_agent_secret_in_the_window),
             ("an agent's own view and what a person typed before it", t_earlier),

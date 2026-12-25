@@ -53,8 +53,8 @@ def session_token():
 
 
 def file_token(path):
-    """The token from a 0600 file. It is read on the first call and again after a 401, when
-    session_failure() forgets the token held. A new token needs no restart."""
+    """The token from a 0600 file, read again at each call, as the API key's file is. A new
+    token needs no restart, and no call is spent on finding the old one refused."""
     try:
         with open(path, encoding="ascii") as f:
             token = f.read().strip()
@@ -68,7 +68,6 @@ def file_token(path):
         ) from None
     if not TOKEN_RE.fullmatch(token):
         raise ToolError(f"{path} does not hold a session token (64 hex characters). Tell the user.")
-    _browser["token"] = token
     return token
 
 

@@ -14,7 +14,7 @@ from urllib.parse import urlsplit
 from playwright.async_api import TimeoutError as PlaywrightTimeout
 
 from . import clipboard, handoff
-from .base import ApiError, first_line, log
+from .base import ApiError, at_pace, first_line, log
 from .body import url_shape
 from .loading import title_of
 from .outcomes import token
@@ -259,8 +259,8 @@ def key_rhythm(text):
 
 async def type_keys(page, target, text):
     """Focus target and type text into what has focus, a key at a time, as key_rhythm()
-    says. A character the keyboard has no key for (é, an emoji) is put in as
-    Playwright's typing puts it. Bounded as Playwright's typing was, by
+    says, at the service's pace (base.at_pace). A character the keyboard has no key
+    for (é, an emoji) is put in as Playwright's typing puts it. Bounded as Playwright's typing was, by
     ACTION_TIMEOUT_MS and KEY_S a character."""
     limit = ACTION_TIMEOUT_MS / 1000 + len(text) * KEY_S
     try:
@@ -274,7 +274,7 @@ async def type_keys(page, target, text):
                     # answering cannot hold the session past the action's bound.
                     try:
                         await page.keyboard.down(ch)
-                        await asyncio.sleep(hold)
+                        await asyncio.sleep(at_pace(hold))
                     except BaseException:
                         with contextlib.suppress(Exception):
                             await asyncio.wait_for(page.keyboard.up(ch), KEY_RELEASE_S)
@@ -283,7 +283,7 @@ async def type_keys(page, target, text):
                 else:
                     await page.keyboard.type(ch)
                 if gap:
-                    await asyncio.sleep(gap)
+                    await asyncio.sleep(at_pace(gap))
     except TimeoutError:
         raise PlaywrightTimeout("Timeout %dms exceeded while typing" % (limit * 1000)) from None
 
@@ -302,6 +302,13 @@ async def act_navigate(s, body):
 
 @action("back")
 async def act_back(s, body):
+    try:
+        await went_back(s)
+    finally:
+        s.load_over()
+
+
+async def went_back(s):
     page = s.page()
     before = s.mark()
     try:
@@ -312,7 +319,7 @@ async def act_back(s, body):
         if s.refused == before[5]:
             s.note("back failed: %s" % first_line(exc))
     if not await s.failed_since(before) and s.commits != before[1]:
-        await s.after_load(page, paced=s.requested != before[0])
+        await s.after_load(page, before)
 
 
 @action("snapshot")
@@ -410,7 +417,7 @@ async def act_scroll(s, body):
         steps = min(6, abs(dy) // 400 + 1)
         for _ in range(steps):
             await page.mouse.wheel(0, dy / steps)
-            await page.wait_for_timeout(random.randint(80, 250))
+            await page.wait_for_timeout(round(at_pace(random.randint(80, 250))))
     await s.settle(page, before)
 
 

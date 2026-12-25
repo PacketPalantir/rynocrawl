@@ -721,6 +721,7 @@ async def t_tls(http, fx):
     try:
         handoff.HANDOFF_TLS_CERT, handoff.HANDOFF_TLS_KEY = cert, key
         expect(tls.handoff_tls_files() == (key, cert), "HANDOFF_TLS_CERT and _KEY were not used")
+        expect(tls.authority_fingerprint() is None, "the reply names an authority the service did not make")
     finally:
         handoff.HANDOFF_TLS_CERT = handoff.HANDOFF_TLS_KEY = None
     try:

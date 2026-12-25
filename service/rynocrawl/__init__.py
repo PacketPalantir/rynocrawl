@@ -47,10 +47,10 @@ caller written for Firecrawl needs no changes.
 How a load behaves:
   - A User-Agent in the request headers is ignored, because overriding it would
     contradict the fingerprint.
-  - metadata.statusCode is the status of the last main-frame document. Bot walls
-    such as DataDome answer 403 with a challenge, solve it in JavaScript and
-    then navigate to the real page, so the first status would report a block
-    for a page that loaded.
+  - metadata.statusCode is the status of the last main-frame document. Some bot
+    walls answer 403 with a challenge, solve it in JavaScript and then navigate
+    to the real page, so the first status would report a block for a page that
+    loaded.
   - While the page still looks like a challenge, the service waits up to
     CHALLENGE_WAIT_MS for it to clear.
   - A site the browser cannot reach at all (a timeout, a reset or a refused
@@ -152,4 +152,4 @@ read, so the check does not see a secret shown only inside one.
 # The release this tree is: tagged v<version> on the commit that sets it, and
 # reported on GET / and in the start line. The MCP client's VERSION is the same
 # number, and its tests fail when the two differ.
-__version__ = "0.3.0"
+__version__ = "0.3.1"

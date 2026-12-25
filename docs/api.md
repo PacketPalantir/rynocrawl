@@ -210,6 +210,16 @@ A bot wall that answers 403 with a challenge and then loads the real page
 reports the real page's status in `statusCode`. A page that loaded with any
 status answers HTTP 200: `statusCode` and `error` say what the site answered.
 
+A page still walled after the challenge wait answers HTTP 200 with the wall's
+own text. Its `warning` starts with "the page is still a bot wall" and says how
+long the service now leaves the site alone. A page that answers 403, 429 or 503
+and does not say it is a wall is treated as one all the same. Its `warning`
+starts with "the page still reads as blocked", since the text may be the site's
+own error page. On a service with `HANDOFF_PORT`, the warning also says when a
+browser session can still load the site to
+[hand it to a person](configuration.md#the-grace-on-a-walled-site). It does not
+for a plain 429 or 503.
+
 ### Files
 
 - A PDF is read from the response's own bytes, in the same load. `markdown`
@@ -835,11 +845,15 @@ Firecrawl's v2 API that agents use to read the web. Request and response
 fields were tested against self-hosted Firecrawl 2.11.900 and `firecrawl-py`
 4.17.0.
 
-- `firecrawl-py` and Open WebUI's Firecrawl loader work with rynocrawl once
-  they point at it. Both send what [the gate](#what-a-caller-sends) asks
-  for. Their API key arrives as `Authorization: Bearer <key>`. Without
+- `firecrawl-py`'s `scrape()`, `search()` and `map()`, and Open WebUI's
+  Firecrawl loader, work with rynocrawl once they point at it. Both send what
+  [the gate](#what-a-caller-sends) asks for. Their API key arrives as `Authorization: Bearer <key>`. Without
   `API_KEYS`, the API does not read it. Any value works. With `API_KEYS`,
   give each client a key of its own.
+- `firecrawl-py`'s `crawl()` and `start_crawl()` do not work. They send
+  `regexOnFullURL`, which the API refuses as an unrecognized key before it
+  loads a page. The SDK also expects a job's `id` in the reply, to poll. Post
+  to [`/v2/crawl`](#crawl) instead.
 - Upstream's `firecrawl-mcp` does not work. Since its version 3.25.0, its
   search sends `toolDetail` and `domainTools`, and the API refuses each as an
   unrecognized key. rynocrawl's own [MCP client](../mcp/README.md) takes its

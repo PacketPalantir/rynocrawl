@@ -46,7 +46,7 @@ harness.load_service(
 
 from aiohttp import web
 
-from rynocrawl import actions, browser, session_port
+from rynocrawl import actions, base, browser, session_port
 
 # Each target records where each click on it landed, against its first box at that
 # moment, and #cover records any click that reached it. The keys record when each
@@ -297,10 +297,12 @@ def rhythm(keys, field):
 
 
 async def t_typing(http, fx):
-    """Typed keys are held and spaced each for a time of their own, and type what was sent."""
+    """Typed keys are held and spaced each for a time of their own, and type what was sent.
+    The harness takes the pace out of typing (base.PACE_SCALE); this puts it back."""
     text = "Hello there, General Kenobi! 42 apples & café for 3."
     note = "first line\nsecond line"
     a = await agent(http)
+    base.PACE_SCALE = 1.0
     try:
         await a.act("type", ref=ref(a.snapshot, "textbox", "Words"), text=text)
         await a.act("type", ref=ref(a.snapshot, "textbox", "Notes"), text=note)
@@ -308,6 +310,7 @@ async def t_typing(http, fx):
         notes = await a.page.evaluate("document.getElementById('notes').value")
         o = await a.out()
     finally:
+        base.PACE_SCALE = 0.0
         await call(http, "/session/close", {"id": a.id})
     expect(words == text, "the field holds %r" % words)
     expect(notes == note, "the textarea holds %r" % notes)

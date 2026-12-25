@@ -111,6 +111,9 @@ out after `SESSION_IDLE_S`.
 
 - An action on an id that the token does not hold answers 404, in the same
   words as an id that never existed.
+- An action on a session whose browser died answers 410: "the browser
+  restarted and the session went with it; open another". The session is
+  closed, and its id answers 404 from then on.
 - `POST /session/open` answers 409 when the token is at its limit. The answer
   carries `sessions`, the age and idle time of each open session, and no ids.
 - `POST /session/open` also answers 409 when the same `account` is already
@@ -280,9 +283,9 @@ page's text.
 
 A `browse` session refuses every request but GET, HEAD and OPTIONS, including
 requests from the page's own scripts. The one exception is a bot wall's
-challenge answer: a request to a challenge vendor's host, such as
-`challenges.cloudflare.com`, or to `/cdn-cgi/challenge-platform/` on the
-registrable domain of the page that sends it.
+challenge answer: a request to a host that serves challenges, or to a
+challenge's path on the registrable domain of the page that sends it.
+`CHALLENGE_POSTS` in `service/rynocrawl/session.py` lists both.
 
 The rule reads each request as the page sent it. A site that answers its own
 challenge POST with a 307 or 308 sends the browser on, with the same POST, to
@@ -336,8 +339,9 @@ it, finishes the page, and hands the session back. The body's other fields:
 The reply carries the `link`, which no other reply repeats, and the
 handoff's state. It carries a `fingerprint` too: when the service made the
 port's certificate, the fingerprint of the certificate authority each device
-trusts. [Configuration](configuration.md#the-ports-certificate) says how a
-device trusts it. `GET /session/handoff?id=<id>&wait=<seconds>` reads the
+trusts. With `HANDOFF_TLS_CERT` or `HANDOFF_TLS=off` it is `null`.
+[Configuration](configuration.md#the-ports-certificate) says how a
+device trusts the authority. `GET /session/handoff?id=<id>&wait=<seconds>` reads the
 state. With `wait`, from 0 to 50, it answers as soon as the state changes, or
 when the time is up.
 
@@ -376,7 +380,7 @@ clicks, keys and scrolling. The VNC view moves the session into a browser on
 an X server of its own for the length of the handoff, and the person drives
 it with their own pointer. It loads the page once on the way in. It is in
 the `-vnc` image alone.
-[Configuration](configuration.md#the-vnc-image) says how to build it.
+[Configuration](configuration.md#the--vnc-image) says how to build it.
 
 ### What the person sees
 
@@ -432,6 +436,24 @@ check of the page's fields fails ends as `failed`, and each action on the
 session answers 409 `UNSWEPT` until a check succeeds. While a handoff is
 live, `GET /session` returns the session's id, its ages and the handoff's
 state.
+
+The same check runs before each click, Enter and space a person sends. When
+it cannot read a frame of the page, that input is dropped. A page that asks
+the browser to isolate it (`Cross-Origin-Opener-Policy: same-origin` with
+`Cross-Origin-Embedder-Policy`) puts another site's frame where the service
+cannot read it. Some bot walls' challenges are such pages. The VNC view's browser
+turns that isolation off, so a person can click and type there. The live view
+shows the session's own browser, which keeps it on: use `view: vnc` for such a
+page. A page that asks for isolation can tell that the VNC view's browser did
+not give it, and one that needs `SharedArrayBuffer` does not work there. A
+live-view handoff that ends on such a page, with another site's frame still on
+it, ends as `failed`.
+
+After a session's first handoff, the check also runs before each reply to the
+agent. A navigation to such a page then answers 409 `UNSWEPT`. When the page is
+a wall the service holds for the session, the error says so, and a handoff with
+`view: vnc` can still be asked for. `navigate` runs on a page that cannot be
+checked, so the session can leave it.
 
 The field a person types into stays masked as a whole, whatever the agent
 later does to its value. The person can still copy and paste what they typed

@@ -3,6 +3,63 @@
 Each release is tagged `v<version>` on the commit that sets its version.
 [Releases](docs/development.md#releases) describes how a release is cut.
 
+## 0.3.1 - 2026-12-24
+
+A person can clear a bot wall's checkbox challenge in the VNC view. An agent
+whose scrape met a bot wall can hand that wall to a person without waiting out
+the site's cooldown. A browser that stops loading pages can restart itself.
+
+### The handoff
+
+- Clicks reach a bot wall's challenge in the VNC view. Before, every click was
+  dropped on a page that isolates itself, as some challenges do, because the
+  service could not check the frame that holds the checkbox. The VNC view's
+  browser now turns off cross-origin isolation, which put that frame out of
+  reach. A page that asks for isolation can tell. The headless browser keeps
+  it on, so the live view still drops clicks on such a page.
+- A session that can ask for a handoff may load a cooling site once, so that a
+  person can finish its wall. The site is then held for the session for
+  `HANDOFF_GRACE_S`. A load with no wall ends the cooldown.
+- A handoff asked for after `HANDOFF_GRACE_S` still holds the site. Before, the
+  person got a blank tab in the VNC view, and the site refused their loads.
+- A plain 429 or 503 starts the site's cooldown at once and offers no handoff.
+  A person cannot get past a rate limit or a site that is down.
+- The VNC view opens on a page with a frame the headless browser cannot read,
+  after the agent has typed a secret or a person has typed in an earlier
+  handoff. Before, it answered 409. The view checks every frame itself before
+  it shows the page.
+- The 409 `UNSWEPT` says when the page is a wall that a handoff can still
+  clear. `navigate` leaves a page that cannot be checked.
+- With `HANDOFF_TLS_CERT`, the handoff reply's `fingerprint` is null, since there
+  is no authority of the service's own to trust.
+
+### The service
+
+- `RELAUNCH_STUCK`, off by default, restarts a browser that runs and loads
+  nothing. When API loads of three sites in a row time out, the service has
+  the browser load a page of its own. A browser that fails is restarted once
+  nothing is using it. An exit that is down does not cause a restart.
+- A scrape whose page is still blocked carries a `warning`. It says whether the
+  page is a bot wall, how long the site is left alone, and whether a browser
+  session can still load it.
+- A `json` format whose schema has a `$ref` that points at nothing in it is a
+  400 before the page loads. Before, it failed after the model's call.
+
+### The client
+
+- With `--token-file`, the session token's file is read at each call, so a
+  changed token works at once.
+- With the handoff on, the client tells the agent to start a page that needs a
+  sign-in, or that may show a bot wall, in a browser session. It also says that
+  a bot wall's challenge may need the VNC view.
+
+### Releases and docs
+
+- A release's image push gets up to five tries.
+- The README's wait for a healthy service no longer gives up on the first try.
+- The docs name the hosts Firefox contacts by itself, and the firecrawl-py
+  calls that work.
+
 ## 0.3.0 - 2026-12-22
 
 A person can take over an agent's browser session, finish a page the agent

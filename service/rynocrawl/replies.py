@@ -24,8 +24,9 @@ import re
 from jsonschema import Draft202012Validator
 from jsonschema.exceptions import best_match
 from jsonschema.validators import validator_for
-from referencing import Registry
+from referencing import Registry, Resource
 from referencing.exceptions import Unresolvable
+from referencing.jsonschema import DRAFT202012
 
 from .injection import CUT_MARK, injection_rules, spelled, split_runs, text_rules
 
@@ -46,25 +47,68 @@ def validator(schema):
     return cls(schema, registry=NO_RETRIEVAL)
 
 
-def refs(schema):
-    """Every $ref, $dynamicRef and $recursiveRef string anywhere in schema.
+# The keywords whose value is data, and those whose value maps names to schemas, where
+# a key such as default is a name.
+DATA = ("const", "enum", "default", "examples")
+NAMES = ("properties", "patternProperties", "$defs", "definitions", "dependentSchemas", "dependencies")
+
+
+def refs(schema, data=True):
+    """Every $ref, $dynamicRef and $recursiveRef string anywhere in schema, or without
+    data, those outside the values of DATA.
 
     The data under const, enum, default and examples is read too. A $ref that
     starts with # can point into that data, and the validator then follows what
     it finds there as a schema. A property named enum or default is a schema of
     its own, and its $ref is followed as any other."""
-    found, stack = [], [schema]
+    return [
+        value
+        for node in objects(schema, data)
+        for key, value in node.items()
+        if key in ("$ref", "$dynamicRef", "$recursiveRef") and isinstance(value, str)
+    ]
+
+
+def objects(schema, data=True):
+    """Every object in schema, itself included, or without data, those outside the values
+    of DATA. A property named as one of those keywords is a schema like any other."""
+    stack = [(schema, False)]
     while stack:
-        node = stack.pop()
+        node, names = stack.pop()
         if isinstance(node, list):
-            stack.extend(node)
+            stack.extend((item, False) for item in node)
         elif isinstance(node, dict):
+            yield node
             for key, value in node.items():
-                if key in ("$ref", "$dynamicRef", "$recursiveRef") and isinstance(value, str):
-                    found.append(value)
-                else:
-                    stack.append(value)
-    return found
+                if data or names or key not in DATA:
+                    stack.append((value, not names and key in NAMES))
+
+
+def rebased(schema):
+    """Whether anything below schema's root holds an $id, or a draft 4 id. A reference
+    under one is read against it, and not against the root. An id in example data
+    is a value, and says nothing."""
+    return any(
+        isinstance(node.get("$id"), str) or isinstance(node.get("id"), str)
+        for node in objects(schema, data=False)
+        if node is not schema
+    )
+
+
+def dangling(schema, named):
+    """The first of named, references that start with #, that points at nothing in schema,
+    or None. A schema that is rebased() is left to the reply's check, since a reference
+    in it may be good against an $id and not against the root."""
+    if not named or rebased(schema):
+        return None
+    root = Resource.from_contents(schema, default_specification=DRAFT202012)
+    resolver = NO_RETRIEVAL.resolver_with_root(root)
+    for ref in named:
+        try:
+            resolver.lookup(ref)
+        except Unresolvable:
+            return ref
+    return None
 
 
 def short(text):
@@ -75,9 +119,11 @@ def schema_problem(schema):
     """Why schema cannot be used, in the words a 400 gives, or None when it can.
 
     It must be valid JSON Schema by the metaschema of its draft, with formats
-    checked. A pattern must compile. Each reference must point inside it.
+    checked. A pattern must compile. Each reference must point at something inside it:
+    one that does not would otherwise be found after the model's call is made.
     """
-    for ref in refs(schema):
+    named = refs(schema)
+    for ref in named:
         if not ref.startswith("#"):
             return (
                 "the schema's $ref %r points outside it. A $ref here starts with #, such as "
@@ -91,7 +137,10 @@ def schema_problem(schema):
     except RecursionError:
         return "the schema nests too deeply to check"
     if error is None:
-        return None
+        # A $ref in example data is followed only when another points into that data,
+        # so one that resolves to nothing there is the reply's check to find.
+        lost = dangling(schema, refs(schema, data=False))
+        return lost and "the schema's $ref %r points at nothing in it" % lost[:200]
     where = "/".join(str(p) for p in error.absolute_path)
     at = " at " + where if where else ""
     return "the schema is not valid JSON Schema%s: %s" % (at, short(error.message))

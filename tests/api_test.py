@@ -221,7 +221,7 @@ async def site_handler(fx, request):
         if path == "/wall":
             return html("<!doctype html><title>Just a moment...</title><p>checking</p>", status=403)
         if path == "/clears":
-            # A challenge that clears itself, as Cloudflare's does, and leaves its cookie.
+            # A challenge that clears itself and leaves its cookie.
             return html(
                 "<!doctype html><title>Just a moment...</title>"
                 "<script>setTimeout(() => location.replace('/'), 300)</script>",

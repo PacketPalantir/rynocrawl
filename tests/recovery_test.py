@@ -4,6 +4,10 @@ it, as an OOM kill of the driver does. A session open in the killed browser is
 closed at its next action, which answers 410, whether or not a scrape has
 relaunched the browser first.
 
+A browser that runs and loads nothing cannot be made to order. Sites that never
+answer stand in for its loads, and for its check, a stand-in that fails. The
+check itself is run on a browser that works, and on one that is frozen.
+
 Never against a real site: tests/harness.py says how the tests are kept off
 real sites, and tests/run.sh runs this file.
 """
@@ -42,7 +46,7 @@ harness.load_service(
     }
 )
 
-from rynocrawl import api, browser, session_port
+from rynocrawl import api, browser, probe, session_port
 
 from aiohttp import web
 
@@ -60,10 +64,19 @@ RECOVERY_S = browser.LAUNCH_S
 # The gap between two scrapes after a kill, as the bench tries them.
 RETRY_S = 0.5
 
+# How long a page that never answers holds its request, and the timeout, in ms, of
+# the loads that wait for one.
+NEVER_S = 6
+SHORT_MS = 2000
+
 COUNT = [0]
 
 
 async def site_handler(fx, request):
+    if request.path.startswith("/never"):
+        await asyncio.sleep(NEVER_S)
+    if request.path.startswith("/dropped"):
+        request.transport.abort()  # the browser names this failure, NS_ERROR_NET_RESET
     COUNT[0] += 1
     body = (
         "<title>Page %d</title><main><h1>Page %d</h1><p>A page of the fixture.</p>"
@@ -249,6 +262,149 @@ async def t_session_browser_killed_relaunched(http, fx):
     await dead_sessions(http, driver_too=False, relaunched=True)
 
 
+async def never(http, host):
+    """A scrape of a page on host that never answers, which must time out."""
+    async with http.post(
+        harness.API + "/v2/scrape",
+        json={"url": site("/never", host), "formats": ["markdown"], "timeout": SHORT_MS},
+    ) as r:
+        b = await r.json(content_type=None)
+    status = b.get("data", {}).get("metadata", {}).get("statusCode")
+    expect(r.status == 200 and status == 504, "a page that never answers: %s %s" % (r.status, b))
+
+
+@contextlib.contextmanager
+def stuck_setting(on=True, load_s=0.0, check: Any = None):
+    """RELAUNCH_STUCK as on says, with loads that count from load_s seconds. Yields the
+    checks made: check answers them, or with none the real one does."""
+    was = browser.RELAUNCH_STUCK, browser.STUCK_LOAD_S, probe.loads
+    checks: list[bool] = []
+
+    async def counted(which, seconds):
+        works = await (check or was[2])(which, seconds)
+        checks.append(works)
+        return works
+
+    browser.RELAUNCH_STUCK, browser.STUCK_LOAD_S, probe.loads = on, load_s, counted
+    holder.timed_out.clear()
+    try:
+        yield checks
+    finally:
+        browser.RELAUNCH_STUCK, browser.STUCK_LOAD_S, probe.loads = was
+        holder.timed_out.clear()
+
+
+async def checked():
+    """The check under way, if there is one, waited out."""
+    if holder.checking is not None:
+        await asyncio.wait_for(asyncio.shield(holder.checking), browser.PROBE_S + 10)
+
+
+async def fails(which, seconds):
+    return False
+
+
+SITES = ("site.test", "other.test", "inside.test")
+
+
+async def t_stuck(http, fx):
+    """Loads that time out on three sites in a row have the browser checked, and one that
+    fails the check is relaunched, once, and not under an open session."""
+    expect(browser.RELAUNCH_STUCK is False, "RELAUNCH_STUCK is on by default")
+    ok, why = await scrape(http, "/before")
+    expect(ok, "before: %s" % why)
+    first = holder.browser
+    with stuck_setting(check=fails) as checks:
+        for host in SITES[:2]:
+            await never(http, host)
+        await checked()
+        expect(not checks and holder.browser is first, "two sites were enough")
+        st, b = await session_call(http, "open", {"url": site("/held")})
+        expect(st == 200, "open answered %s: %s" % (st, b))
+        await never(http, SITES[2])
+        await checked()
+        await asyncio.sleep(1)
+        expect(checks == [False], "the checks made: %s" % checks)
+        expect(holder.spoiled and holder.browser is first, "relaunched under an open session")
+        st, closed = await session_call(http, "close", {"id": b["id"]})
+        expect(st == 200, "close answered %s: %s" % (st, closed))
+        ok, why = await scrape(http, "/after")
+        expect(ok and holder.browser is not first, "the browser was not relaunched: %s" % why)
+        second = holder.browser
+        ok, why = await scrape(http, "/again")
+        expect(ok and holder.browser is second and len(checks) == 1, "relaunched twice: %s" % why)
+
+
+async def t_slow_sites(http, fx):
+    """A browser that works passes the check, so three sites that never answer, as with an
+    exit that is down, relaunch nothing."""
+    ok, why = await scrape(http, "/before")
+    expect(ok, "before: %s" % why)
+    first = holder.browser
+    with stuck_setting() as checks:
+        for host in SITES:
+            await never(http, host)
+        await checked()
+        expect(checks == [True], "the checks made: %s" % checks)
+        ok, why = await scrape(http, "/after")
+        expect(ok and holder.browser is first and not holder.spoiled, "relaunched: %s" % why)
+
+
+async def t_no_check(http, fx):
+    """No check is made with the setting off, for one site however often, when a load
+    gets through in between, when the browser names the failure, and for loads
+    too short to count."""
+    ok, why = await scrape(http, "/before")
+    expect(ok, "before: %s" % why)
+    with stuck_setting(on=False, check=fails) as checks:
+        for host in SITES:
+            await never(http, host)
+        expect(not checks and not holder.timed_out, "checked with the setting off")
+    with stuck_setting(check=fails) as checks:
+        for _ in range(4):
+            await never(http, SITES[0])
+        expect(len(holder.timed_out) == 1, "one site counts as %s" % holder.timed_out)
+        await never(http, SITES[1])
+        ok, why = await scrape(http, "/between")
+        expect(ok and not holder.timed_out, "a load that got through left %s: %s" % (holder.timed_out, why))
+        for host in SITES[:2]:
+            await never(http, host)
+        ok, why = await scrape(http, "/dropped")
+        expect(not ok and "NS_ERROR" in why, "a dropped connection: %s" % why)
+        expect(not holder.timed_out, "a failure the browser named left %s" % holder.timed_out)
+        await never(http, SITES[2])
+        await checked()
+        expect(not checks, "the checks made: %s" % checks)
+    with stuck_setting(load_s=10, check=fails) as checks:
+        for host in SITES:
+            await never(http, host)
+        expect(not holder.timed_out and not checks, "loads of %d ms counted" % SHORT_MS)
+
+
+async def t_check(http, fx):
+    """The check passes on a browser that works, reaches no site, and fails on one that is
+    frozen, in its time."""
+    ok, why = await scrape(http, "/before")
+    expect(ok, "before: %s" % why)
+    hits = COUNT[0]
+    expect(await probe.loads(holder.browser, browser.PROBE_S), "a browser that works failed the check")
+    expect(COUNT[0] == hits, "the check reached the site")
+    pids = [pid for pid in browser.processes(holder.manager) if pid != browser.driver_pid(holder.manager)]
+    for pid in pids:
+        os.kill(pid, signal.SIGSTOP)
+    try:
+        started = time.monotonic()
+        expect(not await probe.loads(holder.browser, 3), "a frozen browser passed the check")
+        took = time.monotonic() - started
+        expect(took < 3 + probe.SHUT_S + 2, "the check of a frozen browser took %.1f s" % took)
+    finally:
+        for pid in pids:
+            with contextlib.suppress(OSError):
+                os.kill(pid, signal.SIGCONT)
+    ok, why = await scrape(http, "/after")
+    expect(ok, "after: %s" % why)
+
+
 async def main():
     global SESSION_API
     fx = Fixture(site_handler)
@@ -260,6 +416,10 @@ async def main():
     await tcp.start()
     SESSION_API = "http://127.0.0.1:%d" % harness.bound_port(tcp)
     tests = [
+        ("a stuck browser is relaunched", t_stuck),
+        ("slow sites leave a stuck check passed", t_slow_sites),
+        ("what starts no stuck check", t_no_check),
+        ("the stuck check itself", t_check),
         ("the browser's processes killed", t_browser_killed),
         ("the driver and all under it killed", t_driver_killed),
         ("sessions open when the driver is killed", t_session_driver_killed),

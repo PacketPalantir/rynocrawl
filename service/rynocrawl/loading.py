@@ -13,7 +13,7 @@ from dataclasses import dataclass, field, replace
 from playwright.async_api import TimeoutError as PlaywrightTimeout
 
 from . import urls
-from .base import log, megabytes, registrable_domain, whole, write_site_jar
+from .base import at_pace, log, megabytes, registrable_domain, whole, write_site_jar
 from .browser import CLOSE_S, MAX_PAGES, holder, pages
 from .pacing import Refused
 from .psl import is_suffix
@@ -101,6 +101,10 @@ class LoadFailed(Exception):
         self.navigations = navigations
 
 
+class OutOfTime(RuntimeError):
+    """A load whose request ran out of time: see out_of_time()."""
+
+
 class NoBrowser(RuntimeError):
     """A load that never had a browser: its wait for one ran out of time, or the launch
     failed. No request was made, so the site saw nothing."""
@@ -175,11 +179,16 @@ def out_of_time(how, doing=""):
     """The error of a load whose request ran out of time. It names the caller's
     timeout, and is worded as Playwright words its own, so UNREACHABLE maps it
     to a 504."""
-    return RuntimeError("Timeout %dms exceeded%s" % (how.timeout, doing and " while " + doing))
+    return OutOfTime("Timeout %dms exceeded%s" % (how.timeout, doing and " while " + doing))
 
 
 async def act_human(page, rounds=None):
-    """Wander, scroll and linger like a person reading, each by a random amount."""
+    """Wander, scroll and linger like a person reading, each by a random amount, at
+    the service's pace (base.at_pace)."""
+
+    async def linger(low, high):
+        await page.wait_for_timeout(round(at_pace(random.randint(low, high))))
+
     # A page mid-navigation cannot be acted on; reading it still works.
     with contextlib.suppress(Exception):
         width, height = await asyncio.wait_for(
@@ -187,12 +196,12 @@ async def act_human(page, rounds=None):
         )
         for _ in range(rounds or random.randint(2, 4)):
             await page.mouse.move(random.uniform(0.1, 0.9) * width, random.uniform(0.15, 0.85) * height)
-            await page.wait_for_timeout(random.randint(150, 600))
+            await linger(150, 600)
         if rounds is None:
             for _ in range(random.randint(1, 2)):
                 await page.mouse.wheel(0, random.randint(250, 900))
-                await page.wait_for_timeout(random.randint(400, 1200))
-            await page.wait_for_timeout(random.randint(500, 2000))
+                await linger(400, 1200)
+            await linger(500, 2000)
 
 
 async def title_of(page):
@@ -205,6 +214,19 @@ async def title_of(page):
 def challenged(response, title):
     status = response.status if response is not None else None
     return status in CHALLENGE_STATUS or bool(CHALLENGE_TITLE.search(title or ""))
+
+
+def named_wall(response, title):
+    """Whether a page that reads as blocked says it is a bot wall's challenge, in its title
+    or in a header."""
+    mitigated = response is not None and "cf-mitigated" in response.headers
+    return mitigated or bool(CHALLENGE_TITLE.search(title or ""))
+
+
+def finishable(response, title):
+    """Whether a page that reads as blocked is one a person could get past. A 429 or a 503
+    that does not say it is a challenge is a rate limit, or a site that is down."""
+    return named_wall(response, title) or response is None or response.status not in (429, 503)
 
 
 async def wait_out(page, doc_of, human, spare=None):
@@ -369,7 +391,8 @@ async def outcome(page, doc, files, began=False):
     text and, with files, XML and feeds. began says the page started as a challenge;
     "wall" is the vendor guess the outcome log carries. Raises FileProblem for a page
     or a response over its size limit."""
-    still_blocked = challenged(doc, await title_of(page))
+    title = await title_of(page)
+    still_blocked = challenged(doc, title)
     wall = await wall_of(page, doc)
     content = None
     landed = page.url
@@ -391,6 +414,8 @@ async def outcome(page, doc, files, began=False):
         "blocked": still_blocked,
         "challenged": began,
         "wall": wall,
+        "named": named_wall(doc, title),
+        "finishable": finishable(doc, title),
     }
 
 
@@ -473,10 +498,28 @@ def reaped(task):
         task.exception()
 
 
+def timed_out(exc):
+    """Whether a load failed because its time ran out, the browser's own waits included."""
+    late = (OutOfTime, PlaywrightTimeout)
+    return isinstance(exc, late) or isinstance(exc.__cause__, late)
+
+
 async def slotted(browser, url, how):
-    """visit(), then the load's count and its page slot given back."""
+    """visit(), then the load's count and its page slot given back. The holder is told
+    how the load ended first, but for one that was stopped: render() stops a load
+    at its deadline and says so itself, and any other stop says nothing of the
+    browser."""
+    began = time.monotonic()
     try:
-        return await visit(browser, url, how)
+        result = await visit(browser, url, how)
+        holder.load_answered()
+        return result
+    except Exception as exc:
+        if timed_out(exc):
+            holder.load_timed_out(registrable_domain(url), time.monotonic() - began)
+        else:
+            holder.load_answered()
+        raise
     finally:
         holder.end()
         pages.release()
@@ -603,6 +646,7 @@ async def render(url, how, deadline=None):
         pages.release()
         raise
     # From here the count and the slot are the task's to give back.
+    began = time.monotonic()
     task = asyncio.create_task(slotted(browser, url, how))
     LOADS.add(task)
     task.add_done_callback(reaped)
@@ -612,6 +656,7 @@ async def render(url, how, deadline=None):
         task.cancel()
         raise
     if not done:
+        holder.load_timed_out(registrable_domain(url), time.monotonic() - began)
         task.cancel()
         log.warning("load of %s stopped at its timeout of %dms", registrable_domain(url), how.timeout)
         raise out_of_time(how, "loading: the load was stopped")
