@@ -101,7 +101,7 @@ def regex(payload):
 def pdf(payload):
     """A PDF's text and metadata, or why it cannot be read (rynocrawl/pdf.py);
     payload["data"] is the file as base64."""
-    # Loaded here, so only the child that reads PDFs carries pypdf.
+    # Loaded on first use, as each job's module is. document.py imports pdf.py too.
     reader = importlib.import_module("rynocrawl.pdf")
     return reader.read(base64.b64decode(payload["data"]))
 

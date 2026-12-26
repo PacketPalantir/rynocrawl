@@ -72,7 +72,7 @@ SETTINGS = {
 LOADED_AT = time.monotonic()
 harness.load_service(SETTINGS)
 
-from rynocrawl import api, browser, session_port
+from rynocrawl import api, browser, playwright_private, session_port
 
 from aiohttp import web
 
@@ -348,7 +348,7 @@ async def recovery(http, mode):
     mode "browser" kills the browser's own processes and leaves Playwright's driver, as a crashed
     browser does. Mode "driver" kills the driver too, and so every process under it."""
     before = snapshot()
-    driver = browser.driver_pid(browser.holder.manager)
+    driver = playwright_private.driver_pid(browser.holder.manager)
     pids = [p for p in browser_pids() if mode == "driver" or p != driver]
     for pid in pids:
         with contextlib.suppress(OSError):

@@ -11,8 +11,8 @@ from urllib.parse import urlsplit
 from . import pdf, worker
 from .base import log, number
 from .browser import MAX_PAGES
-from .loading import REASONS
-from .reading import FileProblem, is_raw
+from .loading import EMPTY_STATUS, REASONS
+from .reading import FileProblem, is_raw, text_of
 from .injection import (
     CUT_MARK,
     flag_text,
@@ -42,7 +42,7 @@ CONVERT_MAX_S = number("CONVERT_MAX_S", 30.0, 0.1, 3600)
 CONVERT_LANES = max(2, min(MAX_PAGES, os.cpu_count() or 1))
 
 
-# What is repeated of a Content-Type header.
+# What a refusal repeats of a Content-Type header.
 TYPE_TOKEN = re.compile(r"[\w.+/-]{1,60}", re.ASCII)
 
 
@@ -100,6 +100,16 @@ def download_kind(ctype):
     return found.group(0)
 
 
+def as_text(result):
+    """result, with a downloaded text response decoded into "content". Firefox saves the
+    types it has no viewer for, such as application/rss+xml and application/ld+json, so
+    they arrive as a download's bytes. A gzipped file stays a download."""
+    body, ctype = result.get("body"), result.get("contentType") or ""
+    if body is None or body.startswith((b"%PDF-", b"\x1f\x8b")) or not is_raw(ctype):
+        return result
+    return {**result, "body": None, "content": text_of(body, {"content-type": ctype})}
+
+
 def is_pdf(result):
     """True for a load that brought a PDF's bytes; FileProblem for any other download."""
     body = result.get("body")
@@ -118,7 +128,7 @@ def is_pdf(result):
 class Content:
     """What one load holds, before it goes into the formats asked for.
 
-    html is None for a file, which has none, and for a page whose cut markdown
+    html is None for a PDF, which has none, and for a page whose cut markdown
     still tripped a rule, which withholds it.
     """
 
@@ -230,6 +240,7 @@ def document(result, source, shape, pdf_read=None):
     removed, and the raw page is always withheld (formatted). The address the load
     ended at and its Content-Type header are the site's words too, and are scanned
     and cut as the page's own metadata is."""
+    result = as_text(result)
     status = result["status"]
     final = result.get("url") or source
     content = content_of(result, final, shape, pdf_read)
@@ -242,7 +253,7 @@ def document(result, source, shape, pdf_read=None):
     ncut = (ctype != (result.get("contentType") or "")) + (address != final)
     report = with_metadata(content.report, type_rules | address_rules, ncut)
     meta.update({"url": address, "sourceURL": source, "statusCode": status, "contentType": ctype})
-    if status != 200:
+    if status not in (200, *EMPTY_STATUS):
         meta["error"] = REASONS.get(status, "No response" if status is None else "HTTP error")
     if report:
         meta["injection"] = report
@@ -278,9 +289,10 @@ async def make_document(result, source, shape, deadline=None):
     Past CONVERT_MAX_S the worker is killed and the load is a FileProblem. The
     next conversion starts a new worker.
 
-    deadline is the request's, a monotonic time. The wait for a worker and both
-    jobs end at it, and one that it cuts short raises worker.Late, which is the
+    deadline is the request's, a monotonic time. The wait for a worker and each
+    job end at it, and one that it cuts short raises worker.Late, which is the
     request's timeout and says nothing of the file."""
+    result = as_text(result)
     is_file = is_pdf(result)
     pdf_read = await read_pdf(result["body"], deadline) if is_file else None
     sent = {k: result.get(k) for k in ("content", "url", "status", "contentType")}
@@ -319,13 +331,22 @@ def failed_document(url, formats, status, error):
     return out
 
 
+def was_loaded(meta):
+    """Whether a page's metadata tells of a load that was made. A 429 from the Pacer, which
+    refused the load, carries the Pacer's reason. The site's own carries REASONS[429]."""
+    return meta.get("statusCode") != 429 or meta.get("error") == REASONS[429]
+
+
 CRAWL_SKIPS = {
     "TARGET_REFUSED": "it is not a public address",
     "RESULTS_PAGE_REFUSED": "it is a search engine's results page",
     "URL_AMBIGUOUS": "its URL's host reads two ways",
     "FILE_UNREADABLE": "it is a file this service does not read",
+    "TOO_LARGE": "it is larger than this service loads",
     "SCRAPE_FAILED": "it could not be loaded",
 }
+# The skips whose page was asked for from its site. The rest are refused before a load.
+CRAWL_LOADED = frozenset({"FILE_UNREADABLE", "TOO_LARGE", "SCRAPE_FAILED"})
 
 
 def crawl_skip(link, code):

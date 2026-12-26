@@ -6,12 +6,15 @@ real sites, and tests/run.sh runs this file.
 """
 
 import asyncio
+import concurrent.futures
+import contextlib
+import glob
 import json
-import logging
 import os
 import re
 import stat
 import sys
+import tempfile
 import time
 import types
 from typing import Any
@@ -19,7 +22,7 @@ from typing import Any
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import harness
-from harness import Fixture, Outcomes, expect, expect_outcomes, site
+from harness import Fail, Fixture, Outcomes, alive, expect, expect_outcomes, post, site
 
 harness.load_service(
     {
@@ -45,6 +48,7 @@ from rynocrawl import (
     loading,
     mapping,
     pacing,
+    playwright_private,
     reading,
     session,
     visible,
@@ -142,6 +146,22 @@ async def site_handler(fx, request):
         except ConnectionError:
             pass  # the browser stopped the download
         return response
+    if path == "/downloads":
+        # A page that saves six files of 3 MB by itself once it is shown.
+        return html(
+            "<!doctype html><title>Files</title><p>the page itself</p><script>"
+            "const data = new Uint8Array(3 << 20);"
+            "function save(i) { const a = document.createElement('a');"
+            " a.href = URL.createObjectURL(new Blob([data])); a.download = 'f' + i;"
+            " document.body.append(a); a.click(); }"
+            "for (let i = 0; i < 6; i++) setTimeout(save, 50 * i, i);</script>"
+        )
+    if path == "/nothing":
+        return web.Response(status=204)
+    if path == "/song":
+        return html(
+            "<!doctype html><title>Just a Moment (song) - An encyclopedia</title><p>a 1986 single</p>"
+        )
     if path == "/stall":
         await asyncio.sleep(20)
         return html("<!doctype html><title>Stalled</title><p>stalled page</p>")
@@ -153,7 +173,7 @@ async def site_handler(fx, request):
     return html("<!doctype html><title>Page %s</title><p>page %s</p>" % (path, path))
 
 
-class Lines(logging.Handler):
+class Lines(harness.Outcomes):
     """The service's log lines that hold a text, while a with block runs."""
 
     def __init__(self, text):
@@ -165,23 +185,6 @@ class Lines(logging.Handler):
         message = record.getMessage()
         if self.text in message:
             self.lines.append(message)
-
-    def __enter__(self):
-        log = harness.service_log()
-        self.was = log.level
-        log.addHandler(self)
-        log.setLevel(logging.INFO)
-        return self
-
-    def __exit__(self, *exc):
-        log = harness.service_log()
-        log.removeHandler(self)
-        log.setLevel(self.was)
-
-
-async def post(http, path, body):
-    async with http.post(harness.API + path, data=json.dumps(body), headers=JSON) as r:
-        return r.status, await r.json(content_type=None)
 
 
 JSON = {"Content-Type": "application/json"}
@@ -236,6 +239,176 @@ class Queue:
 
 
 # -- the tests --------------------------------------------------------------------
+
+
+async def t_own_downloads(http, fx):
+    """The files a page saves by itself are cancelled while the page is open, and its text
+    is read. The first may stay until the load ends: it started before the page was
+    shown, when it could have been the requested URL itself (Watch.on_download). The
+    page is held open, in the visitor's place, until all six have started and no more
+    than that one is on disk. Each cancel comes at the file's start, and then again
+    only once the file is whole, when a cancel alone leaves it there."""
+    for late in (False, True):
+        await own_downloads(http, late)
+
+
+async def own_downloads(http, late):
+    one = 3 << 20
+    started, left = 0, None
+
+    def held():
+        total = 0
+        for where in glob.glob(os.path.join(tempfile.gettempdir(), "playwright-artifacts-*", "*")):
+            with contextlib.suppress(OSError):
+                total += os.path.getsize(where)
+        return total
+
+    async def visitor(page, rounds=None):
+        nonlocal left
+        until = time.monotonic() + 10
+        while time.monotonic() < until and (started < 6 or held() > one):
+            await asyncio.sleep(0.05)
+        left = held()
+
+    patched: Any = loading
+    real_watch: Any = loading.Watch
+    real_visitor = loading.act_human
+    tasks: list[asyncio.Future] = []
+
+    class Watched(real_watch):
+        def on_download(self, download):
+            nonlocal started
+            started += 1
+            if late:
+                tasks.append(asyncio.ensure_future(self.once_whole(download)))
+            else:
+                super().on_download(download)
+
+        async def once_whole(self, download):
+            with contextlib.suppress(Exception):
+                await download.path()
+            super().on_download(download)
+
+    patched.Watch, patched.act_human = Watched, visitor
+    try:
+        d = await scrape(http, site("/downloads"))
+    finally:
+        patched.Watch, patched.act_human = real_watch, real_visitor
+    expect("the page itself" in d["markdown"], "the page: %s" % d)
+    expect(started == 6, "the page started %d files, wanted 6" % started)
+    expect(left is not None and left <= one, "%s bytes of its files stay while the page is open" % left)
+    expect(held() == 0, "%d bytes are left of its files" % held())
+
+
+async def t_no_content(http, fx):
+    """A 204 is an answer with nothing in it."""
+    d = await scrape(http, site("/nothing"))
+    expect(d["metadata"]["statusCode"] == 204 and d["markdown"] == "", "a 204: %s" % d)
+    expect(not d["metadata"].get("error") and not d.get("warning"), "a 204 reads as a failure: %s" % d)
+
+
+async def t_wall_titles(http, fx):
+    """A page about a wall is no wall. One whose whole title is a wall's is, whatever its status."""
+    d = await scrape(http, site("/song"))
+    expect("1986" in d["markdown"] and not d.get("warning"), "the song's page: %s" % d)
+    expect(not pacer.cooling_left("site.test"), "the song's site was left alone")
+
+    def answer(status):
+        return types.SimpleNamespace(status=status, headers={})
+
+    for title in (
+        "Just a moment...",
+        "Just a moment\u2026",
+        "Attention Required! | Example",
+        "Access to this page has been denied",
+        "Access to this page has been denied because we believe you are using a robot",
+        "Checking your browser before accessing shop.test",
+        "Pardon Our Interruption...",
+        "Robot or human?",
+        "Press & Hold to confirm you are a human (and not a bot).",
+        "Verify you are human by completing the action below.",
+    ):
+        expect(loading.challenged(answer(200), title), "%r with a 200 is no wall" % title)
+    for title in (
+        "Just a Moment (song) - An encyclopedia",
+        "How to fix Attention Required errors",
+        "Robot or human? The test every shop runs, explained",
+        "Why sites ask you to verify you are human",
+        "Press and hold: a guide to touch gestures",
+        "",
+    ):
+        expect(not loading.challenged(answer(200), title), "%r with a 200 is a wall" % title)
+        expect(loading.challenged(answer(403), title), "a 403 is not blocked")
+    named = loading.named_wall
+    expect(named(answer(403), "shop.test: just a moment"), "a 403 whose title holds the phrase is unnamed")
+    expect(not named(answer(403), "Forbidden"), "a plain 403 is named a wall")
+
+
+async def t_hung_up_waiting(http, fx):
+    """A caller that goes while its load waits for a page slot has spent nothing: the site
+    saw no request, so the minute, the hour and the site's gap are as they were."""
+    slots = browser.MAX_PAGES
+    for _ in range(slots):
+        await browser.pages.acquire()
+    try:
+        # The slots taken before, by time: one can leave the minute meanwhile, and a
+        # count then falls.
+        minute, hour = set(pacer.recent), set(pacer.hour)
+        load = asyncio.ensure_future(fetch.guarded(site("/x"), loading.Load(), caller="x"))
+        await harness.until(lambda: set(pacer.recent) - minute, 10, "the load did not take its turn")
+        await asyncio.sleep(0.1)  # on to its wait for a page slot
+        load.cancel()
+        await asyncio.gather(load, return_exceptions=True)
+        expect(not set(pacer.recent) - minute and not set(pacer.hour) - hour, "a load never made is counted")
+        expect(pacer.site_next.get("site.test", 0) <= time.monotonic(), "a load never made set a gap")
+        expect(not fx.hits("/x"), "the site was asked")
+    finally:
+        for _ in range(slots):
+            browser.pages.release()
+
+
+async def t_stopped_early(http, fx):
+    """A load stopped while the browser makes its context leaves none behind."""
+    engine = await holder.ensure()
+    was, made, real = list(engine.contexts), asyncio.Event(), engine.new_context
+
+    async def slowly(**options):
+        context = await real(**options)
+        made.set()
+        await asyncio.sleep(0.5)
+        return context
+
+    engine.new_context = slowly
+    try:
+        load = asyncio.ensure_future(fetch.guarded(site("/x"), loading.Load(), caller="x"))
+        await asyncio.wait_for(made.wait(), 10)
+        load.cancel()
+        await asyncio.gather(load, return_exceptions=True)
+        await harness.until(
+            lambda: list(engine.contexts) == was,
+            10,
+            lambda: "%d contexts are left" % (len(engine.contexts) - len(was)),
+        )
+    finally:
+        del engine.new_context
+
+
+async def t_kept_state(http, fx):
+    """A missing jar is no jar. An unreadable one is an error, so that an account is never
+    opened without its cookies and then saved over them."""
+    path = os.path.join(base.DATA_DIR, "sites", "kept.json")
+    expect(browser.kept_state(path) is None, "a missing file")
+    with open(path, "w", encoding="utf-8") as f:
+        f.write('{"cookies": []}')
+    expect(browser.kept_state(path) == {"cookies": []}, "a good file")
+    with open(path, "w", encoding="utf-8") as f:
+        f.write("{")
+    try:
+        browser.kept_state(path)
+        raise Fail("a broken file was read as no file")
+    except ValueError:
+        pass
+    os.remove(path)
 
 
 async def t_spin(http, fx):
@@ -435,6 +608,14 @@ async def t_jar_modes(http, fx):
             os.chmod(path, 0o644)
         base.write_json(old, {"cookies": []})
         expect(mode(old) == 0o600, "a jar written over an old temp file has mode %o" % mode(old))
+        # A stopped load's write goes on in its thread beside the next load's.
+        sizes = [{"cookies": ["x" * n] * 200} for n in range(1, 17)]
+        with concurrent.futures.ThreadPoolExecutor(len(sizes)) as pool:
+            list(pool.map(lambda data: [base.write_json(old, data) for _ in range(20)], sizes))
+        with open(old, encoding="utf-8") as f:
+            expect(json.load(f) in sizes, "writes side by side left a jar no write made")
+        left = [n for n in os.listdir(folders[0]) if n.startswith("old.test") and n.endswith(".tmp")]
+        expect(left == ["old.test.json.tmp"], "temp files left behind: %s" % left)
         os.chmod(old, 0o644)
         base.private_jars()
         for path in (old, account):
@@ -741,10 +922,9 @@ async def t_host(http, fx):
         ("denied.test is on the deny list", None),
         ("[::1] is a private, denied or non-routable address", None),
         ("a request with no host", None),
-        ("sub.site.test, at 10.1.2.3, is a private, denied or non-routable address", None),
         (
-            "%s, at 10.1.2.3, is a private, denied or non-routable address" % HOSTILE_HOST,
-            "a site, at 10.1.2.3, is a private, denied or non-routable address",
+            "%s is a private, denied or non-routable address" % HOSTILE_HOST,
+            "a site is a private, denied or non-routable address",
         ),
         ("%s is on the deny list" % HOSTILE_HOST, "a site is on the deny list"),
         ("bad_name!.test is on the deny list", "a site is on the deny list"),
@@ -964,32 +1144,36 @@ async def t_refund(http, fx):
     expect(not fx.hits("/refund/refused"), "a load with no page slot was made")
 
 
-def alive(pid):
-    """Whether a process is running: there, and no zombie waiting to be reaped."""
-    try:
-        with open("/proc/%d/stat" % pid, encoding="ascii") as f:
-            return f.read().rsplit(")", 1)[1].split()[0] != "Z"
-    except OSError:
-        return False
-
-
 def browser_pids():
     """The processes under the Playwright driver of the browser in use."""
     manager = holder.manager
     if manager is None:
         raise harness.Fail("the service has no browser")
-    driver = manager._connection._transport._proc.pid
-    pids = []
-    for name in os.listdir("/proc"):
-        if name.isdigit():
-            try:
-                with open("/proc/%s/stat" % name, encoding="ascii") as f:
-                    parent = int(f.read().rsplit(")", 1)[1].split()[1])
-            except OSError:
-                continue
-            if parent == driver:
-                pids.append(int(name))
-    return pids
+    driver = playwright_private.driver_pid(manager)
+    return [pid for pid, parent in browser.parents().items() if parent == driver]
+
+
+async def t_private(http, fx):
+    """The smoke check finds every part of Playwright's that playwright_private.py uses, and
+    names each one that is gone."""
+    engine = await holder.ensure()
+    context = await engine.new_context()
+    try:
+        page = await context.new_page()
+        await page.set_content('<a download="x.txt" href="data:text/plain,x">x</a>')
+        async with page.expect_download() as started:
+            await page.click("a")
+        download = await started.value
+        gone = playwright_private.missing(holder.manager, engine, download)
+        expect(not gone, "the smoke check finds these missing: %s" % gone)
+    finally:
+        await context.close()
+    moved = types.SimpleNamespace()
+    gone = [what.split(":")[0] for what in playwright_private.missing(moved, moved, moved)]
+    expect(
+        gone == ["driver_pid", "driver_end", "report_closed", "playwright_of", "landing"],
+        "with all of it gone the smoke check names %s" % gone,
+    )
 
 
 async def t_stuck_browser(http, fx):
@@ -1013,9 +1197,13 @@ async def t_stuck_browser(http, fx):
         browser.CLOSE_S = 2
         d = await within(60, scrape(http, site("/after-stuck-close")), "the load behind a close that hangs")
         expect("after-stuck-close" in d["markdown"], "the load behind a stuck close: %s" % d["metadata"])
-        await asyncio.sleep(0.5)
-        left = [pid for pid in old if alive(pid)]
-        expect(not left, "the browser that would not close is still running: %s" % left)
+        await harness.until(
+            lambda: not any(alive(pid) for pid in old),
+            10,
+            lambda: (
+                "the browser that would not close is still running: %s" % [pid for pid in old if alive(pid)]
+            ),
+        )
 
         # A launch that never returns fails its load, and the one after it launches.
         class Hung:
@@ -1146,9 +1334,16 @@ async def main():
         ("a refused load's Pacer slots given back", t_refund),
         ("a map's limit under its start page's load", t_map_limit),
         ("a caller that disconnects mid-load", t_disconnect),
+        ("the private parts of Playwright in use", t_private),
         ("a browser that will not close or launch", t_stuck_browser),
         ("the browser closed mid-load", t_crash),
         ("a load that never returns", t_hard_stop),
+        ("the files a page saves by itself", t_own_downloads),
+        ("an answer with no content", t_no_content),
+        ("a title that is a wall's, and one about it", t_wall_titles),
+        ("a caller that goes while it waits for a slot", t_hung_up_waiting),
+        ("a load stopped while its context is made", t_stopped_early),
+        ("a missing jar, and a broken one", t_kept_state),
         ("a page that spins", t_spin),
     ]
     return await harness.run(tests, api.api_app(), fx)

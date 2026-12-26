@@ -31,11 +31,15 @@ even where the network is up.
 
 import asyncio
 import contextlib
+import hashlib
 import importlib
 import importlib.util
+import json
 import logging
 import os
+import re
 import socket
+import ssl
 import sys
 import time
 import traceback
@@ -44,6 +48,7 @@ from typing import Any
 from aiohttp import ClientSession, web
 
 SITE_PORT = INSIDE_PORT = 0  # a test file's main() sets them before any test
+TLS_PORT = 0  # https_site() sets it while it serves
 API = ""  # run() sets it: the base URL of the app under test
 PUBLIC: list[str] = []  # public addresses the service asked for, each refused
 _spare = 0  # spare_port()'s last step below the ephemeral range
@@ -92,7 +97,7 @@ def load_service(settings):
     base.PACE_SCALE = 0.0
 
     def allowed(addr, port):
-        if str(addr) == "127.0.0.1" and port == SITE_PORT:
+        if str(addr) == "127.0.0.1" and port and port in (SITE_PORT, TLS_PORT):
             return True
         if real_allowed(addr, port):
             # A public address the service would have connected to. The tests
@@ -102,6 +107,11 @@ def load_service(settings):
         return False
 
     guard.address_allowed = allowed
+
+
+def sha(text):
+    """A token's or a key's SHA-256, as SESSION_CALLERS and API_KEYS hold it."""
+    return hashlib.sha256(text.encode()).hexdigest()
 
 
 def service_log():
@@ -190,6 +200,26 @@ class Fixture:
         return times[-1] if times else None
 
 
+@contextlib.asynccontextmanager
+async def https_site(fx):
+    """fx's pages over https too while the block runs. Yields their base URL. The certificate
+    is the session port's own, which no browser trusts, so a session opened in the
+    block takes any certificate."""
+    global TLS_PORT
+    session: Any = importlib.import_module("rynocrawl.session")
+    tls: Any = importlib.import_module("rynocrawl.tls")
+    tcp = web.TCPSite(fx.runner, "127.0.0.1", 0, ssl_context=tls.tls_context())
+    await tcp.start()
+    real = session.make_context
+    session.make_context = lambda browser, **options: real(browser, ignore_https_errors=True, **options)
+    TLS_PORT = bound_port(tcp)
+    try:
+        yield "https://site.test:%d" % TLS_PORT
+    finally:
+        session.make_context, TLS_PORT = real, 0
+        await tcp.stop()
+
+
 def chat(content, finish="stop"):
     """An OpenAI chat completion whose one choice holds content."""
     return {
@@ -249,8 +279,8 @@ class LinkLost(Fail):
     """Playwright's link into a person's page, in a test's own Camoufox, died with the
     handoff open: the page answers no evaluate and sends no event, while a fresh page
     in the same browser still answers. It is a fault of Camoufox's agent for that
-    one page, in about 3% of the runs that open one, and the page itself works on.
-    run() runs a test that raises it once more."""
+    one page, in about 4% of the times one is opened, and the page itself works on.
+    run() runs a test that raises it again, up to LINK_TRIES times in all."""
 
 
 async def link_lost(page):
@@ -276,6 +306,78 @@ def expect(cond, what):
         raise Fail(what)
 
 
+async def until(check, seconds, what):
+    """Wait for check(), an async or plain callable, to be true, and return what it gave.
+    what says what failed, or is a callable, async or plain, that says it as the
+    wait runs out."""
+    deadline = time.monotonic() + seconds
+    while True:
+        got = check()
+        if asyncio.iscoroutine(got):
+            got = await got
+        if got:
+            return got
+        if time.monotonic() > deadline:
+            if callable(what):
+                what = what()
+                if asyncio.iscoroutine(what):
+                    what = await what
+            raise Fail("in %ss, %s" % (seconds, what))
+        await asyncio.sleep(0.05)
+
+
+def alive(pid):
+    """Whether a process is running: there, and no zombie waiting to be reaped."""
+    try:
+        with open("/proc/%d/stat" % pid, encoding="ascii") as f:
+            return f.read().rsplit(")", 1)[1].split()[0] != "Z"
+    except OSError:
+        return False
+
+
+def trust():
+    """A TLS client that trusts the authority the service made, as a person's device
+    does, and checks the served certificate's name."""
+    return ssl.create_default_context(cafile=os.path.join(os.environ["DATA_DIR"], "handoff-tls", "ca.pem"))
+
+
+async def post(http, path, body):
+    """POST body to the API, and (status, reply)."""
+    async with http.post(
+        API + path, data=json.dumps(body), headers={"Content-Type": "application/json"}
+    ) as r:
+        return r.status, await r.json(content_type=None)
+
+
+async def call(http, path, body=None, token="agent-token", method="POST"):
+    """A session call with a caller's token, or with none, and (status, reply)."""
+    headers = {"Authorization": "Bearer " + token} if token else {}
+    async with http.request(method, API + path, json=body, headers=headers) as r:
+        return r.status, await r.json()
+
+
+async def opened(http, body=None, token="agent-token"):
+    """The reply of a session opened with body."""
+    st, b = await call(http, "/session/open", body or {}, token)
+    expect(st == 200, "open answered %s: %s" % (st, b))
+    return b
+
+
+async def act(http, name, sid, token="agent-token", want=200, **body):
+    """The reply of one action in a session, which must answer want."""
+    st, b = await call(http, "/session/" + name, {"id": sid, **body}, token)
+    expect(st == want, "%s answered %s, wanted %s: %s" % (name, st, want, json.dumps(b)[:600]))
+    return b
+
+
+def ref(snapshot, role, name):
+    """The ref of the element a snapshot shows with this role and name."""
+    m = re.search(r'%s "%s"[^\n]*?\[ref=([A-Za-z0-9_-]+)\]' % (role, re.escape(name)), snapshot or "")
+    if m is None:
+        raise Fail("no %s %r in the snapshot:\n%s" % (role, name, snapshot))
+    return m.group(1)
+
+
 # Where Firefox says a script of its own came from, when its content blocker's
 # line 19 trips a handoff page's policy: a blob of the extension in a browser that
 # has loaded pages, and sandbox eval code in a new one. A page's own scripts are
@@ -294,7 +396,10 @@ def page_clean(said):
 
 
 class Outcomes(logging.Handler):
-    """The service's outcome lines while a with block runs, each as a dict of its fields."""
+    """The service's outcome lines while a with block runs, each as a dict of its fields.
+    A subclass's emit() keeps other lines, of LEVEL and up."""
+
+    LEVEL = logging.INFO
 
     def __init__(self):
         super().__init__()
@@ -309,7 +414,7 @@ class Outcomes(logging.Handler):
         log = service_log()
         self.was = log.level, log.propagate
         log.addHandler(self)
-        log.setLevel(logging.INFO)
+        log.setLevel(self.LEVEL)
         log.propagate = False
         return self
 
@@ -320,6 +425,13 @@ class Outcomes(logging.Handler):
         log.propagate = self.was[1]
 
 
+class Said(Outcomes):
+    """Every line the service logs while a with block runs, as its text."""
+
+    def emit(self, record):
+        self.lines.append(record.getMessage())
+
+
 def expect_outcomes(lines, want):
     """Each line has the fields its want names, an ms, and no path or query."""
     expect(len(lines) == len(want), "outcome lines %s, wanted %s" % (lines, want))
@@ -327,6 +439,16 @@ def expect_outcomes(lines, want):
         expect(all(line.get(k) == v for k, v in w.items()), "outcome line %s, wanted %s" % (line, w))
         expect(line.get("ms", "").isdigit(), "outcome line has no ms: %s" % line)
         expect("/" not in line.get("site", "/"), "outcome line carries a path: %s" % line)
+
+
+# Seconds one test may take. A test that hangs fails by name, and the tests after it
+# still run, before the file's own limit in CI (10 minutes) stops the file.
+TEST_S = 240
+
+
+# How often a test that raises LinkLost runs. A test that opens two pages loses one in
+# about 8% of its runs, so two tries in a row still failed now and then.
+LINK_TRIES = 3
 
 
 async def run(tests, app, fx, during=(), after_each=None):
@@ -352,18 +474,19 @@ async def run(tests, app, fx, during=(), after_each=None):
     async with ClientSession() as http:
         for name, test in tests:
             started = time.monotonic()
-            for attempt in (1, 2):
+            for attempt in range(1, LINK_TRIES + 1):
                 try:
-                    await test(http, fx)
+                    async with asyncio.timeout(TEST_S):
+                        await test(http, fx)
                     print("ok    %s (%.1fs)" % (name, time.monotonic() - started), flush=True)
                 except LinkLost as exc:
-                    if attempt == 1:
+                    if attempt < LINK_TRIES:
                         print("again %s: the person's page lost its link: %s" % (name, exc), flush=True)
                         if after_each is not None:
                             await after_each()
                         continue
                     failed += 1
-                    print("FAIL  %s, run twice: %s" % (name, exc), flush=True)
+                    print("FAIL  %s, run %d times: %s" % (name, attempt, exc), flush=True)
                 except Exception as exc:
                     failed += 1
                     print("FAIL  %s: %s" % (name, exc), flush=True)

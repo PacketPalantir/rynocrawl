@@ -96,11 +96,16 @@ def item_field(item, field):
 
 
 def item_sites(item):
-    """The hosts of the item's websites: the only sites its values may be typed into."""
+    """The hosts of the item's websites: the only sites its values may be typed into. An
+    app's address, such as android-app://, and one that does not parse are passed over."""
     hosts = []
     for u in item.get("urls") or []:
         href = str(u.get("href") or "") if isinstance(u, dict) else ""
-        host = urlsplit(href if "://" in href else "https://" + href).hostname
+        try:
+            parts = urlsplit(href if "://" in href else "https://" + href)
+        except ValueError:
+            continue
+        host = parts.hostname if parts.scheme in ("http", "https") else None
         if host and HOST_RE.fullmatch(host) and "." in host and host not in hosts:
             hosts.append(host)
     if not hosts:
@@ -113,7 +118,8 @@ def item_sites(item):
 
 
 def run_browser_type_secret(a):
-    if not _browser["id"]:
+    sid = _browser["id"]
+    if not sid:
         raise ToolError("No browser session is open in this conversation. Call browser_open first.")
     if not ITEM_RE.fullmatch(a["item"]):
         raise ToolError(
@@ -131,10 +137,6 @@ def run_browser_type_secret(a):
             "characters. A concealed value that short cannot be masked without masking ordinary "
             "text, so it is never typed, here or by the service. Nothing was sent. Tell the user."
         )
-    if concealed:
-        secrets = _browser.setdefault("secrets", [])
-        if value not in secrets:
-            secrets.append(value)
     body = {
         "ref": a["ref"],
         "text": value,
@@ -144,6 +146,14 @@ def run_browser_type_secret(a):
         "submit": a["submit"],
     }
     with _browser_lock:
+        # 1Password can wait on a person for a minute, and calls run side by side.
+        if _browser["id"] != sid:
+            raise ToolError(
+                "The browser session changed while 1Password was read, so nothing was typed. "
+                "Call browser_snapshot, and choose the field again."
+            )
+        if concealed and value not in _browser.setdefault("secrets", []):
+            _browser["secrets"].append(value)
         out = session_call("type_secret", body)
     shown = " It shows as [secret] in every reply for the rest of this session." if concealed else ""
     return render(

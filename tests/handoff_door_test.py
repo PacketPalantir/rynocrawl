@@ -30,11 +30,20 @@ from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import harness
-from harness import Fail, Fixture, LinkLost, Outcomes, expect, link_lost, page_clean, site
-
-
-def sha(text):
-    return hashlib.sha256(text.encode()).hexdigest()
+from harness import (
+    Fail,
+    Fixture,
+    LinkLost,
+    Outcomes,
+    act,
+    call,
+    expect,
+    link_lost,
+    page_clean,
+    sha,
+    site,
+    trust,
+)
 
 
 DATA = "/tmp/handoff-door-test"
@@ -276,21 +285,9 @@ def write_static():
 # -- the agent, over the session port -----------------------------------------------
 
 
-async def call(http, path, body=None, token="agent-token", method="POST"):
-    headers = {"Authorization": "Bearer " + token} if token else {}
-    async with http.request(method, harness.API + path, json=body, headers=headers) as r:
-        return r.status, await r.json()
-
-
 async def opened(http, url=None, token="agent-token"):
     st, b = await call(http, "/session/open", {"url": url} if url else {}, token)
     expect(st == 200, "open answered %s: %s" % (st, b))
-    return b
-
-
-async def act(http, name, sid, token="agent-token", want=200, **body):
-    st, b = await call(http, "/session/" + name, {"id": sid, **body}, token)
-    expect(st == want, "%s answered %s, wanted %s: %s" % (name, st, want, json.dumps(b)[:600]))
     return b
 
 
@@ -319,12 +316,6 @@ async def until(http, sid, wanted, within=20):
 
 
 # -- the person, over the handoff port ----------------------------------------------
-
-
-def trust():
-    """A TLS client that trusts the authority the service made, as a person's device
-    does, and checks the served certificate's name."""
-    return ssl.create_default_context(cafile=os.path.join(DATA, "handoff-tls", "ca.pem"))
 
 
 LINK = re.compile(r"https://site\.test:3011/h/([A-Za-z0-9_-]{22})#([A-Za-z0-9_-]{43})")
@@ -733,6 +724,22 @@ async def t_tls(http, fx):
     await tls_on_the_wire(http)
 
 
+async def authority_for_a_client(http, fingerprint):
+    """The authority's certificate as a client asks for it, for a token that may hand off."""
+    path = "/session/handoff/authority"
+    st, b = await call(http, path, method="GET")
+    ca = read(tls.handoff_ca_file()).decode("ascii")
+    expect((st, b) == (200, {"certificate": ca, "fingerprint": fingerprint}), "it got %s %s" % (st, b))
+    st, b = await call(http, path, method="GET", token="other-token")
+    expect(st == 403 and "certificate" not in b, "a token with no handoff got %s %s" % (st, b))
+    handoff.HANDOFF_TLS_CERT = tls.handoff_ca_file()
+    try:
+        st, b = await call(http, path, method="GET")
+        expect(st == 200 and b["certificate"] is None, "with a certificate of its own: %s %s" % (st, b))
+    finally:
+        handoff.HANDOFF_TLS_CERT = None
+
+
 async def tls_on_the_wire(http):
     """TLS 1.3 only, the name checked, and the fingerprint the agent's reply carries."""
     sid = (await opened(http))["id"]
@@ -749,6 +756,7 @@ async def tls_on_the_wire(http):
         want = tls.colons(hashlib.sha256(ca).hexdigest().upper())
         expect(told["fingerprint"] == want, "the reply's fingerprint %s, the authority's %s" % (told, want))
         expect(re.fullmatch(r"([0-9A-F]{2}:){31}[0-9A-F]{2}", want), "the fingerprint reads %s" % want)
+        await authority_for_a_client(http, want)
         expect(
             der != ca and der == ssl.PEM_cert_to_DER_cert(read(tls.handoff_tls_files()[1]).decode("ascii")),
             "the port serves something other than the certificate the authority signed",
@@ -1318,6 +1326,54 @@ async def t_locked(http, fx):
     await closed_soon("after the last cancel")
 
 
+async def t_replaced(http, fx):
+    """A new link and the old one meet: a poll that waits on the old one through the change
+    answers for the new one, and a person who opens the old one meanwhile keeps it."""
+    sid = (await opened(http, site("/")))["id"]
+    s = browser.sessions[sid]
+    await ask(http, sid)
+    old = handoff.live_for(s)
+    real, waits = old.end, asyncio.Event()
+
+    async def slow_end(end):
+        # The old link has ended, and the new one does not have its place yet.
+        await real(end)
+        waits.set()
+        await asyncio.sleep(0.5)
+
+    old.end = slow_end
+    polling = asyncio.ensure_future(state(http, sid, wait=20))
+    await asyncio.sleep(0.2)
+    await ask(http, sid)
+    expect(waits.is_set(), "the old link was not ended")
+    b = await asyncio.wait_for(polling, 10)
+    expect(b["state"] == "pending" and "snapshot" not in b, "the poll through the change: %s" % b)
+    await call(http, "/session/close", {"id": sid})
+
+    sid = (await opened(http, site("/")))["id"]
+    s = browser.sessions[sid]
+    person = Person((await ask(http, sid))["link"])
+    real_site, asked = handoff.walled_site, list[Any]()
+
+    async def claimed_meanwhile(session):
+        if not asked:
+            asked.append(await person.claim())
+        return await real_site(session)
+
+    handoff.walled_site = claimed_meanwhile
+    try:
+        b = await ask(http, sid, want=409)
+        expect(b.get("code") == "HANDOFF_LIVE" and b["handoff"]["state"] == "open", "the second ask: %s" % b)
+        expect(asked[0][0] == 200, "the claim: %s" % (asked,))
+        st, text, _ = await person.get("/info")
+        expect(st == 200, "the person lost the page they had opened: %s %s" % (st, text))
+    finally:
+        handoff.walled_site = real_site
+        await person.close()
+        await call(http, "/session/close", {"id": sid})
+    await closed_soon("after the replaced links")
+
+
 # All GET /session says of a session a person holds: nothing of its page.
 STATUS_KEYS = {"id", "age", "idle", "handoff", "limits"}
 
@@ -1582,7 +1638,7 @@ async def t_many(http, fx):
 async def t_stopped_sweep(http, fx):
     """An action stopped at its bound, on a session a sweep comes before each reply of,
     keeps the session when that sweep is slow or fails: 409 UNSWEPT, as any reply
-    whose sweep failed. The sweep has SWEEP_S, longer than the halt's STOPPED_S."""
+    whose sweep failed. The halt, the sweep and the state share STOPPED_S."""
     sid = (await opened(http, site("/")))["id"]
     s = browser.sessions[sid]
     s.unswept = True
@@ -1839,6 +1895,37 @@ async def t_hold_goes_on(http, fx):
         )
     finally:
         await call(http, "/session/close", {"id": sid})
+
+
+async def t_ended_while_starting(http, fx):
+    """A handoff cancelled, or whose session is closed, while its port opens takes no hold
+    on the walled site, which nothing would release."""
+    listener: Any = handoff.listener
+    up = listener.up
+    for how, want in (("cancel", 409), ("close", 410)):
+        sid = await walled(http)
+        entered, go = asyncio.Event(), asyncio.Event()
+
+        async def slow(entered=entered, go=go):
+            entered.set()
+            await go.wait()
+            await up()
+
+        try:
+            with mock.patch.object(handoff.listener, "up", slow):
+                asking = asyncio.create_task(ask(http, sid, want=want))
+                await asyncio.wait_for(entered.wait(), 20)
+                if how == "cancel":
+                    await ask(http, sid, cancel=True)
+                else:
+                    await call(http, "/session/close", {"id": sid})
+                go.set()
+                await asking
+            held = pacing.pacer.held.get("other.test")
+            expect(held is None, "after a %s the site is still held: %s" % (how, held))
+        finally:
+            go.set()
+            await call(http, "/session/close", {"id": sid})
 
 
 async def t_unclaimed(http, fx):
@@ -2171,9 +2258,12 @@ async def t_live_page(http, fx):
         expect(shown["where"].startswith("http://site.test"), "the address: %s" % shown)
         expect(re.fullmatch(r"\d+:\d\d", shown["clock"]) and shown["handBack"], "the header: %s" % shown)
         await page.click("#hand-back")
-        await page.wait_for_function("document.body.classList.contains('ended')", timeout=15000)
+        # The service's word takes the place of the page's own "Handing back".
+        await page.wait_for_function(
+            "document.getElementById('end-title').textContent === 'Handed back'", timeout=15000
+        )
         shown = await page.evaluate(SHOWN)
-        expect(shown["endTitle"] == "Handed back", "after Hand back: %s" % shown)
+        expect(shown["body"] == "ended", "after Hand back: %s" % shown)
         await until(http, sid, "completed")
         page_clean(said)
     await closed_soon("after the live view's page")
@@ -2182,21 +2272,46 @@ async def t_live_page(http, fx):
 async def t_live_page_failed(http, fx):
     """Handed back over the live view's socket, the page waits for the service's word on
     how it ended: a closing check of the page that fails ends it as failed, and the
-    page says so in place of Handed back."""
+    page says so in place of Handed back. The last check counts as the first does, and
+    until it is done the page says no more than that it is handing back."""
+    for checks in ([False, False], [True, False]):
+        async with live_page(http, "A form to finish") as (sid, page, said):
+            await page.wait_for_function("document.getElementById('clock-time').textContent", timeout=10000)
+            h = handoff.live_for(browser.sessions[sid])
+            left, shown = list(checks), list[str]()
+
+            async def swept(left=left, shown=shown, page=page):
+                await asyncio.sleep(0.5)
+                shown.append(await page.evaluate("document.getElementById('end-title').textContent"))
+                return left.pop(0)
+
+            h._swept = swept
+            await page.click("#hand-back")
+            await page.wait_for_function(
+                "document.getElementById('end-title').textContent === 'The handoff stopped'", timeout=15000
+            )
+            expect(shown == ["Handing back\u2026"] * 2, "during the checks the page said %s" % shown)
+            # The page is told just before the state is set.
+            await until(http, sid, "failed")
+            page_clean(said)
+        await call(http, "/session/close", {"id": sid})
+
+
+async def t_live_page_unsaid(http, fx):
+    """A socket that closes before the service's word leaves the page saying it does not know."""
     async with live_page(http, "A form to finish") as (sid, page, said):
         await page.wait_for_function("document.getElementById('clock-time').textContent", timeout=10000)
         h = handoff.live_for(browser.sessions[sid])
 
-        async def unread():
-            return False
+        async def silent(end):
+            return None
 
-        h._swept = unread
+        h.view.tell = silent
         await page.click("#hand-back")
         await page.wait_for_function(
-            "document.getElementById('end-title').textContent === 'The handoff stopped'", timeout=15000
+            "document.getElementById('end-title').textContent === 'The connection dropped'", timeout=15000
         )
-        b = await state(http, sid)
-        expect(b["state"] == "failed", "the handoff ended %s" % b.get("state"))
+        expect((await until(http, sid, "completed"))["state"] == "completed", "the handoff's own end")
         page_clean(said)
     await call(http, "/session/close", {"id": sid})
 
@@ -2802,6 +2917,50 @@ async def own_view_withholds(http, sid, page):
         await person.close()
 
 
+async def t_own_unread(http, fx):
+    """A claim from the asking agent's own address is refused while the page cannot be read,
+    once a person has typed in an earlier handoff: what they typed cannot be withheld. An
+    earlier handoff in which nobody typed is no reason to refuse it."""
+    del handoff.VIEWS["live"]  # the real live view, which a person types into
+    try:
+        # A session has three handoffs in its life, so each case has its own session.
+        sid = (await opened(http, site("/login")))["id"]
+        page = browser.sessions[sid].page()
+        for broken in (contextlib.nullcontext(), unread(page.main_frame)):
+            person = Person((await ask(http, sid))["link"])
+            try:
+                with broken:
+                    st, text = await person.claim()
+                expect(st == 200, "a claim with nothing typed before it: %s %s" % (st, text))
+                await ask(http, sid, cancel=True)
+            finally:
+                await person.close()
+        await call(http, "/session/close", {"id": sid})
+        sid = (await opened(http, site("/login")))["id"]
+        page = browser.sessions[sid].page()
+        await typed_earlier(http, sid)
+        await page.evaluate(SIGNED_IN)
+        person = Person((await ask(http, sid))["link"])
+        try:
+            with unread(page.main_frame):
+                st, text = await person.claim()
+            expect(st == 409 and "could not be checked" in text, "the claim: %s %s" % (st, text))
+            unsaid(text)
+        finally:
+            await person.close()
+        # The page answers again, and so does the next claim.
+        person = Person((await ask(http, sid))["link"])
+        try:
+            st, text = await person.claim()
+            expect(st == 200, "a claim once the page can be read: %s %s" % (st, text))
+        finally:
+            await person.close()
+    finally:
+        await call(http, "/session/close", {"id": sid})
+        handoff_view.register(Stub)
+    await closed_soon("after the unread page's handoffs")
+
+
 async def other_view_streams(http):
     """The same page, claimed from a person's own device: the copy of the name goes to
     their clipboard, and frames go on once the password shows."""
@@ -2860,7 +3019,8 @@ async def t_clock(http, fx):
         was = s.opened
         began = time.monotonic()
         await ask(http, sid)
-        await asyncio.sleep(12)
+        # Long enough for the reaper to look twice, past the idle limit.
+        await asyncio.sleep(3 * session_port.REAP_S + session_port.SESSION_IDLE_S)
         expect(sid in browser.sessions and not s.closed, "the reaper closed a session with a live handoff")
         await ask(http, sid, cancel=True)
         held = time.monotonic() - began
@@ -2874,10 +3034,10 @@ async def t_clock(http, fx):
         real = session.Session.handoff
         session.Session.handoff = lambda self: None  # type: ignore[method-assign]
         try:
-            await asyncio.sleep(12)
+            await harness.until(lambda: s.closed, 10, "with the check broken the reaper still left it")
         finally:
             session.Session.handoff = real  # type: ignore[method-assign]
-        expect(sid not in browser.sessions, "with the check broken the reaper still left it")
+        expect(sid not in browser.sessions, "the reaped session is still listed")
         expect(not handoff.history, "the reaped session's handoff is kept")
     finally:
         session_port.SESSION_IDLE_S = saved
@@ -2885,6 +3045,7 @@ async def t_clock(http, fx):
 
 
 async def main():
+    session_port.REAP_S = 1  # read before each of the reaper's sleeps
     fx, inner = Site(site_handler), Fixture(inside_handler)
     for f in (fx, inner):
         await f.start()
@@ -2911,6 +3072,8 @@ async def main():
         ("a failed last sweep withholds the page", t_fails_closed),
         ("the jar gains only the wall cookie", t_jar),
         ("a new link keeps a hold only for its own wall", t_hold_goes_on),
+        ("a new link, with a poll or a person on the old one", t_replaced),
+        ("a handoff that ends while its port opens", t_ended_while_starting),
         ("a link nobody claimed leaves no sweeps behind", t_unclaimed),
         ("the listener is gone after the last handoff", t_listener),
         ("a view that cannot open", t_view_fails),
@@ -2922,10 +3085,12 @@ async def main():
         ("the live view through the door", t_live),
         ("the live view's page in a browser", t_live_page),
         ("the live view's page told a failed end", t_live_page_failed),
+        ("the live view's page told nothing", t_live_page_unsaid),
         ("the live view's page left alone", t_live_page_idle),
         ("a browse session's person and HANDOFF_BROWSE_POSTS", t_browse),
         ("an agent cannot claim its own link", t_own_link),
         ("an agent's own view and what a person typed before it", t_own_earlier),
+        ("a claim from the agent's address with the page unread", t_own_unread),
         ("the reaper and the session's clock", t_clock),
     ]
 

@@ -13,10 +13,11 @@ gate refuses it on that header:
   - A POST must be application/json. A browser sends any other type without a
     preflight, and the preflight itself carries Origin.
 
-With API_KEYS in the environment, the gate first asks every request but GET /
-for a key, as Firecrawl's API does: Authorization: Bearer <key>. GET / stays
-open, for the image's health check and outside monitors. To a caller without a
-key it reports the service's health and limits alone. Without API_KEYS, the API
+With API_KEYS in the environment, the gate first requires a key on every request
+but GET / and HEAD /, in the header Firecrawl's clients send: Authorization:
+Bearer <key>. GET / stays open for the image's health check and outside monitors.
+To a caller without a key it reports the service's health, version and limits, and
+whether it has search. Without API_KEYS, the API
 takes no key.
 
 The gate is the API's first middleware. A refused request never reaches a
@@ -149,12 +150,13 @@ KEY_REQUIRED = "this API requires a key: send it as Authorization: Bearer <key>"
 KEY_WRONG = "the API key is wrong"
 
 
-# A refusal is logged once per code in this many seconds, with a count of the
-# ones held back, so a page that loops cannot flood the log.
+# How often one kind of refusal is logged, in seconds, with a count of the ones held
+# back, so a page that loops cannot flood the log. The gate's 403s and 415s count
+# together for all callers, and every other refusal for each caller.
 LOG_EVERY_S = 60
 
-# The most keys the log remembers. A key's caller's address is part of it, so
-# the keys are as many as the callers. Past this, the key whose line is oldest
+# The most kinds of refusal the log remembers. Most hold a caller's address, so there
+# can be as many as there are callers. Past this, the one whose line is oldest
 # is forgotten first, and its next refusal writes a line at once.
 LOGGED_MAX = 4096
 

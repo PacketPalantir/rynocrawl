@@ -27,8 +27,8 @@ SECRET_MIN = 4
 SWEEP_S = 10
 
 
-# The most fields of one frame a sweep watches. A frame with more is not read in
-# part: its sweep fails, and what the sweep guards is dropped.
+# The most password, code and secret fields one frame may hold. A frame with more is
+# not read in part: its sweep fails, and what the sweep guards is dropped.
 FIELDS_MAX = 50
 
 
@@ -45,9 +45,10 @@ SWEEP_RETRY_S = 0.2
 # whose autocomplete says it is one, and a field named for one. A person may
 # switch a password field to show what they type, and the field found while it
 # was still a password field stays watched. known holds the fields of this
-# frame the sweep watches already. The answer is the fields it does not, or
-# null when there are more than max in all. Open shadow roots are read. A
-# closed one cannot be.
+# frame already watched as a secret's. The answer is the others, or null when
+# there are more than max in all. It can include a field watched only because a
+# person typed into it, which read_fields() then marks as a secret's. Open
+# shadow roots are read. A closed one cannot be.
 SWEEP_JS = r"""([known, max]) => {
   const named = new RegExp([
     "(^|[^a-z])(otp|totp|2fa|mfa|pin|ssn|pass|passwd)([^a-z]|$)",
@@ -100,12 +101,13 @@ async def sweep(session):
     was found. A text field that holds something the person typed is watched
     as well (watch_typed).
 
-    A view awaits this before each click or Enter it relays, since that is when
-    a form is sent and its fields are gone, and the core awaits it as a handoff
-    opens and as it ends. Once a person has typed into a session, the session
-    port awaits it before every reply to the agent too, so a field that comes
-    back in a later document is found before the agent reads it. It fails
-    closed. A frame that cannot be read, one with
+    A view awaits this before each click, Enter, space, copy, cut or paste it
+    relays: a form that is sent takes its fields with it. The core awaits it as a
+    handoff opens and as it ends. Once a person has opened a handoff, the session
+    port awaits it before each of the agent's actions and each action's reply, so
+    a field that comes back in a later document is found before the agent reads
+    it. GET /session does not await it. It fails closed. A frame that cannot be
+    read, one with
     more than FIELDS_MAX such fields, or a sweep that does not finish in SWEEP_S
     raises: the view drops the click it guards, and at a handoff's end the
     session's pages are withheld from the agent (Session.unswept) until a sweep
@@ -203,8 +205,9 @@ FOCUSED_JS = """field => {
 
 def watch(session, page, frame, field, typed):
     """Watch field, an element of frame, from now on: the session masks it as a field,
-    and every sweep reads it again. typed says it is known only as a field a
-    person typed into, where a sweep found the rest as a secret's field."""
+    and every sweep reads it again. typed says it is known only because a person
+    typed into it or the agent pasted into it, where a sweep found the rest as a
+    secret's field."""
     session.fields.append((page, field, frame is page.main_frame))
     session.swept_fields.append((frame, field, typed))
 
@@ -281,8 +284,9 @@ async def watch_typed(session, page, frame, known):
         return
     found = await frame.evaluate_handle(TEXT_JS, [known, TEXT_MAX])
     try:
-        await elements(found, "%d filled text fields" % TEXT_MAX)
-        values = await found.evaluate("found => found.map(e => e.value)")
+        values = await found.evaluate("found => found && found.map(e => e.value)")
+        if values is None:
+            raise Unread("a frame holds more than %d filled text fields" % TEXT_MAX)
         for i, value in enumerate(values):
             if here or (isinstance(value, str) and any(typed in value for typed in theirs)):
                 field = (await found.evaluate_handle("(found, i) => found[i]", i)).as_element()
@@ -487,7 +491,8 @@ class Typed:
         hide_typed(self.session, value, typed=True)
 
 
-# session id -> the values the sweep hid there, which a person typed. Every
+# session id -> the values masked there as a person's: those a sweep read from a
+# field, and each run of typing or paste that a view relayed. Every
 # other value in Session.secrets is one the agent typed from its vault.
 swept: dict[str, set[str]] = {}
 

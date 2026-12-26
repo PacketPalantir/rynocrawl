@@ -68,9 +68,12 @@ async def shows_secret(session, strict, chrome=False):
     With chrome, a view that shows the browser's own window, a tab's address
     and title count too: a form sent by GET puts its fields in the address.
 
-    A frame that cannot be read counts as showing one when strict, which is
-    before a handoff starts. During one, frames come and go with every load,
-    and the next look reads what replaced them.
+    A frame that cannot be read counts as showing one when strict. Before each
+    frame or screen update a view asks strictly, and an unreadable tab holds that
+    update back. It then asks again without strict, and only a secret found there
+    ends the handoff, since frames come and go with every load. Before a handoff
+    starts, the live view is asked strictly and the VNC view, which loads the page
+    again, is not.
     """
     values, fields = agent_secrets(session), agent_fields(session)
     if not values and not fields:

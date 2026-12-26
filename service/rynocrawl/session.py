@@ -15,7 +15,7 @@ from urllib.parse import urlsplit
 
 from . import handoff, session_scan, urls
 from .base import ApiError, DATA_DIR, at_pace, first_line, log, log_line, registrable_domain, span, whole
-from .browser import holder, jar_path
+from .browser import discard, discarding, dropped, holder, jar_path, kept_state, make_context
 from .pacing import BLOCK_COOLDOWN_S, MAX_QUEUE_MS, Cooling, Refused, named, pacer, site_gap
 from .loading import CHALLENGE_WAIT_MS, SETTLE_MS, challenged, finishable, title_of, wait_out
 from .outcomes import failed_as, log_outcome, token, wall_of
@@ -57,7 +57,8 @@ WAIT_OUT_S = (CHALLENGE_WAIT_MS + SETTLE_MS) / 1000 + 15
 # No action, and no open, takes longer than this from request to answer,
 # whatever its steps add up to: a client that gives up first would report a
 # timeout while the service still acted. The port stops an action STOPPED_S
-# short of it, which is the time it then has to say so, and the waits inside an
+# short of it. In that time it halts the tabs, scans the fields and reads the
+# state for the reply (session_port.stopped). The waits inside an
 # action end REPLY_S before that, which leaves the reply its title and snapshot.
 # At least 100, which leaves typing 66 characters beside its other steps.
 SESSION_ACTION_MAX_S = whole("SESSION_ACTION_MAX_S", 140, 100, 3600)
@@ -176,33 +177,25 @@ def sender(request):
         return ""
 
 
+def from_https(request):
+    """Whether a navigation was started by an https page. A new tab's first request has no
+    page to name. Its Origin, or else its Referer, is then an http address when an http
+    page sent it, and browsers send "null" or nothing from https to http."""
+    page = sender(request)
+    if page:
+        return page.startswith("https:")
+    headers = request.headers
+    return not (headers.get("origin") or headers.get("referer") or "").startswith("http:")
+
+
 def account_path(caller, account):
     return os.path.join(DATA_DIR, "accounts", caller, account + ".json")
 
 
-# Contexts being closed that no session holds, each task kept until it is done.
-discarding: set[asyncio.Task] = set()
-
-
-async def discard(context):
-    """Close a context no session holds. One whose browser died is already gone."""
-    with contextlib.suppress(Exception):
-        await asyncio.wait_for(context.close(), ACTION_TIMEOUT_MS / 1000)
-
-
-def dropped(context):
-    """Close a context no session holds, in a task of its own: the caller may be stopped,
-    or may not wait on a browser that does not answer."""
-    task = asyncio.ensure_future(discard(context))
-    discarding.add(task)
-    task.add_done_callback(discarding.discard)
-
-
-def unwanted(making):
-    """A context was asked for by a session that no longer wants it: close it once it is made."""
-    if making.cancelled() or making.exception() is not None:
-        return
-    dropped(making.result())
+# Main-frame navigations a page may start by itself between two actions. A sign-in can
+# redirect once or twice from a script after its click has been answered. Without a
+# limit, a page that reloads on a timer uses up GLOBAL_PER_HOUR for every caller.
+UNASKED_MAX = 3
 
 
 class Halted(Exception):
@@ -226,6 +219,7 @@ class Session:
         self.caller = caller
         self.mode = mode
         self.account = account
+        self.opening = None  # the name its client gave the open, to close it by with no id
         self.opened = self.used = time.monotonic()
         self.context = None
         self.tabs = []
@@ -238,7 +232,9 @@ class Session:
         self.answered = 0  # main-frame document responses, redirects included
         self.answered_at = 0.0
         self.commits = 0  # main-frame commits
-        self.stopped = 0  # requests aborted or refused
+        # Refusals that stop an action's navigation, and tabs closed over the limit. moved()
+        # and pending() read it, so a script's refused request does not raise it.
+        self.stopped = 0
         self.failed = 0  # main-frame navigations that failed on the network
         self.waiting = 0  # navigations held by the Pacer right now
         self.last_commit = None
@@ -258,8 +254,8 @@ class Session:
         self.fields = []  # (page, element, in the main frame) a concealed value was typed into
         # (frame, element, typed) of the fields above that a handoff's sweep or its
         # view found: a person's, where every other one was filled by the agent's
-        # type_secret. typed says the field is known only as one the person
-        # typed into, and holds what self.typed holds: no secret by its kind.
+        # type_secret. typed says the field is known only because the person typed
+        # into it or the agent pasted into it: no secret by its kind.
         self.swept_fields = []
         # The addresses, with no fragment, of the documents a person typed on
         # through a handoff's view. Every filled text field of a document at one
@@ -277,6 +273,8 @@ class Session:
         self.flagged = None  # the last injection report logged, so a reread logs once
         self.until = None  # when the waits inside the action in hand must be over
         self.halts = 0  # times halt() stopped the tabs' loading
+        self.unasked = 0  # navigations the page started by itself since the last action began
+        self.held_back = 0  # of those, the ones aborted since the last reply
         self.headed: Any = None  # the headed browser its context is in, during a VNC handoff
         self.via = "session"  # what its loads' outcome lines say made them
 
@@ -324,6 +322,19 @@ class Session:
         for form in masks:
             text = text.replace(form, "[secret]")
         return text
+
+    async def reads(self, page, text):
+        """Whether page's visible text contains text after masking. Matching the unmasked page
+        would let an agent recover a masked secret one character at a time, from whether
+        each guess is found. Ignores case and collapses white space, as get_by_text() does."""
+        shown, _ = await page.main_frame.evaluate(SHOWN_JS)
+        # Masked again once spaced: a typed value can break across two lines of the page.
+        shown = self.scrub(spaced(self.scrub(shown)))
+        for value in await self.field_texts(await self.concealed_fields(page)):
+            shown = shown.replace(value, "[secret]")
+        # The marker is this service's word. A guess at part of it is no text of the page.
+        shown = shown.replace("[secret]", "\0")
+        return spaced(text).casefold() in shown.casefold()
 
     async def conceal(self, page, handle, main):
         """Remember the element a concealed value is about to be typed into. The handle is
@@ -447,13 +458,10 @@ class Session:
         only, a handoff_shown.Earlier, is what a person had typed when a view
         was claimed from the agent's own address. The rule is then asked of
         its values and its fields alone. A frame that cannot be read counts as
-        showing one when strict. A view's look during a handoff is not strict:
-        frames come and go with every load, and its next look reads them."""
+        showing one when strict: see handoff_shown.shows_secret()."""
         known = self if only is None else only
         secret = [v for v in known.secrets if v not in known.typed]
         loose = [] if person else [v for v in known.secrets if v in known.typed]
-        if not secret and not loose and (only is None or not only.fields):
-            return False
         # A field a secret went into that no longer shows dots, or never did,
         # shows what it holds, whatever the page has made of the value.
         for handle, _, dots, _ in await self.concealed_fields(page):
@@ -462,6 +470,9 @@ class Session:
             typed = any(e[1] is handle and e[2] for e in self.swept_fields)
             if not dots and not (person and typed):
                 return True
+        # A value under SECRET_MIN is known by its field alone, checked above.
+        if not secret and not loose:
+            return False
         for frame in page.frames:
             if frame.is_detached():
                 continue
@@ -611,6 +622,24 @@ class Session:
             if main:
                 self.failed += 1
 
+    def sends_in_clear(self, request):
+        """Whether a navigation would send a form's data, or a secret in its address, from an
+        https page to an http one. type_secret types only into https pages, and a person
+        trusts one with a password, so neither leaves it unencrypted."""
+        if not request.url.startswith("http:") or not from_https(request):
+            return False
+        return request.method not in READ_METHODS or self.scrub(request.url, typed=False) != request.url
+
+    def refuse_in_clear(self, request):
+        """Tell the agent, and a person who holds the session, that sends_in_clear() stopped a form."""
+        self.refuse(
+            "a form on an https page that sends to http on %s, unencrypted; nothing was sent"
+            % named(urlsplit(request.url).hostname)
+        )
+        held = self.handoff()
+        if held is not None and held.view is not None:
+            held.view.say("That form was not sent: its address is not encrypted (http).")
+
     async def on_route(self, route, request):
         try:
             nav = request.is_navigation_request()
@@ -628,6 +657,11 @@ class Session:
                 self.refuse(why, counts=main)
                 await route.abort("blockedbyclient")
                 return
+            if nav and self.sends_in_clear(request):
+                self.refuse_in_clear(request)
+                # "aborted" keeps the page and what was typed in it.
+                await route.abort("aborted")
+                return
             if main:
                 # A search engine's results page, from the navigate action or from the
                 # page: a link, a form or a script. A site's HTTP redirect asks no route
@@ -639,6 +673,14 @@ class Session:
                     self.refuse(why)
                     await route.abort("blockedbyclient")
                     return
+                if not self.attended():
+                    if self.unasked >= UNASKED_MAX:
+                        self.held_back += 1
+                        # "aborted" keeps the current page. "blockedbyclient" would replace
+                        # it with Firefox's error page.
+                        await route.abort("aborted")
+                        return
+                    self.unasked += 1
                 self.requested += 1
             if (
                 self.mode == "browse"
@@ -668,6 +710,11 @@ class Session:
                 await route.abort("failed")
 
     # -- pacing and loading ----------------------------------------------------
+
+    def attended(self):
+        """Whether an action is running or a person has a handoff open."""
+        held = self.handoff()
+        return self.lock.locked() or (held is not None and held.state == "open")
 
     async def in_turn(self, route, request):
         """Wait for a main-frame navigation's turn at the Pacer. False when it gets none,
@@ -705,8 +752,8 @@ class Session:
         load is its tab and its place in the count of requests: see claims.
 
         The site's lock is held for the wait alone: the page loads after it. A
-        refusal's outcome line is written here, but for a cooling site's, which
-        on_route writes.
+        refusal's outcome line is written here, except for a cooling site's and for
+        in_turn()'s own timeout, which in_turn() writes.
 
         A navigation whose action was stopped, or whose session closed, while it
         waited is never sent. It
@@ -740,6 +787,7 @@ class Session:
         """Where the counts stand as an action begins. A claim a page's own load took since
         the last one, with no action to judge it, is given up here."""
         self.load_over()
+        self.unasked = 0
         return (self.requested, self.commits, self.stopped, self.failed, self.answered, self.refused)
 
     def moved(self, before):
@@ -856,7 +904,7 @@ class Session:
                 "service holds the site for this session for %s, then leaves it alone for %s unless "
                 "the handoff clears it"
                 % (
-                    site,
+                    named(site),
                     doc.status if doc else "?",
                     span(round(pacer.held_left(site, self.id))),
                     span(BLOCK_COOLDOWN_S),
@@ -867,7 +915,7 @@ class Session:
             pacer.block(site)
             self.note(
                 "%s still reads as blocked (status %s); the service leaves it alone "
-                "for %s" % (site, doc.status if doc else "?", span(BLOCK_COOLDOWN_S))
+                "for %s" % (named(site), doc.status if doc else "?", span(BLOCK_COOLDOWN_S))
             )
         elif paced:
             # A claimed site that sent the load on to this one, its sign-in's say,
@@ -875,7 +923,8 @@ class Session:
             for free in sorted({site} | self.claimed_by(page, before[0])):
                 if pacer.clear_grace(free, self.id):
                     self.note(
-                        "%s loaded with no wall; the service no longer holds it for this session" % free
+                        "%s loaded with no wall; the service no longer holds it for this session"
+                        % named(free)
                     )
         if paced:
             # The gap runs from the end of a load, as it does for scrapes.
@@ -902,7 +951,8 @@ class Session:
         except Exception as exc:
             # A refusal has its own note, and is no outcome of the site's.
             if self.refused == before[5]:
-                failure = first_line(exc)
+                # Masked before it is shortened, so a cut never leaves half a secret.
+                failure = first_line(self.scrub(str(exc)))
                 self.note("navigation failed: %s" % failure)
         if await self.failed_since(before) or self.commits == before[1]:
             # A navigation the Pacer let go that failed is the site's outcome. One
@@ -951,19 +1001,10 @@ class Session:
         browser = await holder.ensure()
         state = None
         if self.account:
-            path = account_path(self.caller, self.account)
-            state = path if os.path.exists(path) else None
+            state = await asyncio.to_thread(kept_state, account_path(self.caller, self.account))
         elif url and not urls.refusal(url):
-            jar = jar_path(registrable_domain(url))
-            state = jar if os.path.exists(jar) else None
-        making = asyncio.ensure_future(self.context_in(browser, state))
-        try:
-            context = await asyncio.shield(making)
-        except asyncio.CancelledError:
-            # The open was stopped. The browser makes the context all the same,
-            # and nothing else would ever close it.
-            making.add_done_callback(unwanted)
-            raise
+            state = await asyncio.to_thread(kept_state, jar_path(registrable_domain(url)))
+        context = await self.context_in(browser, state)
         if self.closed:
             # Closed while the browser made it, when there was no context to close.
             await discard(context)
@@ -986,8 +1027,9 @@ class Session:
 
     def context_in(self, browser, state):
         """A context for this session in browser, behind its Guard, holding state: a
-        storage state, the path of one, or None."""
-        return browser.new_context(
+        storage state or None."""
+        return make_context(
+            browser,
             proxy={"server": "socks5://127.0.0.1:%d" % self.guard.port},
             service_workers="block",
             accept_downloads=False,
@@ -1097,7 +1139,7 @@ class Session:
                 return await page.aria_snapshot(mode="ai", timeout=ACTION_TIMEOUT_MS)
             except Exception as exc:  # mid-navigation the document can vanish
                 if attempt == 2:
-                    return "(no snapshot: %s)" % first_line(exc)
+                    return "(no snapshot: %s)" % first_line(self.scrub(str(exc)))
                 await asyncio.sleep(0.5)
 
     async def state(self, snapshot, drain=True, cut=False):
@@ -1110,22 +1152,31 @@ class Session:
         if drain:
             notes, self.notes = self.notes, []
             unsaid, self.unsaid = self.unsaid, 0
+            held, self.held_back = self.held_back, 0
         else:
-            notes, unsaid = self.notes, self.unsaid
+            notes, unsaid, held = self.notes, self.unsaid, self.held_back
         try:
-            return await self.reply(snapshot, list(notes), unsaid, cut)
+            return await self.reply(snapshot, list(notes), (unsaid, held), cut)
         except BaseException:
             if drain:
                 self.notes[:0] = notes
                 self.unsaid += unsaid
+                self.held_back += held
             raise
 
-    async def reply(self, snapshot, notes, unsaid, cut):
-        """state()'s reply, with the notes state() took for it."""
+    async def reply(self, snapshot, notes, counts, cut):
+        """state()'s reply, with the notes state() took for it and its counts: the notes
+        left out, and the loads held back."""
+        unsaid, held = counts
         page = self.current
         doc = self.docs.get(page) if page is not None else None
         if unsaid:
             notes.append("%d more notes were left out" % unsaid)
+        if held:
+            notes.append(
+                "the page tried to load %d more times by itself while no action was running, and was "
+                "stopped: every load counts against limits all callers share. navigate loads it again" % held
+            )
         out = {
             "id": self.id,
             "mode": self.mode,

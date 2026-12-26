@@ -9,6 +9,7 @@ import math
 import os
 import re
 import sys
+import tempfile
 from urllib.parse import urlsplit
 
 from . import psl, urls
@@ -93,13 +94,16 @@ log = logging.getLogger("rynocrawl")
 def write_json(path, data):
     """Write data to path whole, as a file only the service's user can read: a jar
     holds a site's cookies."""
-    tmp = path + ".tmp"
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with open(fd, "w", encoding="utf-8") as f:
-        # A temp file that a stopped write left behind keeps the mode it had.
-        os.fchmod(fd, 0o600)
-        json.dump(data, f)
-    os.replace(tmp, path)
+    # A name of its own, mode 0600: a load stopped at its time limit leaves its write
+    # running in a thread, and the site's next load can write the same jar beside it.
+    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path), prefix=os.path.basename(path) + ".", suffix=".tmp")
+    try:
+        with open(fd, "w", encoding="utf-8") as f:
+            json.dump(data, f)
+        os.replace(tmp, path)
+    except BaseException:
+        os.unlink(tmp)
+        raise
 
 
 # The most of its pages' localStorage a site's cookie jar keeps, in bytes of UTF-8
@@ -140,6 +144,25 @@ def capped_jar(state, cap=JAR_STORAGE_MAX):
         if left or set(o) - {"origin", "localStorage"}:
             kept.append({**o, "localStorage": left})
     return {**state, "origins": kept}, len(dropped), cut
+
+
+def site_state(state, url, landed):
+    """What the jar of url's site keeps of a context's storage state: all of it, but the
+    site's own cookies and localStorage alone when the load ended on another site,
+    which has a jar of its own."""
+    site = registrable_domain(url)
+    if registrable_domain(landed) in (site, "", None):
+        return state
+    return {
+        "cookies": [
+            c
+            for c in state.get("cookies") or []
+            if registrable_domain("https://%s/" % str(c.get("domain") or "").lstrip(".")) == site
+        ],
+        "origins": [
+            o for o in state.get("origins") or [] if registrable_domain(str(o.get("origin") or "")) == site
+        ],
+    }
 
 
 def write_site_jar(path, state):
@@ -204,8 +227,8 @@ def registrable_domain(url):
 class ApiError(Exception):
     """An answer to the caller: an HTTP status and a JSON body.
 
-    The API logs each one it answers with. logged=True marks one whose raiser has
-    already written its own line, so it is not logged twice."""
+    The API logs the ones it answers with, one line a minute for each code and caller.
+    logged=True marks one whose raiser has already written its own line."""
 
     def __init__(self, status, message, /, *, logged=False, **extra):
         super().__init__(message)
@@ -248,8 +271,8 @@ def first_line(exc):
 def log_line(exc):
     """An error's first line for the log, at most 300 long: first_line() without the
     userinfo of any URL the error quotes (urls.bare). The userinfo goes before the
-    cut, so a cut never leaves half a password. What a caller is told is
-    first_line()'s, since a URL it quotes is the caller's own."""
+    cut, so a cut never leaves half a password. An API caller is not sent either one
+    for a browser's error, which can quote a URL the site chose: see fetch.cause()."""
     return urls.bare((str(exc).strip().splitlines() or [type(exc).__name__])[0])[:300]
 
 

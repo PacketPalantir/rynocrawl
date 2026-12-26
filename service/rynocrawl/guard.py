@@ -67,17 +67,24 @@ DENY_FILE_MAX = 1024 * 1024
 
 
 # The most one connection may carry from a site to the browser, 0 for no limit.
-# A body that states no length has no other cap: every size check made after a
-# load has already taken the whole body in.
+# A page or response that states no length has no other cap while it arrives: the
+# checks made after a load have already taken the whole body in. A download is
+# also cancelled at FILE_MAX_BYTES (loading.Watch).
 LOAD_MAX_BYTES = whole("LOAD_MAX_BYTES", 200 * 1024 * 1024, 0, 2**40)
 
 
 # Names are resolved on threads kept for lookups, never on the loop's default
-# pool. Each Guard has two of its own, and check_target (fetch.py) gives each
-# check one. RESOLVER's two serve a caller of vet() that brings none. A name
-# that resolves slowly holds up its own lookups alone. PDF parsing, another
-# load's names and another caller's check go on without it.
-RESOLVER_THREADS = 2
+# pool. Each Guard has GUARD_LOOKUPS under way at once, and check_target
+# (fetch.py) brings each check a thread of its own. A name that resolves slowly
+# holds up its own load alone. PDF parsing, another load's names and another
+# caller's check go on without it.
+#
+# A lookup whose nameserver never answers holds its thread until the system
+# resolver gives up, after its load has ended too. All Guards share RESOLVER, so
+# loads one after another, each naming hosts that never answer, hold at most
+# RESOLVER_THREADS. With all of them held, a name waits for one to end.
+GUARD_LOOKUPS = 2
+RESOLVER_THREADS = 64
 RESOLVER = concurrent.futures.ThreadPoolExecutor(RESOLVER_THREADS, thread_name_prefix="guard-dns")
 FILES = concurrent.futures.ThreadPoolExecutor(1, thread_name_prefix="guard-deny")
 
@@ -290,15 +297,15 @@ def name_denied(host):
     )
 
 
-async def vet(host, port, resolver=None):
+async def vet(host, port, resolver=None, turns=None):
     """(None, addresses to use) if a session may reach host:port, else (why not, []).
 
     A name is resolved once, on resolver's threads (RESOLVER's when it is None),
-    and every answer is checked. The caller connects to an address returned
-    here and never resolves the name again."""
+    and every answer is checked. turns, when given, is a semaphore the lookup
+    waits for. The caller connects to an address returned here and never
+    resolves the name again."""
     host = (host or "").lower().rstrip(".")
-    if deny_file is not None:
-        await deny_file.refresh()
+    await deny_file_read()
     if not host:
         return "a request with no host", []
     if name_denied(host):
@@ -307,9 +314,10 @@ async def vet(host, port, resolver=None):
         addrs = [ipaddress.ip_address(host.strip("[]").split("%")[0])]
     except ValueError:
         try:
-            infos = await asyncio.get_running_loop().run_in_executor(
-                resolver or RESOLVER, socket.getaddrinfo, host, port, 0, socket.SOCK_STREAM
-            )
+            async with turns or contextlib.nullcontext():
+                infos = await asyncio.get_running_loop().run_in_executor(
+                    resolver or RESOLVER, socket.getaddrinfo, host, port, 0, socket.SOCK_STREAM
+                )
         except OSError as exc:
             return "%s does not resolve (%s)" % (host, exc.strerror or exc), []
         addrs = []
@@ -317,11 +325,17 @@ async def vet(host, port, resolver=None):
             addr = ipaddress.ip_address(str(info[4][0]).split("%")[0])
             if addr not in addrs:
                 addrs.append(addr)
-    bad = [str(a) for a in addrs if not address_allowed(a, port)]
-    if bad or not addrs:
-        what = host if bad == [host] else "%s, at %s," % (host, ", ".join(bad) or "nothing")
-        return "%s is a private, denied or non-routable address" % what, []
+    if not addrs or not all(address_allowed(a, port) for a in addrs):
+        # The address is left out: a caller could map a private network by name, and
+        # the deny file may hold one its owner keeps to themselves.
+        return "%s is a private, denied or non-routable address" % host, []
     return None, addrs
+
+
+async def deny_file_read():
+    """Read the deny file again when it is due, for a check made before vet()."""
+    if deny_file is not None:
+        await deny_file.refresh()
 
 
 def literal_refusal(url):
@@ -414,25 +428,20 @@ class Guard:
         self.server = None
         self.port = 0  # set by start()
         self.tasks = set()
-        self.resolver = None  # this Guard's own threads, made by start()
+        self.lookups = asyncio.Semaphore(GUARD_LOOKUPS)
 
     async def start(self):
         if deny_file is not None:
             deny_file.announce()
-        self.resolver = concurrent.futures.ThreadPoolExecutor(
-            RESOLVER_THREADS, thread_name_prefix="guard-dns"
-        )
         self.server = await asyncio.start_server(self.handle, "127.0.0.1", 0)
         self.port = self.server.sockets[0].getsockname()[1]
 
     async def close(self):
         if self.server is not None:
             self.server.close()
+        # Drops the lookups still queued. One under way ends by itself.
         for task in list(self.tasks):
             task.cancel()
-        if self.resolver is not None:
-            # A lookup under way ends by itself; the ones still queued are dropped.
-            self.resolver.shutdown(wait=False, cancel_futures=True)
 
     async def handle(self, reader, writer):
         task = asyncio.current_task()
@@ -498,7 +507,7 @@ class Guard:
 
     async def connect(self, host, port, reply):
         """Connect to an address vet() allows for host, answering the client either way."""
-        why, addrs = await vet(host, port, self.resolver)
+        why, addrs = await vet(host, port, turns=self.lookups)
         if why:
             self.on_refuse(host, why)
             await reply(2)

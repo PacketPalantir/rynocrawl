@@ -1,0 +1,35 @@
+# rynocrawl from its published image. Start it with: docker compose up -d --wait
+# Settings go in a .env file beside this one, and docs/configuration.md lists them.
+name: rynocrawl
+
+services:
+  rynocrawl:
+    # RYNOCRAWL_IMAGE in .env runs another image: one pinned by digest, or your own build.
+    image: ${RYNOCRAWL_IMAGE:-ghcr.io/packetpalantir/rynocrawl:0.3.2}
+    container_name: rynocrawl
+    init: true
+    restart: unless-stopped
+    shm_size: 1g
+    # The entrypoint loads the egress rules and drops to uid 10001 with these four, and
+    # the service runs with none.
+    cap_drop: [ALL]
+    cap_add: [NET_ADMIN, SETUID, SETGID, SETPCAP]
+    security_opt: ["no-new-privileges:true"]
+    read_only: true
+    tmpfs:
+      - /tmp:nosuid,size=512m
+      - /home/camoufox/.cache/fontconfig:uid=10001,gid=10001,mode=0700,size=64m
+      - /home/camoufox/.cache/camoufox/fontconfig:uid=10001,gid=10001,mode=0700,size=16m
+    volumes: ["rynocrawl-data:/data"]
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      API_PORT: "3002"
+    # This machine only. Anything that can reach the port can use the API without a key,
+    # unless API_KEYS is set.
+    ports: ["127.0.0.1:3002:3002"]
+
+volumes:
+  rynocrawl-data:
+    name: rynocrawl-data

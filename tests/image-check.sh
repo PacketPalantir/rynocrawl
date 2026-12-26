@@ -48,6 +48,9 @@
 #           and the tmpfs mounts the service writes to, on a network made
 #           with --internal
 #   egress  tests/egress_test.py, on the host, against the image
+#   compose compose.yaml starts the image, and its health check passes; with
+#           compose.agent.yaml, Compose publishes the session and handoff ports
+#           on loopback, or on RYNOCRAWL_ADDRESS
 #   scan    osv-scanner, the gate's version and sha256, reads the image's
 #           Debian and Python packages and fails on any known vulnerability
 #           that has a fixed version. Advisories osv-scanner.toml accepts, and
@@ -96,12 +99,12 @@ case "$vnc" in on | off) ;; *)
   exit 2
   ;;
 esac
-if [[ "$vnc" == on ]]; then default_steps="proofs tests scan"; else default_steps="proofs tests egress scan"; fi
+if [[ "$vnc" == on ]]; then default_steps="proofs tests scan"; else default_steps="proofs tests egress compose scan"; fi
 steps="${STEPS:-$default_steps}"
 if ((scan_only)); then steps=scan; fi
 for s in $steps; do
-  case "$s" in proofs | tests | egress | scan) ;; *)
-    echo "image-check: STEPS holds '$s'; the steps are proofs, tests, egress and scan" >&2
+  case "$s" in proofs | tests | egress | compose | scan) ;; *)
+    echo "image-check: STEPS holds '$s'; the steps are proofs, tests, egress, compose and scan" >&2
     exit 2
     ;;
   esac
@@ -135,12 +138,9 @@ if [[ $# -eq 1 ]]; then
 fi
 platform="${platform:-linux/amd64}"
 arch="${platform#linux/}"
-# The gate's pin, in both copies of quality.yml and audit.yml. Move all five together.
-# The arm64 build's sha256 is used here alone, by an arm64 image's scan. It moves
-# with the version, from the same release's osv-scanner_SHA256SUMS.
-osv_version=v2.7.1
-osv_sha256=fb7dab19a8bd9bbe5c3189f09d4b7ee1820c9553a23bac202648a56efd2f6ee8
-osv_sha256_arm64=983d22fbad9724514e3fcc6acc83b5fa64c5ffa6b0d9f510028f22c1b223ff81
+# The gate's osv-scanner, with a sha256 for each architecture.
+# shellcheck source=ci/tools.env
+. "$root/ci/tools.env"
 
 token="${GITHUB_TOKEN:-}"
 unset GITHUB_TOKEN
@@ -173,7 +173,8 @@ cleanup() {
   docker ps -aq --filter "name=^$prefix-" | while read -r id; do
     docker rm -f -v "$id" > /dev/null 2>&1 || true
   done
-  docker network rm "$net" > /dev/null 2>&1 || true
+  docker network rm "$net" "$prefix-compose_default" > /dev/null 2>&1 || true
+  docker volume rm "$prefix-compose-data" > /dev/null 2>&1 || true
   if [[ -n "$built" ]]; then docker image rm "$built" > /dev/null 2>&1 || true; fi
   drop_lock
   rm -rf "$work"
@@ -359,6 +360,59 @@ egress() {
   if ((rc == 0)); then ok "tests/egress_test.py"; else bad "tests/egress_test.py ended $rc"; fi
 }
 
+# The image under compose.yaml as users start it: its capabilities, mounts and
+# health check. A name of its own for the container and the volume, and no
+# published port, keep it apart from a rynocrawl this machine runs.
+composed() {
+  local rc=0 compose
+  mkdir -p "$work/compose"
+  cp compose.yaml "$work/compose/"
+  cat > "$work/compose/apart.yaml" << EOF
+services:
+  rynocrawl:
+    container_name: $prefix-compose
+    platform: $platform
+    restart: "no"
+    ports: !reset []
+volumes:
+  rynocrawl-data:
+    name: $prefix-compose-data
+EOF
+  compose=(env "RYNOCRAWL_IMAGE=$image" docker compose -p "$prefix-compose"
+    -f "$work/compose/compose.yaml" -f "$work/compose/apart.yaml")
+  "${compose[@]}" up -d --wait --wait-timeout 180 > "$work/compose.log" 2>&1 || rc=$?
+  if ((rc != 0)); then "${compose[@]}" logs >> "$work/compose.log" 2>&1 || true; fi
+  "${compose[@]}" down -v > /dev/null 2>&1 || true
+  if ((rc == 0)); then
+    ok "compose.yaml starts the image, and it is healthy"
+  else
+    bad "compose.yaml did not start a healthy service" "$work/compose.log"
+  fi
+  agent_ports 127.0.0.1
+  agent_ports 192.0.2.10 RYNOCRAWL_ADDRESS=192.0.2.10
+}
+
+# agent_ports <address> [<setting>]: the ports Compose reads from both files. They
+# are not opened, since this machine may run a rynocrawl on them.
+agent_ports() {
+  local at="$1" got want
+  want="127.0.0.1:3002:3002 $at:3010:3010 $at:3011:3011"
+  shift
+  cp compose.yaml compose.agent.yaml "$work/compose/"
+  got="$(env -u RYNOCRAWL_ADDRESS "$@" docker compose --project-directory "$work/compose" \
+    -f "$work/compose/compose.yaml" -f "$work/compose/compose.agent.yaml" config --format json 2> "$work/agent.log" \
+    | python3 -I -c 'import json, sys
+ports = json.load(sys.stdin)["services"]["rynocrawl"]["ports"]
+print(*sorted("{host_ip}:{published}:{target}".format(**p) for p in ports))' 2>> "$work/agent.log")" || true
+  # Sorted as text, a 192 address comes after 127.0.0.1.
+  if [[ "$got" == "$want" ]]; then
+    ok "compose.agent.yaml publishes its ports on $at"
+  else
+    echo "wanted $want, and got $got" >> "$work/agent.log"
+    bad "compose.agent.yaml does not publish its ports on $at" "$work/agent.log"
+  fi
+}
+
 # 0 clean, 1 findings, 3 when the scan did not run to the end.
 scan_rc=3
 scan() {
@@ -366,10 +420,10 @@ scan() {
   # The scanner runs in the image under test, so it is osv-scanner's build for
   # the image's architecture, checked against that build's own sha256.
   case "$arch" in
-    amd64) want="$osv_sha256" ;;
-    arm64) want="$osv_sha256_arm64" ;;
+    amd64) want="$OSV_SHA256" ;;
+    arm64) want="$OSV_SHA256_ARM64" ;;
     *)
-      bad "scan: no sha256 is pinned for osv-scanner $osv_version's linux_$arch build"
+      bad "scan: no sha256 is pinned for osv-scanner $OSV_VERSION's linux_$arch build"
       return
       ;;
   esac
@@ -464,7 +518,7 @@ EOF
   name="$prefix-scan"
   if ! launch --name "$name" --platform "$platform" --entrypoint python3 --no-healthcheck -w /tmp \
     -v "$work/scan:/scan:ro" -v "$work/prog:/prog:ro" \
-    -e OSV_VERSION="$osv_version" -e OSV_SHA256="$want" -e OSV_ARCH="$arch" "$image" -I /prog/scan.py; then
+    -e OSV_VERSION="$OSV_VERSION" -e OSV_SHA256="$want" -e OSV_ARCH="$arch" "$image" -I /prog/scan.py; then
     bad "scan: the scanner's container did not start"
     return
   fi
@@ -473,18 +527,18 @@ EOF
   case "$rc" in
     0)
       scan_rc=0
-      ok "osv-scanner $osv_version: $(tail -n 1 "$work/$name.log")"
+      ok "osv-scanner $OSV_VERSION: $(tail -n 1 "$work/$name.log")"
       ;;
     1)
       # Python exits 1 on an uncaught error too, so findings need their count line.
       if grep -qE '^[1-9][0-9]* known vulnerabilities with a fix, in [0-9]+ packages; ' "$work/$name.log"; then
         scan_rc=1
-        bad "osv-scanner $osv_version found known vulnerabilities with a fix" "$work/$name.log" 200
+        bad "osv-scanner $OSV_VERSION found known vulnerabilities with a fix" "$work/$name.log" 200
       else
-        bad "osv-scanner $osv_version: the scan did not run to the end" "$work/$name.log"
+        bad "osv-scanner $OSV_VERSION: the scan did not run to the end" "$work/$name.log"
       fi
       ;;
-    *) bad "osv-scanner $osv_version did not run to the end ($rc)" "$work/$name.log" ;;
+    *) bad "osv-scanner $OSV_VERSION did not run to the end ($rc)" "$work/$name.log" ;;
   esac
 }
 
@@ -513,7 +567,7 @@ main() {
     echo "== $s"
     before=$failed
     started=$SECONDS
-    case "$s" in proofs) proofs ;; tests) tests ;; egress) egress ;; scan) scan ;; esac
+    case "$s" in proofs) proofs ;; tests) tests ;; egress) egress ;; compose) composed ;; scan) scan ;; esac
     if ((failed == before)); then results+=("$s passed"); else results+=("$s FAILED"); fi
     echo "   $s: $((SECONDS - started))s"
   done

@@ -6,6 +6,7 @@ names the ways a handoff ends.
 import abc
 import os
 import time
+from collections import deque
 from collections.abc import Awaitable, Callable
 from typing import TYPE_CHECKING, ClassVar
 
@@ -36,6 +37,10 @@ PAGE_ASSETS = (
 )
 
 
+# What the person is told when the sweep before an input fails and the input is dropped.
+UNCHECKED = "That %s was not passed to the page, since its fields could not be checked first. Try it again."
+
+
 # How a handoff ended, as the agent's long poll reports it.
 ENDS = ("completed", "abandoned", "expired", "cancelled", "failed")
 
@@ -47,13 +52,17 @@ class View(abc.ABC):
     1. refusal(), before the link is made: why this view cannot open now.
     2. open(), once, after the person's link is claimed.
     3. serve(ws), for each WebSocket the claimed page opens, one at a time.
-    4. close(end), once, however the handoff ends, open() failing included.
+    4. close(end), once, however the handoff ends, open() failing included. No
+       input reaches the page after it. The end can still change: the core sweeps
+       the page once more, and a sweep that fails ends the handoff as failed.
+    5. tell(end), once the end is final, while the page's socket is still open.
 
     A serve() that returns with handed_back set ends the handoff as completed:
     the person said they are done.
 
-    Every method is bounded, and close() leaves no process, socket or task of
-    the view's behind. The session's Guard, Pacer and mode apply throughout.
+    Every method is bounded, and close() leaves no process or task of the view's
+    behind. The core closes the page's socket after tell(). The session's Guard,
+    Pacer and mode apply throughout.
     """
 
     #: The name POST /session/handoff's view field takes.
@@ -97,6 +106,13 @@ class View(abc.ABC):
         # of it where the agent's own screenshot is refused for it, and the
         # person's copy keeps to the agent's copy rule.
         self.earlier: Earlier | None = None
+        # What say() was given and the person's page has not been sent.
+        self.notes: deque[str] = deque(maxlen=16)
+
+    def say(self, text: str) -> None:
+        """Have serve() show the person text, once however often it is said meanwhile."""
+        if text not in self.notes:
+            self.notes.append(text)
 
     @classmethod
     def refusal(cls, replacing: "Handoff | None" = None) -> str | None:
@@ -115,7 +131,13 @@ class View(abc.ABC):
 
     @abc.abstractmethod
     async def close(self, end: str) -> None:
-        """End the view, end being one of ENDS. Safe to call more than once."""
+        """End the view, end being one of ENDS. Safe to call more than once. Raises when
+        the person's input may still reach the page."""
+
+    async def tell(self, end: str) -> None:
+        """Tell the person's page how the handoff ended. This tells it nothing: a page that
+        hands back at the door has the end in the door's answer."""
+        return None
 
     @abc.abstractmethod
     def url(self) -> str | None:

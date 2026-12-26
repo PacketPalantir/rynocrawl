@@ -1,15 +1,16 @@
 """A rendered page as markdown and cleaned HTML, with its metadata and links. The
-main content is kept without the chrome around it, what no reader sees is dropped,
-and every part is scanned for prompt injection.
+main content is kept without the chrome around it, and what no reader sees is
+dropped. What is kept, the links, the metadata and the hidden text are scanned for
+prompt injection.
 """
 
 import contextlib
 import re
+import unicodedata
 from functools import partial
 from urllib.parse import urljoin, urlsplit
 
 from bs4 import BeautifulSoup, Comment, NavigableString
-from markdownify import MarkdownConverter
 
 from . import boilerplate
 from .injection import (
@@ -24,6 +25,8 @@ from .injection import (
     spelled,
     text_rules,
 )
+from .markdown import HEADINGS, to_markdown
+from .urls import EDGES, REMOVED
 from .visible import MARK
 
 
@@ -49,8 +52,7 @@ DROP_ALWAYS = (
 
 
 CHROME = (
-    "nav, aside, dialog, [role=navigation], [role=complementary], [role=search], "
-    "[role=dialog], [role=alertdialog]"
+    "nav, dialog, [role=navigation], [role=complementary], [role=search], [role=dialog], [role=alertdialog]"
 )
 
 
@@ -60,19 +62,37 @@ TINY_CHARS = 250
 TINY_SHARE = 20
 
 
-# One of several articles, or of several containers with the same kind of name, is
-# the content when it holds this many times the text of any other.
+# The first of several articles, or any of several containers with the same kind of
+# name, is the content when it holds this many times the text of any other.
 LEAD_FACTOR = 4
 
 
 HIDDEN_STYLE = re.compile(r"display\s*:\s*none|visibility\s*:\s*hidden", re.I)
 
 
+# A class or id of a product that shows consent banners. "cmp-" alone also starts the class
+# of every Adobe Experience Manager component.
 BANNER_MARK = re.compile(
-    r"cookie|consent|gdpr|onetrust|cookiebot|didomi|usercentrics|truste|"
-    r"\bcmp\b|cc-(?:window|banner)",
+    r"onetrust|cookiebot|didomi|usercentrics|truste(?!e|d)|cookieconsent|cc-(?:window|banner)|"
+    r"\bcmp-?(?:banner|modal|popup|overlay|dialog|wrapper)",
     re.I,
 )
+
+
+# These words also name a policy's own sections and a recipe's ingredients. A block they
+# name is a banner when its name also says it is a notice, or when it holds a button.
+CONSENT_MARK = re.compile(r"cookie|consent|gdpr", re.I)
+NOTICE_MARK = re.compile(
+    r"banner|bar\b|notice|notif|popup|modal|overlay|dialog|message|warning|alert|law|compliance|"
+    r"disclaimer|toast|prompt",
+    re.I,
+)
+
+
+# furniture() keeps a headed block with more text than this outside its heading and links.
+# An author's biography and a sign-up box hold less. chrome_marked(), banner() and
+# comment_section() do not read this limit: a block named "widget" goes at any length.
+SECTION_CHARS = 300
 
 
 # Chrome named by a class or id. A part is any piece of a name split on - and _
@@ -114,7 +134,8 @@ def drop(elements):
 
 
 def named_meta(soup):
-    """Every meta tag with a name, property or itemprop, by that name; a repeated name is a list."""
+    """The meta tags with a name, property or itemprop, by that name; a repeated name is a list.
+    A name in RESERVED_META or over 100 characters is left out."""
     meta: dict[str, str | list[str]] = {}
     for tag in soup.find_all("meta"):
         key = tag.get("name") or tag.get("property") or tag.get("itemprop")
@@ -145,7 +166,7 @@ def favicon(soup, base):
 
 
 def head_meta(soup, base):
-    """Every named meta tag, Firecrawl's camelCase names for the common ones, title, language, favicon."""
+    """named_meta(), Firecrawl's camelCase names for the common ones, title, language, favicon."""
     meta = named_meta(soup)
     for src, dst in META_ALIASES.items():
         if src in meta and dst not in meta:
@@ -166,14 +187,14 @@ def head_meta(soup, base):
 
 
 def page_links(soup, base):
-    """Every link on the page, absolute, http or https, without its fragment, each once."""
+    """The page's a elements' links, absolute, http or https, without the fragment, each once."""
     out, seen = [], set()
     for a in soup.find_all("a", href=True):
         href = a["href"].strip()
         if not href or href.startswith("#"):
             continue
         try:
-            parts = urlsplit(urljoin(base, href))
+            parts = urlsplit(resolved(base, href))
         except ValueError:
             continue
         if parts.scheme not in ("http", "https") or not parts.netloc:
@@ -280,24 +301,104 @@ def main_of(root):
     return named
 
 
+def slug(text):
+    """text's letters and digits alone, unaccented and in lower case, so a heading compares
+    equal to the id a generator made of it."""
+    return "".join(c for c in unicodedata.normalize("NFKD", text) if c.isalnum()).casefold()
+
+
+def opening_heading(el):
+    """The heading el starts with, or None when other text comes first."""
+    for d in el.descendants:
+        if d.name in HEADINGS:
+            return d
+        if isinstance(d, NavigableString) and d.strip():
+            return None
+    return None
+
+
+def headed_text(el):
+    """(the heading el opens with, the characters of el outside it and outside links and
+    buttons), or None when el opens with no heading or holds more text in its links."""
+    heading = opening_heading(el)
+    if heading is None:
+        return None
+    title = boilerplate.trimmed(heading)
+    # A link inside the heading is part of the title.
+    linked, in_title = (
+        sum(len(boilerplate.trimmed(a)) for a in part.find_all(["a", "button"])) for part in (el, heading)
+    )
+    linked -= in_title
+    prose = text_size(el) - len(title) - linked
+    return (title, prose) if prose >= linked else None
+
+
+def titled(el, names):
+    """Whether each of names, classes or the id of el, is the title of the section el holds.
+    Sphinx, pandoc and others give a section its heading's slug as an id, and a heading can
+    be any subject: "Comments", "Menus", "Related modules"."""
+    found = headed_text(el)
+    if found is None:
+        return False
+    # A section number is not in the slug. A slug used twice on a page ends in a number.
+    title = slug(found[0].lstrip("0123456789. "))
+    slugs = [slug(re.sub(r"-\d+$", "", name)) for name in names]
+    return all(s and title.startswith(s) for s in slugs)
+
+
 def wraps_content(el):
     return el.find(["main", "article", "h1"]) is not None
 
 
+def names_that(el, test):
+    """The classes of el, and its id, that pass test(name, whether it is the id)."""
+    named = [n for n in el.get("class") or [] if test(n, False)]
+    if attr(el, "id") and test(attr(el, "id"), True):
+        named.append(attr(el, "id"))
+    return named
+
+
+BUTTON = (
+    'button, [role=button], input[type=button], input[type=submit], a[href="#"], a[href=""], '
+    'a[href^="javascript:" i]'
+)
+
+
 def banner(el):
-    marks = " ".join(el.get("class") or []) + " " + (el.get("id") or "")
-    return (
-        bool(BANNER_MARK.search(marks)) and len(el.get_text(" ", strip=True)) < 3000 and not wraps_content(el)
-    )
+    """Whether el is a cookie or consent banner."""
+    marks = " ".join(el.get("class") or []) + " " + attr(el, "id")
+    product = bool(BANNER_MARK.search(marks))
+    if not product and not CONSENT_MARK.search(marks):
+        return False
+    if el.name in HEADINGS or text_size(el) >= 3000 or wraps_content(el):
+        return False
+    if product:
+        return True
+    named = names_that(el, lambda name, _: CONSENT_MARK.search(name))
+    return bool(NOTICE_MARK.search(marks) or el.select_one(BUTTON)) and not titled(el, named)
+
+
+def chrome_name(name, _is_id):
+    name = name.lower()
+    return name in CHROME_TOKENS or not CHROME_PARTS.isdisjoint(re.split(r"[-_]+", name))
 
 
 def chrome_marked(el):
-    names = list(el.get("class") or [])
-    if isinstance(el.get("id"), str):
-        names.append(el["id"])
-    names = [n.lower() for n in names]
-    return any(n in CHROME_TOKENS for n in names) or any(
-        p in CHROME_PARTS for n in names for p in re.split(r"[-_]+", n)
+    named = names_that(el, chrome_name)
+    # A heading's id is its own slug.
+    return bool(named) and el.name not in HEADINGS and not titled(el, named)
+
+
+def sidebar(el, in_text):
+    """Whether an aside is a sidebar: by its place, unless in_text or an article holds it, by
+    its names, or by its links. Any other is part of the text. Starlight writes a caution
+    as an aside, and Sphinx a footnote."""
+    return bool(
+        not (in_text or el.find_parent("article"))
+        or names_that(el, chrome_name)
+        or names_that(el, furniture_name)
+        or boilerplate.comment_names(el)
+        or 2 * sum(len(boilerplate.trimmed(a)) for a in el.find_all("a")) > text_size(el)
     )
 
 
@@ -306,12 +407,16 @@ def strip_chrome(container, whole):
     unless it holds the h1: sites wrap the whole page in main (community.fortinet.com)
     or in one article (vertiv.com). A site-wide header goes only when the container
     is the whole body, never from inside an article and never one holding the h1,
-    where a header holds the title. A form goes when small (a search box, a sign-up)
-    and holds no content: ASP.NET wraps whole pages in one. A cookie or consent
-    banner goes. A sidebar, widget, modal, share bar or ad named by its class or id
-    goes, unless it wraps main, article or the h1, or holds half the container's
-    text: a "has-sidebar" layout wrapper is the page."""
+    where a header holds the title. An aside goes when it is a sidebar. A form goes when
+    small (a search box, a sign-up) and holds no content: ASP.NET wraps whole pages in
+    one. A cookie or consent banner goes. A sidebar, widget, modal, share bar or ad named
+    by its class or id goes, unless it wraps main, article or the h1, holds half the
+    container's text, or is a section titled that: a "has-sidebar" layout wrapper is the
+    page."""
     drop(container.select(CHROME))
+    # In main content that has an article, an aside outside it is a sidebar.
+    in_text = container.name != "body" and not whole and container.find("article") is None
+    drop([el for el in container.find_all("aside") if sidebar(el, in_text)])
     drop([el for el in container.select("footer, [role=contentinfo]") if el.find("h1") is None])
     if whole:
         drop(
@@ -339,14 +444,15 @@ def strip_chrome(container, whole):
     )
 
 
-# The words rynocrawl's own rules decide in a class or id (CHROME_TOKENS), where they
-# stand as a part of the name. The furniture names are matched on what is left.
+# Four of the words in CHROME_TOKENS, where they stand as a part of a name.
+# furniture_name() takes them out first, so "sidebar-content" is no furniture. The others,
+# such as "social" and "ad", stay and match as furniture words.
 OWN_WORDS = re.compile(r"(?<![^\s_-])(?:sidebar|footer|widget|share)(?![^\s_-])", re.I)
 
 
 def in_sentence(el):
     """True for a span or a p that is part of a sentence: inside a paragraph, or a span
-    with text beside it. A name on one ("menuselection", "author", "timestamp") marks
+    with text beside it. A name on one ("author", "timestamp") marks
     words in the sentence, and the sentence stays whole."""
     if el.name not in ("span", "p"):
         return False
@@ -357,22 +463,37 @@ def in_sentence(el):
     )
 
 
+def furniture_name(name, is_id):
+    return boilerplate.furniture_named(OWN_WORDS.sub("", name), is_id)
+
+
 def furniture(el):
     """Page furniture by the names in boilerplate.py: share bars, related stories,
     newsletters, menus, bylines, ads, teasers. The words rynocrawl's own rules decide
     are taken out of the name first. An element whose name holds "embed" is kept: an
     embedded post or quote is part of the story, even in a social media frame. So is
-    a span or p that is part of a sentence."""
-    if in_sentence(el):
+    a span or p that is part of a sentence, and an element that holds code: Prism wraps
+    each block in a "code-toolbar"."""
+    if in_sentence(el) or any("embed" in name.lower() for name in boilerplate.names(el)):
         return False
-    cls, ident = (OWN_WORDS.sub("", name) for name in boilerplate.names(el))
-    if "embed" in cls.lower() or "embed" in ident.lower():
+    named = names_that(el, furniture_name)
+    if not named or el.find("pre") is not None:
         return False
-    return boilerplate.furniture_named(cls, ident)
+    found = headed_text(el)
+    return found is None or (found[1] <= SECTION_CHARS and not titled(el, named))
+
+
+# What holds one reader's comment. A highlighter names a span of code "comment".
+POST_TAGS = (*boilerplate.COMMENTS_TAGS, "li", "article")
 
 
 def comment_section(el):
-    return boilerplate.comments_named(*boilerplate.names(el))
+    named = boilerplate.comment_names(el)
+    if not named:
+        return False
+    # Under a heading "Comments", readers' comments are elements named the same way. A
+    # documentation section about comments holds none.
+    return not titled(el, named) or any(boilerplate.comment_names(d) for d in el.find_all(POST_TAGS))
 
 
 def holds_story(el):
@@ -381,95 +502,118 @@ def holds_story(el):
     return el.find(["main", "h1"]) is not None or len(el.find_all("article")) == 1
 
 
-def prune(container, start, tags, test):
+def prune(container, start, tags, test, thread=False):
     """Drop the elements of tags that pass test, but none that holds the story or half
     the container's text. Drop none at all if those that go would leave less than a
     seventh of start, the text the container held before the first pass, as Trafilatura
-    guards its own pruning. The passes together then keep a seventh."""
+    guards its own pruning. The passes together then keep a seventh. With thread, drop
+    none either if they hold half the text of a page that has no story: a page of posts,
+    each in an element of its own."""
     total = text_size(container)
     els = [el for el in container.find_all(tags) if test(el)]
     outer = outermost([el for el in els if not holds_story(el) and text_size(el) * 2 < total])
-    if total - sum(text_size(el) for el in outer) > start / 7:
+    going = sum(text_size(el) for el in outer)
+    if total - going > start / 7 and not (thread and going * 2 >= total and not holds_story(container)):
         drop(outer)
+
+
+def linked_furniture(el, backtrack):
+    """A div or list made of links, other than the line of author and date that stands
+    above a post in a thread of comments."""
+    if not boilerplate.link_heavy(el, backtrack):
+        return False
+    after = el.find_next_sibling(lambda s: s.name != "br")
+    return after is None or not comment_section(after)
 
 
 def strip_furniture(container):
     """Drop what Trafilatura's rules call boilerplate: furniture named by its class or
     id, comment sections, and divs and lists made mostly of links (boilerplate.py). The
-    link test makes two passes, as Trafilatura's does. A paragraph stays, links or not.
-    prune() keeps a comment section that holds half the text: it is a thread's posts."""
+    link test makes two passes, as Trafilatura's does. A paragraph stays, links or not."""
     start = text_size(container)
     prune(container, start, boilerplate.FURNITURE_TAGS, furniture)
-    prune(container, start, boilerplate.COMMENTS_TAGS, comment_section)
+    prune(container, start, boilerplate.COMMENTS_TAGS, comment_section, thread=True)
     for _ in range(2):
         for tags, backtrack in (("div", True), (("ul", "ol", "dl"), False)):
-            prune(container, start, tags, partial(boilerplate.link_heavy, backtrack=backtrack))
+            prune(container, start, tags, partial(linked_furniture, backtrack=backtrack))
 
 
-# The attributes that hold an address a click or a submit opens: a link's or an area's
-# href, a form's action, and a button's or an input's formaction.
-OPENED = ("href", "action", "formaction")
+# The attributes whose address absolutize() resolves: a link's or an area's href, a form's
+# action, a button's or an input's formaction, and an image's or a video's src and poster.
+# The markdown turns a video's src into a link.
+ADDRESSES = ("href", "action", "formaction", "src", "poster")
 
 
 # The schemes of an address that runs a script, or a document the page wrote.
 UNSAFE_SCHEMES = frozenset({"javascript", "data", "vbscript"})
 
 
+# Characters a browser percent-encodes in an address. A space also ends the address of a
+# markdown link.
+ENCODED = re.compile(r"[\x00-\x20\"<>`]")
+
+
+def resolved(base, value):
+    """An address on the page as the browser reads it: without the control characters and
+    spaces at its ends or the tabs and newlines in it, absolute, and with ENCODED
+    percent-encoded. ValueError when it cannot be read."""
+    return ENCODED.sub(lambda c: "%%%02X" % ord(c[0]), urljoin(base, value.strip(EDGES).translate(REMOVED)))
+
+
+def base_of(soup, url):
+    """The address the page's links are relative to: its first base element's, or url. A
+    base inside a noscript or a template is not in the browser's document."""
+    dead: dict[int, bool] = {}
+    for tag in soup.find_all("base", href=True):
+        above = tag.parent
+        if id(above) not in dead:
+            dead[id(above)] = any(p.name in ("noscript", "template") for p in tag.parents)
+        if not dead[id(above)]:
+            with contextlib.suppress(ValueError):
+                return resolved(url, attr(tag, "href"))
+            break
+    return url
+
+
+# Where a lazy-loading script keeps an image's address while src holds a placeholder.
+LAZY = ("data-src", "data-original", "data-lazy-src", "data-srcset", "srcset")
+
+
+def load_lazy(soup):
+    """Give each image whose src is a data: URL, or missing, the address it is to load. An
+    image with a data: URL and no other address is dropped: the URL is the image's bytes."""
+    for img in soup.find_all("img"):
+        if attr(img, "src").strip()[:5].lower() not in ("", "data:"):
+            continue
+        # A srcset lists addresses, each with a size after a space.
+        found = [v.split(None, 1)[0].rstrip(",") for v in (attr(img, name) for name in LAZY) if v.strip()]
+        found = [v for v in found if v[:5].lower() != "data:"]
+        if found:
+            img["src"] = found[0]
+        elif attr(img, "src").strip():
+            img.decompose()
+
+
 def absolutize(container, base):
-    """Make each address in container absolute, and take out what runs a script: the
-    page's event handlers (on* attributes), and an address a click or a submit opens
-    whose scheme is in UNSAFE_SCHEMES. The scheme is read from the address resolved,
-    as a browser reads it. A browser drops a tab or a newline anywhere in an address,
-    so one inside "javascript:" still runs."""
+    """Make each address in container's ADDRESSES absolute, and take out what runs a script:
+    the page's event handlers (on* attributes), and an address whose scheme is in
+    UNSAFE_SCHEMES. A srcset, a cite and a data-* attribute stay as the page wrote them.
+    The scheme is read from the address resolved: a tab or a newline inside "javascript:"
+    does not stop a browser from running it."""
     for el in [container, *container.find_all(True)]:
         for name in [n for n in el.attrs if n.lower().startswith("on")]:
             del el[name]
-        for name in OPENED:
+        for name in ADDRESSES:
             value = el.get(name)
             if not isinstance(value, str):
                 continue
             try:
-                address = urljoin(base, value.strip())
+                address = resolved(base, value)
                 if urlsplit(address).scheme.lower() in UNSAFE_SCHEMES:
                     raise ValueError(value)
                 el[name] = address
             except ValueError:
                 del el[name]
-    for img in container.find_all("img", src=True):
-        try:
-            img["src"] = urljoin(base, img["src"].strip())
-        except ValueError:
-            del img["src"]
-
-
-# A line that opens or closes a fenced code block, indented in a list item or not.
-FENCE = re.compile(r"^ *```.*$", re.M)
-
-
-def tidied(md):
-    """md without trailing spaces on its lines, and with no more than one blank line in a row."""
-    return re.sub(r"\n{3,}", "\n\n", re.sub(r"[ \t]+\n", "\n", md))
-
-
-def to_markdown(container):
-    """container as markdown, tidied outside fenced code. Code keeps its own spaces and
-    blank lines: a diff's blank context line is one space. A <br> is a backslash at the
-    line's end, which the tidying leaves."""
-    md = MarkdownConverter(
-        heading_style="ATX",
-        bullets="-",
-        escape_underscores=False,
-        escape_asterisks=False,
-        newline_style="backslash",
-    ).convert_soup(container)
-    # The fences pair in order, so a page's own fences cannot make this rescan the text.
-    fences = [line.span() for line in FENCE.finditer(md)]
-    out, at = [], 0
-    for (start, _), (_, end) in zip(fences[::2], fences[1::2], strict=False):
-        out += [tidied(md[at:start]), md[start:end]]
-        at = end
-    out.append(tidied(md[at:]))
-    return "".join(out).strip()
 
 
 def link_injections(links, cut):
@@ -557,7 +701,7 @@ def drop_unseen(soup):
     aimed at an AI where no reader sees it is an attempt by definition.
     """
     comments = soup.find_all(string=lambda s: isinstance(s, Comment))
-    rules = set(injection_rules("\n".join(str(c) for c in comments)))
+    rules = set(text_rules("\n".join(str(c) for c in comments)))
     for node in comments:
         node.extract()
     never = [el for el in soup.find_all(attrs={MARK: True}) if "never" in marks(el)]
@@ -569,7 +713,7 @@ def drop_unseen(soup):
             continue
         if "text" in marks(el):
             own = el.find_all(string=True, recursive=False)
-            rules.update(injection_rules("\n".join(str(s) for s in own)))
+            rules.update(text_rules("\n".join(str(s) for s in own)))
             for node in own:
                 node.extract()
         if closed(el):
@@ -585,7 +729,8 @@ def drop_unseen(soup):
 
 def kept_part(soup, shape):
     """The part of the page the shape asks for: the tags named, the main content, or the
-    body. A tag named is kept whatever it is, a nav or the body itself. With only_main,
+    body. A tag named is kept, a nav or the body included, unless convert() has already
+    dropped it (DROP_ALWAYS) or drop_unseen() has. With only_main,
     the chrome inside each goes. A main content left tiny once its chrome goes gives way
     to the body."""
     if shape.exclude:
@@ -617,9 +762,11 @@ def kept_part(soup, shape):
 def convert(raw_html, url, shape):
     """(markdown, cleaned html, links, metadata, injection report) for a rendered page.
 
-    Everything is scanned for prompt injection: the page as a reader sees it, every
-    attribute value in what is kept, the links, the metadata's names and values, and
-    the hidden text and comments that are dropped. With shape.cut, for a caller no
+    These are scanned for prompt injection: the part of the page that is kept, with every
+    attribute value in it, the links, the metadata's names and values, and the hidden
+    text and comments drop_unseen() drops. The elements in DROP_ALWAYS, those
+    shape.exclude names, and the chrome and furniture are dropped unscanned, so a clean
+    report says nothing of them. With shape.cut, for a caller no
     human watches, what trips a rule is removed (cut_injections, and the same for a
     link, an attribute and a metadata entry); should the markdown still trip one, its
     lines go and the html is withheld (None).
@@ -629,11 +776,7 @@ def convert(raw_html, url, shape):
     """
     cut = shape.cut
     soup = BeautifulSoup(raw_html, "html.parser")
-    base = url
-    tag = soup.find("base", href=True)
-    if tag is not None:
-        with contextlib.suppress(ValueError):
-            base = urljoin(url, attr(tag, "href").strip())
+    base = base_of(soup, url)
     meta = head_meta(soup, base)
     meta_rules, ncut = key_injections(meta, cut)
     value_rules, n = meta_injections(meta, cut)
@@ -642,7 +785,7 @@ def convert(raw_html, url, shape):
     ncut += n + nlinks
     drop(soup.select(DROP_ALWAYS))
     hidden_rules = drop_unseen(soup)
-    drop([img for img in soup.find_all("img") if attr(img, "src").strip().lower().startswith("data:")])
+    load_lazy(soup)
     container = kept_part(soup, shape)
     absolutize(container, base)
     page_rules, n = attr_injections(container, cut)
@@ -650,8 +793,8 @@ def convert(raw_html, url, shape):
     page_rules |= element_rules(container)
     if cut and page_rules:
         ncut += cut_injections(container)
-    md = to_markdown(container)
     html_out: str | None = str(container)
+    md = to_markdown(container)
     if cut:
         md, n, left = cut_lines(md)
         ncut += n

@@ -54,7 +54,10 @@ function connect() {
     else frame(e.data);
   };
   ws.onclose = () => {
-    if (page.isDone()) return;
+    if (page.isDone()) {
+      page.unanswered();
+      return;
+    }
     if (!opened) page.unopened();
     else page.lost();
   };
@@ -83,7 +86,8 @@ async function frame(blob) {
 // -- the caret --------------------------------------------------------------
 
 // Headless Firefox draws no caret in a frame. The service reads where the
-// focused field's caret is after each input, in the tab's own CSS pixels, and
+// focused field's caret is after a click, key, paste or scroll and every half
+// second, in the tab's own CSS pixels, and
 // this page draws it over the last frame, blinking as a browser's does, while
 // the person's keys go to the page.
 const BLINK_MS = 530;
@@ -295,8 +299,7 @@ handBack.addEventListener("click", () => {
   dropMove();
   letGoOfShift();
   send({ t: "hand-back" });
-  // A guess, until the service's end message says how it ended.
-  page.ended("completed", "", false, true);
+  page.handing(); // until the service's end message says how it ended
 });
 
 page.setUp("live");

@@ -1,9 +1,11 @@
 """The class and id names that mark page furniture and content containers, and the
 thresholds of the link-density test, from Trafilatura 2.4.0.
 
-The lists and thresholds below are copied from Trafilatura 2.4.0: the names from
-trafilatura/xpaths.py, the thresholds from trafilatura/htmlprocessing.py and
-trafilatura/utils.py. The functions at the end of this module carry Trafilatura's
+The content containers' names and the thresholds are copied from Trafilatura
+2.4.0: the names from trafilatura/xpaths.py, the thresholds from
+trafilatura/htmlprocessing.py and trafilatura/utils.py. The names of page furniture
+and comment sections are written from its lists as whole-word patterns, and match a
+different set of names. The functions at the end of this module carry Trafilatura's
 tests over to BeautifulSoup: the conditions of its XPath expressions, and
 link_density_test() with the conditions delete_by_link_density() adds to it.
 Trafilatura is
@@ -17,12 +19,29 @@ decides where the tests apply and what guards them.
 What was changed:
 
 - Trafilatura joins the lists into XPath expressions for lxml. Here they are
-  joined into Python regular expressions, tested against an element's class,
-  its names joined with single spaces, and against its id.
+  joined into Python regular expressions. A content container's are tested
+  against the element's class, its names joined with single spaces, and against
+  its id.
+- Trafilatura finds most furniture names anywhere in a class or an id, and a few
+  at its start. Here each is matched as a word of one name (words_of). As a substring, "author" would drop
+  the section "authorization-keys", "rating" would drop "operating-systems" and
+  "yin" would drop "verifying". Compounds such as "sharebar" are listed.
+- The words after "has", "with", "without", "no", "not" or "hide" in a name are
+  not read, and a name with punctuation other than "-" and "_" matches nothing.
+  Neither is a part of a name that a build tool generated (GENERATED).
+- Most furniture names are matched in a class and in an id alike. Trafilatura
+  matches "jp-", "dpsp-content" and "bmdh" in an id alone, and "byline",
+  "sociable", "most-popular" and "more-on" in a class alone.
+- "read next", "up next" and "watch next" are added. "tag-list" is left out.
+- "options" and "permission" are left out, and "next-" and "-stories" are
+  matched only in names such as "next-post" and "related-stories". Each is also
+  what a documentation page calls its own sections.
 - The exact names that Trafilatura's XPath expressions compare with are written
   out as sets of (attribute, value) pairs.
 - BODY_XPATH's second and fifth expressions, the first article and the first
-  main element, are left to rynocrawl's own pick in conversion.main_of().
+  main element, are left to rynocrawl's own pick in conversion.main_of(). It
+  does not read the fifth's other names, a class, id or role that starts with
+  "main".
 - The link-density test measures text with BeautifulSoup. It reads the a
   elements, and an element's next sibling and children as tags.
 - The link-density test is for div and list elements. Trafilatura also tests
@@ -33,9 +52,10 @@ What was changed:
   or an image and only links with no text: a linked figure with its caption,
   or a gallery. A row of teaser cards, each an image and a linked headline,
   is still tested.
-- A short element whose links are mostly short goes only when its links hold
+- The test for mostly short links drops a short element only when its links hold
   over half its text. Trafilatura's share is 2 percent. A list of ingredients
-  or install steps with two linked words is content.
+  or install steps with two linked words is content. The backtracking test can
+  still drop a div with less.
 - The backtracking test, for a short div with several children, passes over a
   div that holds a paragraph. A short answer of three paragraphs and a link
   is content.
@@ -45,14 +65,17 @@ What was changed:
 - The teaser name comes from TEASER_DISCARD_XPATH and is joined into the
   furniture patterns. The comment-section names come from
   REMOVE_COMMENTS_XPATH.
-- "expand" is left out of the furniture class pattern. An expandable block holds
-  content a reader may open.
-- The bare "cookie" name is not copied. rynocrawl's banner rule drops consent
-  banners.
-- The names Trafilatura reads as hidden content are not copied. rynocrawl reads
-  what is hidden from the browser's marks.
-- The lists drop the leading underscore of their names. The thresholds keep
-  their values under new names, all but LINK_SHORT_SHARE.
+- "expand" is left out. An expandable block holds content a reader may open.
+- "embed" is left out. An embedded post or quote is part of the story.
+- "cookie", "consent" and "modal-content" are left out. conversion.banner() and
+  CHROME_PARTS decide those.
+- The link-density test does not count a heading's permalink. GitHub and
+  Starlight write a div that holds a heading and its permalink, a link with no
+  text. The test would drop that div as a block of links.
+- The names in OVERALL_DISCARD_XPATH's second expression, for hidden content,
+  messages and reply boxes, are not copied. rynocrawl reads what is hidden from
+  the browser's marks.
+- The thresholds keep their values under new names, all but LINK_SHORT_SHARE.
 """
 
 import re
@@ -97,62 +120,38 @@ STORY_CLASS_TOKENS = (
 MAIN_CONTENT_ID_TOKENS = ("content-main", "content-body", "contentBody")
 MAIN_CONTENT_CLASS_TOKENS = ("content[-_]main", "content(?:-|__)body")
 
-# Page furniture, from OVERALL_DISCARD_XPATH.
-SHARE_SOCIAL_ID_CLASS_TOKENS = ("^shar", "social", "viral")
-NEWSLETTER_ID_CLASS_TOKENS = ("newsletter", "syndication")
-TAGS_ID_CLASS_TOKENS = ("tags",)
-UI_CHROME_ID_CLASS_TOKENS = ("sidebar", "banner", "bread-?crumb", "button")
-AUTHOR_ID_CLASS_TOKENS = ("author",)
-LEGACY_SITE_ID_TOKENS = ("^(?:jp-|dpsp-content)", "bmdh")
-FOOTER_ID_TOKENS = ("footer", "Footer")
-SHARE_ID_TOKENS = ("share", "Share")
-NAV_ID_TOKENS = ("nav", "Nav", "menu")
-RELATED_ID_TOKENS = ("related",)
-UI_CHROME_ID_TOKENS = ("message-container",)
-PAYWALL_ID_TOKENS = ("premium",)
-AD_ID_TOKENS = ("^ad-",)
-NAV_CLASS_TOKENS = ("^(?:nav|post-nav|ZendeskForm)", "subnav", "avigation", "navbar", "navbox", "menu", "bar")
-AD_CLASS_TOKENS = (
-    " ad ",
-    "-ad-",
-    "(?:^| )ad-",
-    "dfp[Aa]d",
-    "outbrain",
-    "taboola",
-    "criteo",
-    "paid-?content",
-    "widget",
+# Page furniture, from OVERALL_DISCARD_XPATH and TEASER_DISCARD_XPATH, as words of a class
+# or an id (words_of).
+FURNITURE_WORDS = (
+    # Sharing and sign-up.
+    r"social\w*|sociable|viral|newsletters?|syndication",
+    r"share|shar(?:e|ing) ?(?:bar|box|boxes|buttons?|daddy|icons?|links?|menu|this|through|tools?)",
+    # Navigation.
+    r"\w*nav|navs|navigation|\w*navbar|navbox|\w*menus?|menubar|bread ?crumbs?|\w*buttons?",
+    r"\w*footer|\w*sidebar$|message container",
+    # Bylines and tags.
+    r"authors?|bylines?|tags",
+    # Other pages and stories.
+    r"related\w*|\w*teasers?|(?:read|up|watch) next",
+    r"(?:next|prev|previous) (?:post|article|story|page|entry|video|prev|previous|next)",
+    r"(?:more|related|recommended|top|other|latest|popular|trending) stories|most popular|more on",
+    # Advertising. "ad-hoc" is no advertisement.
+    r"ads?(?! hoc)|\w*banners?",
+    # Names of single sites and plugins.
+    r"^jp \w+|dpsp content|bmdh",
 )
-FOOTER_CLASS_TOKENS = ("footer", "Footer")
-AUTHOR_CLASS_TOKENS = ("byline", "Byline")
-SHARE_CLASS_TOKENS = ("share-", "sociable", "embedded", "embed")
-TAGS_CLASS_TOKENS = ("tag-list",)
-CONSENT_CLASS_TOKENS = ("consent", "modal-content", "permission")
-RELATED_CLASS_TOKENS = ("elated", "next-", "-stories", "most-popular", "more-on")
-UI_META_CLASS_TOKENS = (
-    "meta",
-    "rating",
-    "attachment",
-    "timestamp",
-    "user-info",
-    "user-profile",
-    "-icon",
-    "article-infos",
-    "message-container",
-    "slide",
-    "viewport",
-    "overlay",
+# Names that mark furniture in a class. As an id, each is more often a section's subject.
+FURNITURE_CLASS_WORDS = (
+    r"bar|(?:share|social|tool|top|bottom|title|action|control|status|head|left|right)bar",
+    r"meta|metadata|ratings?|timestamps?|attachments?|article infos|user (?:info|profile)",
+    r"icons?$|slide\w*|\w*slider|viewport|overlays?|obfuscated|blurred",
+    r"dfp|outbrain|taboola|criteo|paid content|widgets?",
+    r"zendesk form|mol factbox|yin|zlylin|nfoline",
 )
-MISC_CLASS_TOKENS = ("options", "expand", "obfuscated", "blurred")
-LEGACY_SITE_CLASS_TOKENS = ("mol-factbox", "yin", "zlylin", "nfoline")
+FURNITURE_ID_WORDS = ("premium",)
 
-# From TEASER_DISCARD_XPATH, which reads it with T in either case.
-TEASER_TOKENS = ("[Tt]easer",)
-
-# Comment sections, from REMOVE_COMMENTS_XPATH.
-COMMENTS_ID = "[Cc]omment(?!ary)|comol"
-COMMENTS_CLASS = "^[Cc]omment(?!ary)|(?:article|post)-comments"
-COMMENTS_ID_EXTRA = ("disqus_thread", "dsq-comments")
+# Comment sections, from REMOVE_COMMENTS_XPATH, as words a name starts with.
+COMMENTS_WORDS = (r"comment(?!ary|ing|ed)\w*|comol|(?:article|post) comments|disqus thread|dsq comments",)
 
 # The link-density test, from link_density_test() and LINK_FARM_RATIO.
 LINK_ONE_CHARS = 100  # one link longer than this
@@ -160,7 +159,7 @@ LINK_ONE_SHARE = 0.9  # holding more than this share of the text
 LINK_LIMIT_LAST = 300  # an element shorter than this, last among its siblings
 LINK_LIMIT = 100  # an element shorter than this, followed by another
 LINK_RATIO = 0.8  # link text over this share of a short element's text
-LINK_SHORT_CHARS = 10  # a link this short or shorter is a short link
+LINK_SHORT_CHARS = 10  # a link with fewer characters than this is a short link
 LINK_SHORT_RATIO = 0.8  # short links over this share of its links
 LINK_SHORT_SHARE = 0.5  # with link text over this share of its text (Trafilatura's is 0.02)
 LINK_BACKTRACK_CHILDREN = 3  # a short div with links and this many children
@@ -176,9 +175,6 @@ def alt(tokens):
         raise ValueError("an empty token group would match every name")
     return re.compile("|".join(tokens))
 
-
-# Left out of the furniture class pattern, as the module's docstring says.
-LEFT_OUT = frozenset({"expand"})
 
 ARTICLE_CONTENT_ID = alt(ARTICLE_CONTENT_ID_TOKENS)
 ARTICLE_CONTENT_CLASS = alt(ARTICLE_CONTENT_CLASS_TOKENS)
@@ -205,50 +201,43 @@ MAIN_CONTENT_ID = alt((*MAIN_CONTENT_ID_TOKENS, "[Mm]ain-[Cc]ontent"))
 MAIN_CONTENT_CLASS = alt((*MAIN_CONTENT_CLASS_TOKENS, "[Mm]ain-[Cc]ontent", "[Pp]age-[Cc]ontent"))
 MAIN_CONTENT_EXACT = frozenset({("id", "content"), ("class", "content")})
 
-FURNITURE_BOTH = (
-    SHARE_SOCIAL_ID_CLASS_TOKENS
-    + NEWSLETTER_ID_CLASS_TOKENS
-    + TAGS_ID_CLASS_TOKENS
-    + UI_CHROME_ID_CLASS_TOKENS
-    + AUTHOR_ID_CLASS_TOKENS
-)
-FURNITURE_ID = alt(
-    FURNITURE_BOTH
-    + LEGACY_SITE_ID_TOKENS
-    + FOOTER_ID_TOKENS
-    + SHARE_ID_TOKENS
-    + NAV_ID_TOKENS
-    + RELATED_ID_TOKENS
-    + UI_CHROME_ID_TOKENS
-    + PAYWALL_ID_TOKENS
-    + AD_ID_TOKENS
-    + TEASER_TOKENS
-)
-FURNITURE_CLASS = alt(
-    tuple(
-        t
-        for t in FURNITURE_BOTH
-        + NAV_CLASS_TOKENS
-        + AD_CLASS_TOKENS
-        + FOOTER_CLASS_TOKENS
-        + AUTHOR_CLASS_TOKENS
-        + SHARE_CLASS_TOKENS
-        + TAGS_CLASS_TOKENS
-        + CONSENT_CLASS_TOKENS
-        + RELATED_CLASS_TOKENS
-        + UI_META_CLASS_TOKENS
-        + MISC_CLASS_TOKENS
-        + LEGACY_SITE_CLASS_TOKENS
-        + TEASER_TOKENS
-        if t not in LEFT_OUT
-    )
-)
+
+def whole_words(patterns):
+    return re.compile(r"\b(?:%s)\b" % "|".join(patterns))
+
+
+FURNITURE_CLASS = whole_words(FURNITURE_WORDS + FURNITURE_CLASS_WORDS)
+FURNITURE_ID = whole_words(FURNITURE_WORDS + FURNITURE_ID_WORDS)
 # The elements Trafilatura tests the furniture names on: div, lists and their items,
 # p, section and span. It tests the comment names on div, lists, section and details.
 FURNITURE_TAGS = ("div", "li", "ul", "ol", "dl", "p", "section", "span")
 COMMENTS_TAGS = ("div", "ul", "ol", "dl", "section", "details")
-COMMENTS_ID_NAMES = re.compile("^(?:%s)" % "|".join((COMMENTS_ID, *COMMENTS_ID_EXTRA)))
-COMMENTS_CLASS_NAMES = re.compile(COMMENTS_CLASS)
+COMMENTS_NAME = whole_words(COMMENTS_WORDS)
+
+
+# Where camelCase starts a word.
+CAMEL = re.compile(r"(?<=[a-z0-9])(?=[A-Z])")
+WORD = re.compile(r"[^\W\d_]+")
+ALNUM = re.compile(r"[^\W_]")
+# The part of a name that a build tool generated, whose letters spell a word by chance: one
+# in which a letter follows a digit, as in "css-7ad3kq", and the five characters CSS
+# modules end a name with, as in "Card_body__AdDBj", when a capital is among the last four.
+GENERATED = re.compile(r"[^\W_]*\d[^\W\d_][^\W_]*|(?<=__)(?=.+[A-Z])[\w-]{5}$")
+PLAIN_NAME = re.compile(r"[\w-]+")
+# "with-icon" and "no-sidebar" say how a block is laid out. The words after these say
+# nothing of what it is.
+MODIFIER = re.compile(r"\b(?:has|with|without|no|not|hide)\b.*")
+
+
+def words_of(name):
+    """A class or id name as its words, in lower case with single spaces between them, less
+    the parts a build tool generated. ""
+    for a name with punctuation other than "-" and "_": a utility class such as
+    "[&_button]:p-2", or an API's id such as "method.share" and "getAuthor(int)"."""
+    if not PLAIN_NAME.fullmatch(name):
+        return ""
+    written = GENERATED.sub(" ", name)
+    return MODIFIER.sub("", " ".join(WORD.findall(CAMEL.sub(" ", written))).lower())
 
 
 def names(el):
@@ -296,14 +285,18 @@ def content_body(el):
     )
 
 
-def furniture_named(cls, ident):
-    """OVERALL_DISCARD_XPATH's and TEASER_DISCARD_XPATH's names, for a class and an id."""
-    return bool((cls and FURNITURE_CLASS.search(cls)) or (ident and FURNITURE_ID.search(ident)))
+def furniture_named(name, is_id):
+    """Whether one class name, or an id, names page furniture."""
+    return bool((FURNITURE_ID if is_id else FURNITURE_CLASS).search(words_of(name)))
 
 
-def comments_named(cls, ident):
-    """REMOVE_COMMENTS_XPATH's names, for a class and an id."""
-    return bool((ident and COMMENTS_ID_NAMES.search(ident)) or (cls and COMMENTS_CLASS_NAMES.search(cls)))
+def comment_names(el):
+    """The first class of el, and its id, that name a comment section. REMOVE_COMMENTS_XPATH
+    asks that the class attribute start with the name. A forge writes each post of an
+    issue as "timeline-item comment", and the post is the page's content."""
+    first = (el.get("class") or [])[:1]
+    ident = el.get("id")
+    return [n for n in (*first, ident) if isinstance(n, str) and COMMENTS_NAME.match(words_of(n))]
 
 
 def trimmed(el):
@@ -337,12 +330,18 @@ def short_heavy(el, size, texts, backtrack):
     )
 
 
+def permalink(a):
+    """Whether a link is a heading's anchor: it has a fragment, and no letter or digit."""
+    href = a.get("href") or ""
+    return "#" in href.rstrip("#") and not ALNUM.search(a.get_text())
+
+
 def link_heavy(el, backtrack):
     """True for a div or a list made mostly of links: a list of other stories, a row
     of tags. backtrack adds the test Trafilatura gives a div: a short one with links
     and several children. One that holds an image and one link, or an image and only
     links with no text, is a linked figure or a gallery, and stays."""
-    anchors = el.find_all("a")
+    anchors = [a for a in el.find_all("a") if not permalink(a)]
     if not anchors:
         return False
     texts = [t for t in (trimmed(a) for a in anchors) if t]

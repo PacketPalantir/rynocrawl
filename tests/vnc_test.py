@@ -21,12 +21,10 @@ browser.
 
 import asyncio
 import contextlib
-import hashlib
 import ipaddress
 import json
 import os
 import re
-import ssl
 import stat
 import struct
 import sys
@@ -37,11 +35,21 @@ from urllib.parse import urlsplit
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import harness
-from harness import Fail, Fixture, LinkLost, Outcomes, expect, link_lost, page_clean, site
-
-
-def sha(text):
-    return hashlib.sha256(text.encode()).hexdigest()
+from harness import (
+    Fail,
+    Fixture,
+    LinkLost,
+    Outcomes,
+    act,
+    call,
+    expect,
+    link_lost,
+    page_clean,
+    sha,
+    site,
+    trust,
+    until,
+)
 
 
 # The -vnc image has the X server. The default image runs what needs none.
@@ -82,6 +90,7 @@ from rynocrawl import (
     handoff_settings,
     handoff_sweep,
     pacing,
+    playwright_private,
     session_port,
     tls,
     vnc,
@@ -95,15 +104,8 @@ CLEARANCE = "answered-by-a-person"
 # Firefox isolates a page only when it came over a secure connection, and blocks a
 # frame in it that did not. This has it take both names for secure, in the
 # headless browser and so in the headed one, for t_isolated. It is set before
-# the first launch. Firefox asks, in a dialog of its own, before a secure
-# page's form goes to an http address, as the other tests' forms then do, so
-# that question is off.
-browser.LAUNCH["firefox_user_prefs"].update(
-    {
-        "dom.securecontext.allowlist": "site.test,other.test",
-        "security.warn_submit_secure_to_insecure": False,
-    }
-)
+# the first launch.
+browser.LAUNCH["firefox_user_prefs"]["dom.securecontext.allowlist"] = "site.test,other.test"
 
 # The headers a bot wall's challenge asks for a process of its own with, and
 # sends on the frame that holds its checkbox too.
@@ -255,6 +257,11 @@ async def site_handler(fx, request):
             "<title>Stored</title><script>localStorage.setItem('kept', 'in-local-storage');</script>",
             headers={"Set-Cookie": "seen=before-the-handoff; Path=/"},
         )
+    if path == "/to-http":
+        return html(
+            "<title>To http</title><form method='post' action='%s'><input name='q' value='typed'>"
+            "<button id='send' style='width:300px;height:80px'>Send</button></form>" % site("/in-clear")
+        )
     if path in PAGES:
         return html(PAGES[path])
     return html("<title>Not found</title>", status=404)
@@ -265,12 +272,6 @@ async def inside_handler(fx, request):
 
 
 # -- the agent ----------------------------------------------------------------------
-
-
-async def call(http, path, body=None, token="agent-token", method="POST"):
-    headers = {"Authorization": "Bearer " + token}
-    async with http.request(method, harness.API + path, json=body, headers=headers) as r:
-        return r.status, await r.json()
 
 
 async def opened(http, url, token="agent-token"):
@@ -291,38 +292,7 @@ async def state(http, sid, wait=0, token="agent-token"):
     return b
 
 
-async def act(http, name, sid, token="agent-token", **body):
-    st, b = await call(http, "/session/" + name, {"id": sid, **body}, token)
-    expect(st == 200, "%s answered %s: %s" % (name, st, json.dumps(b)[:600]))
-    return b
-
-
-async def until(check, seconds, what):
-    """Wait for check(), an async or plain callable, to be true. what says what failed,
-    or is a callable, async or plain, that says it as the wait runs out."""
-    deadline = time.monotonic() + seconds
-    while True:
-        got = check()
-        if asyncio.iscoroutine(got):
-            got = await got
-        if got:
-            return got
-        if time.monotonic() > deadline:
-            if callable(what):
-                what = what()
-                if asyncio.iscoroutine(what):
-                    what = await what
-            raise Fail("in %ss, %s" % (seconds, what))
-        await asyncio.sleep(0.1)
-
-
 # -- the person, over the handoff port ----------------------------------------------
-
-
-def trust():
-    """A TLS client that trusts the authority the service made, as a person's device
-    does, and checks the served certificate's name."""
-    return ssl.create_default_context(cafile=os.path.join(DATA, "handoff-tls", "ca.pem"))
 
 
 LINK = re.compile(r"https://site\.test:3011/h/([A-Za-z0-9_-]{22})#([A-Za-z0-9_-]{43})")
@@ -382,11 +352,12 @@ class Person:
 
 
 class Socket:
-    """The handoff port's WebSocket, as a stream of bytes."""
+    """The handoff port's WebSocket, as a stream of bytes, and the notes that came beside it."""
 
     def __init__(self, ws):
         self.ws = ws
         self.buffer = bytearray()
+        self.notes: list[str] = []
 
     async def send(self, data):
         await self.ws.send_bytes(data)
@@ -394,6 +365,9 @@ class Socket:
     async def read(self, n):
         while len(self.buffer) < n:
             msg = await asyncio.wait_for(self.ws.receive(), 30)
+            if msg.type == aiohttp.WSMsgType.TEXT:
+                self.notes.append(json.loads(msg.data)["text"])
+                continue
             if msg.type != aiohttp.WSMsgType.BINARY:
                 raise EOFError("the socket closed: %s %s" % (msg.type, msg.data))
             self.buffer += msg.data
@@ -662,7 +636,7 @@ def x_servers():
 
 def browsers():
     """The pids of the browsers Playwright's driver runs: the headless one, and any headed."""
-    driver = browser.driver_pid(browser.holder.manager)
+    driver = playwright_private.driver_pid(browser.holder.manager)
     return sorted(pid for pid, parent in browser.parents().items() if parent == driver)
 
 
@@ -1820,6 +1794,26 @@ async def t_secret(http, fx):
         expect("[secret]" in text, "nothing is masked in the reply: %s" % text[:400])
 
 
+async def t_form_in_clear(http, fx):
+    """A person's click that would send a form from an https page to an http address: nothing
+    is sent, the person is told, and the page goes on answering. Firefox's own
+    question stopped the page, so every click after it was dropped and the
+    handoff ended as failed."""
+    async with harness.https_site(fx) as secure:
+        sid = (await opened(http, secure + "/to-http"))["id"]
+        async with held_on(http, sid) as v:
+            await v.rfb.click(*await v.at("#send"))
+            await until(lambda: any("unencrypted" in n for n in v.s.notes), 10, "no note for the agent")
+            await v.rfb.frame()
+            expect(any("was not sent" in n for n in v.rfb.wire.notes), "the person saw %s" % v.rfb.wire.notes)
+            expect(not fx.hits("/in-clear"), "the form was sent")
+            expect(v.page.url == secure + "/to-http", "the page went: %s" % v.page.url)
+            expect(await titled(v.s, "To http"), "the page stopped answering")
+            await v.done()
+        b = await state(http, sid)
+        expect(b["state"] == "completed", "the handoff: %s" % b)
+
+
 async def t_isolated(http, fx):
     """A person can click and type in another site's frame on a page that asks to be
     isolated, as a bot wall's challenge does, and a password typed there is
@@ -2203,6 +2197,7 @@ async def t_page(http, fx):
         h: Any = handoff.live_for(s)
         expect(h is not None and h.state == "open" and s.headed is not None, "the handoff is not open")
         await page_driven(page, s, h.view, said)
+        await page_told(page, s, h.view)
         # The splash has gone, and the header carries the agent's reason, which
         # the page read from /about before its claim.
         shown = await page.evaluate(
@@ -2259,6 +2254,34 @@ async def page_driven(page, s, view, said):
     expect(got["downs"] == 1 and got["untrusted"] == 0, "the page saw %s" % got)
     if os.environ.get("DUMP"):
         await page.screenshot(path=os.path.join(os.environ["DUMP"], "page.png"))
+
+
+async def page_told(page, s, view):
+    """A click the view drops, since the sweep before it failed: the person's page says so,
+    and noVNC, which shares the socket, goes on carrying input."""
+    real, dropped = view.sweep, view.dropped
+    canvas = page.locator("#screen canvas")
+
+    async def unread():
+        raise handoff_sweep.Unread("the test's sweep could not read the page")
+
+    view.sweep = unread
+    try:
+        await canvas.click()
+        await until(lambda: view.dropped > dropped, 10, "the click was not dropped")
+        said = page.locator("#toast.on")
+        await said.wait_for(timeout=5000)
+        text = await said.text_content()
+        expect(text.startswith("That click was not passed to the page"), "the page says %r" % text)
+    finally:
+        view.sweep = real
+    downs = (await s.current.evaluate(SEEN))["downs"]
+    await canvas.click()
+
+    async def carried():
+        return (await s.current.evaluate(SEEN))["downs"] == downs + 1
+
+    await until(carried, 10, "no click reached the page after the note")
 
 
 async def field_is(s, want):
@@ -2326,6 +2349,7 @@ async def main():
             ("a file input opens no chooser", t_upload),
             ("a sized popup is a whole window", t_popup),
             ("a typed password comes back as [secret]", t_secret),
+            ("a form on an https page that sends to http", t_form_in_clear),
             ("another site's frame on an isolated page", t_isolated),
             ("no screen with an agent's secret in view", t_agent_secret),
             ("an agent's secret in a tab's address or title", t_agent_secret_in_the_window),

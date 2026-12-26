@@ -16,9 +16,8 @@ A useful report includes:
 
 In scope:
 
-- the service in `service/`, including the private-address guard, the `/v2`
-  API, its gate and its keys, browser sessions, TLS pinning and session
-  tokens
+- the service in `service/`, including the private-address guard, the `/v2` API,
+  its gate and its keys, browser sessions, TLS pinning and session tokens
 - the image's entrypoint and its egress rules
 - the MCP client in `mcp/`
 - the CI workflows in `.github/workflows` and `.forgejo/workflows`
@@ -28,364 +27,430 @@ Out of scope, and best reported upstream:
 - [Camoufox](https://github.com/daijro/camoufox), the browser
 - [SearXNG](https://github.com/searxng/searxng), the search backend
 
-A way past `API_KEYS` is in scope. A deployment without `API_KEYS` that
-exposes the `/v2` API to an untrusted network is out of scope. Without keys
-the API takes every caller. The README says to keep such an API on localhost
-or a trusted network.
+A way past `API_KEYS` is in scope. A deployment without `API_KEYS` that exposes
+the `/v2` API to an untrusted network is out of scope. Without keys the API
+takes every caller. The README says to keep such an API on localhost or a
+trusted network.
 
 ## Threat model
 
 rynocrawl loads pages that anyone can write, for agents that act on what they
 read. It treats these as hostile:
 
-- every page, its redirects, its scripts and the DNS answers for its names
+- every page, with its redirects, scripts and DNS answers
 - a web page open in a browser on the same network as the API
-- text on a page, as a way to steer the agent that reads it
+- text on a page that tries to instruct the agent
+- a server that impersonates the session port to a client
 
-Without `API_KEYS`, it trusts the callers on the network the API is published
-to. With `API_KEYS`, it trusts the holder of each key listed there. It trusts
-each holder of a session token within that token's mode.
-
-### Controls
+Without `API_KEYS`, the service trusts every caller that can reach the API. With
+`API_KEYS`, it trusts the holder of each listed key. It trusts the holder of a
+session token within that token's mode, `act` or `browse`. A token that
+`API_CALLERS` names can also use the API, on the session port. The string that
+`setup_server.py` prints holds such a token, and a token that may ask for a
+handoff. Whoever has the string can use the service from any address in
+`SESSION_SOURCES` until `setup_server.py --new-token` replaces the token.
 
 | Threat | Control |
 |---|---|
-| A load or a session reaches a private or denied address | The Guard |
-| A connection goes around the Guard | The egress rules, and the drop to uid 10001 |
-| A web page uses the API as a proxy | The gate |
-| A caller without a key uses the API | `API_KEYS`, at the gate |
-| A page or a caller stalls or exhausts the service | Hard stops, size limits, the worker process and the watchdog |
-| Text on a page steers the agent | Prompt-injection screening |
-| A session leaks a secret or acts beyond its token | Session controls |
-
-The Guard is a SOCKS5 proxy inside the service, and every load and every
-session connection goes through it. It resolves each name once, checks every
-answer, and connects to the address it checked. It refuses private, loopback,
-link-local, shared and reserved addresses, an IPv4 address inside a mapped,
-6to4 or NAT64 IPv6 address, and the addresses and domains in the deny
-settings. It closes a connection that brings more than `LOAD_MAX_BYTES`.
-
-The egress rules are an nftables table in the container's network namespace,
-loaded by the image's entrypoint. They refuse what the Guard refuses for a
-connection that never went through it, such as one from a browser exploit or
-from WebRTC. Only DNS to the configured nameservers, TCP to SearXNG when
-`SEARXNG_URL` is set, TCP to the json and summary formats' model when
-`EXTRACT_URL` is set, and new TCP to public addresses leave the container. The
-entrypoint then drops to uid 10001 with no capabilities and no-new-privs, so
-the service cannot change the rules. The service checks that the rules are
-loaded before it listens. The entrypoint refuses to load them into a namespace
-that holds a bridge, a veth or a physical interface: under host networking
-that namespace is the host's, and the rules would cut the host off.
-
-The gate is the API's first middleware. It refuses a request whose `Host` is
-not an IP address or an `API_HOSTS` name, any request with an `Origin` header,
-and a POST that is not `application/json`, before it reads the body. Those are
-the requests a web page can send with no preflight, or read back through DNS
-rebinding.
-
-With `API_KEYS` set, the gate first refuses any request but `GET /` and
-`HEAD /` that brings no key it holds, as `Authorization: Bearer`. The service
-keeps each key as its SHA-256 hash. It compares the hash of the key a request
-brings with every stored hash, each by `hmac.compare_digest`. A malformed
-`API_KEYS`, an empty one, a name given twice or one key under two names stops
-the service at start. No log line holds a key, a hash or the `Authorization`
-header. aiohttp logs a request its parser refuses with the line it failed on.
-The service keeps the parser's reason and drops that line, which can be an
-`Authorization` header or a request line with a password in its URL.
-
-`GET /` answers a request without a key with the service's name, version,
-status and limits, and whether search is on. The Pacer's counts and cooling
-sites, the open pages and sessions, the browser's version and the egress state
-go only to a request with a key, or to any request when `API_KEYS` is not set.
-Any `GET /` launches the browser when it is not running or is due a relaunch.
-
-Pacing, a blocked site's cooldown and the cookie jar are keyed on the site of
-the host the browser loads. A URL whose host the browser and Python read
-differently, such as `http://a.example\@b.example/`, is refused before any
-load and any turn at the Pacer, in the API and in a session.
-
-Each scrape stops at its `timeout`, the deadline of the whole request. The
-wait for its turn, the load, a screenshot, a PDF's read and the conversion all
-come out of it. A caller that disconnects stops its load. A page may bring at
-most `PAGE_MAX_BYTES` of HTML, and a page over it is refused before its HTML
-leaves the browser. A PDF, a download, or a JSON, text or XML response may be
-at most `FILE_MAX_BYTES`. One whose stated length, or whose bytes on the
-network, are over it is refused unread. One sent compressed is measured
-unpacked in the browser, and one over it is refused before it is read. A
-download is cancelled once its file passes the limit. A PDF is read in a
-worker process that is killed after `PDF_MAX_S`, a page becomes its answer in
-worker processes killed after `CONVERT_MAX_S`, and a crawl's patterns run in a
-worker process with 1 second for each page's links. A crawl and a map end at
-their own deadlines, stopping the load in progress. A sitemap is unpacked and
-read in time linear in its size, off the event loop, and map reads a bounded
-part of `robots.txt`. A load that gets no page slot within its wait is
-refused. A browser that does not
-launch within `LAUNCH_S`, or close within 10 seconds, is killed. A watchdog
-ends the process when the event loop stalls for `WATCHDOG_S`, so a restart
-policy can start it again. The Pacer limits how often the shared
-address loads a page, from one site and from all of them. With
-`REFUSE_RESULTS_PAGES` on, the service loads no search engine's results page,
-so one caller cannot get the shared identity blocked by an engine. It is off
-by default.
-
-Prompt-injection screening scans every page's text, attributes, links,
-metadata and hidden text, map's URLs, and every session reply. It flags what
-trips a rule. For a caller in `UNATTENDED_CALLERS` it removes that text as
-well. Such a caller gets no `rawHtml` and no screenshot, from a scrape or a
-session, since neither can be screened. Text that no reader can see is always
-removed, and hidden text that trips a rule is dropped whole. A phrase split
-across lines is found in the lines rejoined. Text outside ASCII is matched
-without invisible format characters, in NFKC form, and with Cyrillic and Greek
-lookalikes read as Latin. A failed load's error names the browser's error
-code, and never quotes the error's own text, which can carry a URL the site
-chose.
-
-The service's log lines name a page by its host or its site. The line for a
-page that trips an injection rule gives its URL without the userinfo or the
-query. A failed load's line gives the browser's error as one word of at most
-100 characters, so a site's words cannot start a log line. A caller's
-`origin` is cut to one word, so it cannot start a log line of its own.
-
-No log line carries a URL's user name and password. Each error, refusal and
-URL is logged with the userinfo taken out of every URL in it, an `@` written
-as `%40` included, and the host kept. A reply still holds the caller's URL as
-the caller wrote it: in `metadata.sourceURL`, in a session's `url`, and in a
-"navigation failed" note.
-
-A scrape's `headers` take `Cookie`, `User-Agent` and `Accept-Language` only,
-and any other is a 400. A header set on a page goes with every request the
-page makes, to other sites and along redirects. A `Cookie` stays on the
-target's registrable domain. A scrape that brings its own `Cookie` gets no
-cookie jar, so what a site sets for that login never reaches another caller.
-The cookie jars, per site and per account, are files of mode 0600 in
-directories of mode 0700, and the stored browser identity is 0600 too. The
-service sets those modes on the jars it holds each time it starts.
-
-Session controls:
-
-- Each token is stored as its SHA-256 hash, and works only from an address in
-  `SESSION_SOURCES`.
-- The session port uses TLS 1.3 with a self-signed key that clients pin.
-- A `browse` token's session refuses every request but GET, HEAD and OPTIONS,
-  and a bot wall's challenge answer. An answer to
-  `/cdn-cgi/challenge-platform/` goes only to the site of the page that sends
-  it.
-- `type_secret` types only into an https page and frame on one of the vault
-  item's hosts, or that host with `www.` added or taken away. A subdomain of
-  an item's host is refused. A password goes only into a password field, and
-  a textarea takes no concealed value.
-- A typed secret is masked in every reply: as typed, in the URL and form
-  encodings Firefox uses and the ones a page's script is likely to write,
-  percent-encoded in upper or lower case, and with the snapshot's JSON and
-  YAML escapes. The field it went into is masked whatever the page made of
-  it. A screenshot is refused while the secret can be seen, or while that
-  field holds anything and is not a password field.
-- Each reply is cut for the caller that asked, so a poll from another address
-  never changes what an unattended caller's reply holds.
-- A token may hold `SESSION_MAX_PER_CALLER` sessions at once, 3 by default,
-  each driven by its own id. Another token's id answers as an unknown one.
-- Every action is bounded, and none takes longer than `SESSION_ACTION_MAX_S`.
-
-Handoff controls, for a session a person finishes in their own browser:
-
-- `HANDOFF_SOURCES` must name only the devices people open a handoff link
-  on. The link goes to the agent that asked for it. An agent that can reach
-  the handoff port from an address in `HANDOFF_SOURCES` can open its own
-  link. The service refuses to start when `HANDOFF_SOURCES` overlaps
-  `UNATTENDED_CALLERS`.
-- A claim from the address that asked for the handoff is refused when the
-  session's token browses only, or when that address is in
-  `UNATTENDED_CALLERS`. An attended agent whose token acts may claim from
-  its own address, as an agent on the person's own machine does. Such a
-  view shows no more of what a person typed before the claim than the
-  agent's own screenshot would.
-- At a claim from the asking address the service notes what a person has
-  typed into the session: every value the sweeps masked, and every field
-  they watched that holds anything. The agent's screenshot rule then applies
-  to those in every frame of the live view and every screen update of the
-  VNC view. A value read from a password or code field bars the view
-  wherever it shows. A value known only because a person typed it bars the
-  view while it shows in clear in a form field. A noted field bars it while
-  it holds anything and shows no dots. A claim made while one shows ends the
-  handoff as `failed` before the view opens. A view that comes to show one
-  stops, and the handoff ends as `failed`.
-- A value first typed after the claim is no bar to that view. A noted value
-  typed again bars it, such as the same user name typed into the login form
-  a second time.
-- The live view's copy from the asking address follows the agent's copy
-  rule. What a person typed bars it as it bars the agent's copy, typed
-  before the claim or after it.
-- With `HANDOFF_TLS=off` the port sits behind a TLS proxy, and every request
-  comes from the proxy's address. The proxy must then admit only people's
-  devices. The claim's rate limit and the address checks see one caller.
-  The service cannot tell a person's claim from the asking agent's there, so
-  it refuses to start with `HANDOFF_TLS=off` and `HANDOFF_BROWSE_POSTS=on`.
-- The certificate the service makes is signed by an authority made with it.
-  A device trusts that authority. Its critical name constraints permit
-  `HANDOFF_URL`'s host alone, and its private key is never written to a
-  file. `--handoff-cert` prints the authority's fingerprint.
-- Every password, one-time-code and secret field is watched from the moment
-  a sweep first sees it, empty or not, and read again on every sweep. The
-  live view also masks every run of typing and every paste of four
-  characters or more. The agent reads `[secret]` in place of each, a typed
-  user name or search included.
-- The field a person types into is watched as a secret's field is, an
-  element the page made editable included. The focus is asked before every
-  character, so a field the page moves to mid-run is watched too. A watched
-  field's whole value is masked whatever it becomes, so an agent that edits
-  the field reads nothing of it.
-- Once a person has typed into a session, the sweep runs before every action
-  of the agent's and before every reply to it. It finds a field the browser
-  filled again after a reload or a step back.
-- The service keeps the address, without its fragment, of each document the
-  person typed on. Every filled text field of a document at one of those
-  addresses is watched whenever the sweep runs there, whatever it holds. One
-  digit of a code in a box of its own is too short for any mask, and is
-  masked as its field.
-- A value known only because a person typed it bars the agent's screenshot
-  and its copy while it shows in clear in a form field: an input, a
-  textarea, or an element the page made editable. Page text that holds it
-  bars neither, and stays masked in what the agent reads. A secret the agent
-  typed, and a value read from a password or code field, bar both wherever
-  they show.
-- The agent's copy is refused when its selection holds, or cuts into, a
-  typed value where the page's text says it. A field the agent pastes into
-  is watched from then on.
-- A person's copy or cut in the live view goes to their own device's
-  clipboard, under the refusals of the agent's copy. Nothing leaves from a
-  password field, or while a secret the agent typed, or a value read from a
-  password or code field, shows on the page. The session's clipboard takes
-  no part.
-- A handoff whose last sweep fails ends as `failed`. Every action on the
-  session then answers 409 `UNSWEPT` until a sweep succeeds.
-- While a handoff is live, `GET /session` returns the session's id, its
-  ages, the handoff's state and the limits. It returns nothing of the page.
-- The person's page reads the agent's reason and the site at `/about`
-  before it claims the link, since the VNC view's claim takes half a
-  minute to answer. `/about` takes the link's token, spends nothing, and is
-  refused as a claim is.
-- A refused claim, or a refused `/about`, is counted when it arrives. Five
-  in a minute from one address refuse every further claim and `/about` from
-  it.
-
-The VNC view's controls, in the `-vnc` image with `HANDOFF_VNC=on`:
-
-- The X server listens on no port. It takes RFB on a unix socket in a
-  directory only the service's user can enter. The handoff port's WebSocket,
-  past the same claim, is the only way to it.
-- The service reads every RFB message the person's browser sends. A message
-  of a kind the view does not carry ends the socket. The encodings are cut to
-  the ones it carries.
-- The pointer reaches the X server with the left button and the wheel alone.
-  It is kept below the browser's toolbar.
-- No key reaches the X server. Keys are typed into the session's tab through
-  the browser's automation channel, so none reaches the browser's own
-  shortcuts. The view takes the live view's keys and drops every other.
-- Copy, cut and paste use the session's own clipboard. The VNC clipboard is
-  dropped both ways.
-- While the session holds a secret the agent typed, each screen update goes
-  to the person only after a check of what the tabs show: each page, and each
-  tab's address and title, which the browser's window shows. A check that
-  finds the secret ends the handoff as `failed`, and nothing more is sent.
-- The headed browser runs under policies that turn off developer tools, file
-  dialogs, `file:` pages and `about:config`. Every load in any of its windows
-  goes through the session's Guard.
-- When the handoff ends, the session moves back to the headless browser on a
-  blank tab and loads nothing. The X server and the headed browser are
-  stopped.
+| A page or a caller reaches a private or denied address | [The Guard](#the-guard) |
+| A connection bypasses the Guard | [The egress rules](#the-egress-rules) |
+| A web page sends requests to the API | [The API gate](#the-api-gate) |
+| A caller without a key uses the API | [`API_KEYS`](#the-api-gate) |
+| A page or a caller exhausts the service | [Resource limits](#resource-limits) |
+| Text on a page instructs the agent | [Prompt-injection screening](#prompt-injection-screening) |
+| A log line or a cookie jar leaks a credential | [Logs and stored cookies](#logs-and-stored-cookies) |
+| A session exceeds its token or leaks a secret | [Session controls](#session-controls) |
+| A server impersonates the session port | [The pinned key](#session-controls) |
+| A handoff exposes a secret or admits the wrong person | [Handoff controls](#handoff-controls) |
 
 [Configuration](docs/configuration.md) and
-[Browser sessions](docs/browser-sessions.md) give the details of each.
+[Browser sessions](docs/browser-sessions.md) describe the settings and the
+requests behind each control.
 
-### Known limits
+### The Guard
 
-- A closed shadow root cannot be read from the page. A typed secret shown only
-  inside one is not seen, and a screenshot is not refused for it.
-- A page that replaces a field with a copy after a secret went in moves the
-  value out of the field masking's reach. The value is still masked wherever
-  it appears as typed or in a known encoding.
-- A page that writes a secret in any other spelling, such as base64, shows it
-  in a reply.
-- The authority made for a DNS name in `HANDOFF_URL` can also sign for that
-  name's subdomains. X.509 name constraints have no way to leave them out.
-  An authority made for an address signs for that address alone.
-- Whether each browser and operating system enforces name constraints on an
-  authority a person added by hand is not confirmed. OpenSSL does.
-- A mask replaces a value wherever it appears as a substring. An agent that
-  can put candidates on a page and see which come back as `[secret]` can
-  confirm a guess, and a short value takes few guesses. That holds for a
-  secret the agent typed and for what a person typed alike.
-- Outside its field, typing is masked in the runs it was sent in. A page that
+The Guard is a SOCKS5 proxy inside the service. Every API load and every session
+connects through it. It resolves each host name once, checks every address in
+the answer, and connects to the address it checked, so a second DNS answer
+cannot redirect the connection.
+
+It refuses private, loopback, link-local, shared and reserved addresses, an IPv4
+address embedded in a mapped, 6to4 or NAT64 IPv6 address, and the addresses and
+domains in the deny settings. It closes a connection that receives more than
+`LOAD_MAX_BYTES` from the site.
+
+Pacing, cooldowns and cookie jars are keyed on the site of the host the browser
+loads. The service refuses a URL whose host the browser and Python parse
+differently, such as `http://a.example\@b.example/`, before it loads anything.
+
+### The egress rules
+
+The image's entrypoint loads an nftables table into the container's network
+namespace. It applies the Guard's address rules to connections that bypass the
+Guard, such as one from a browser exploit or from WebRTC. Only these leave the
+container:
+
+- DNS to the configured nameservers
+- TCP to SearXNG, when `SEARXNG_URL` is set
+- TCP to the model for the json and summary formats, when `EXTRACT_URL` is set
+- new TCP connections to public addresses
+
+The entrypoint then switches to UID 10001 with no capabilities and
+`no-new-privileges`, so the service cannot change the rules. The service checks
+that the rules are loaded before it listens. The entrypoint refuses to load the
+rules into a namespace that holds a bridge, a veth or a physical interface. With
+host networking that namespace is the host's, and the rules would cut off the
+host's network.
+
+### The API gate
+
+The gate is the API's first middleware. Before it reads a request body, it
+refuses:
+
+- a `Host` header that is neither an IP address nor a name in `API_HOSTS`
+- any request with an `Origin` header
+- a POST whose content type is not `application/json`
+
+A web page can send such requests without a CORS preflight, or read the answers
+through DNS rebinding.
+
+With `API_KEYS` set, the gate also requires `Authorization: Bearer <key>` on
+every request except `GET /` and `HEAD /`. The service stores the SHA-256 hash
+of each key, and compares the hash of the presented key with every stored hash
+using `hmac.compare_digest`. The service refuses to start when `API_KEYS` is
+empty or malformed, or lists a name or a key twice.
+
+Without a key, `GET /` returns the service's name, version, status and limits,
+and whether search is on. The Pacer's counts and cooling sites, the open pages
+and sessions, the browser's version and the egress state require a key when
+`API_KEYS` is set. Any `GET /` starts the browser when it is not running or is
+due for a relaunch.
+
+A scrape's `headers` accept `Cookie`, `User-Agent` and `Accept-Language`. Any
+other header is a 400, because the browser would send it with every request the
+page makes, to other sites and along redirects. A `Cookie` is limited to the
+target's registrable domain.
+
+### Resource limits
+
+- **Time.** `timeout` is the deadline for the whole scrape: the wait for the
+  Pacer, the load, a screenshot, PDF reading and conversion. A caller that
+  disconnects cancels its load. Crawls and maps have deadlines of their own,
+  which cancel the load in progress.
+- **Size.** The service refuses a page over `PAGE_MAX_BYTES` before its HTML
+  leaves the browser. It refuses a PDF, a download, or a JSON, text or XML
+  response over `FILE_MAX_BYTES` without reading it, by its stated length, the
+  bytes on the network, or its uncompressed length as measured in the browser.
+  It cancels a download when the file passes the limit. It cancels every download
+  a page starts by itself, and deletes its file.
+- **Worker processes.** PDF reading, page conversion and a crawl's path patterns
+  run in separate processes. The service kills them after `PDF_MAX_S`, after
+  `CONVERT_MAX_S`, and after 1 second for each page's links.
+- **Sitemaps and `robots.txt`.** The service unpacks and parses a sitemap in
+  time linear in its size, off the event loop, and reads a bounded part of
+  `robots.txt`.
+- **Browser and event loop.** The service kills a browser that does not launch
+  within `LAUNCH_S` or close within 10 seconds. A watchdog ends the process when
+  the event loop stalls for `WATCHDOG_S`, so that a restart policy can start it
+  again.
+- **Page loads.** The Pacer limits how often the shared address loads pages from
+  one site and in total. It refuses a load that cannot get a page slot in time.
+  Between two actions, a page in a session can start three navigations by
+  itself.
+- **Search engines.** With `REFUSE_RESULTS_PAGES` on, the service refuses to
+  load a search engine's results page, so one caller cannot get the engine to
+  ban the shared address. It is off by default.
+
+### Prompt-injection screening
+
+The service scans every page's text, attributes, links, metadata and hidden
+text, the URLs a map returns, and every session reply. It reports text that
+matches a rule. For a caller in `UNATTENDED_CALLERS` it also removes that text.
+It cannot screen `rawHtml` or a screenshot, so such a caller gets an empty
+`rawHtml` with a warning, and a 403 for a screenshot.
+
+For every caller, it removes text that no reader can see, and hidden text that
+matches a rule. It joins lines before matching, to find a phrase split across
+them. It matches non-ASCII text without invisible format characters, in NFKC
+form, with Cyrillic and Greek lookalikes read as Latin letters. The error for a
+failed load names the browser's error code and omits the error's text, which can
+contain a URL the site chose.
+
+Screening applies per request. A request from another address does not change
+what an unattended caller receives.
+
+### Logs and stored cookies
+
+- Log lines identify a page by its host or its site. The line for a page that
+  matches an injection rule includes the URL without its user name, password and
+  query.
+- The service removes the user name and password from every URL it logs,
+  including a URL whose `@` is written as `%40`. A reply still contains the
+  caller's URL as sent: in `metadata.sourceURL`, in a session's `url`, and in a
+  "navigation failed" note.
+- No log line contains an API key, its hash or the `Authorization` header.
+  aiohttp logs the offending line of a request it cannot parse, which can be
+  that header or a URL with a password. The service keeps the reason and drops
+  the line.
+- The browser's error is logged as one word of at most 100 characters, and a
+  caller's `origin` as one word, so neither can forge a log line.
+- Cookie jars, one per site and one per account, are files with mode 0600 in
+  directories with mode 0700. The stored browser identity also has mode 0600.
+  The service sets those modes on existing jars at each start.
+- A scrape that sends its own `Cookie` header uses no cookie jar, so cookies the
+  site sets for that login never reach another caller.
+
+### Session controls
+
+- The service stores each session token as its SHA-256 hash, and accepts it only
+  from an address in `SESSION_SOURCES`.
+- The session port uses TLS 1.3 with a self-signed key that clients pin. The MCP
+  client accepts only strict DER certificates. OpenSSL also accepts BER, which
+  can encode a certificate that the two read as holding different keys.
+- A session accepts a request only from the token that opened it. For another
+  token's session id, the service answers as it does for an unknown id. A token
+  can have `SESSION_MAX_PER_CALLER` sessions open, 3 by default.
+- A `browse` token's session refuses every request except GET, HEAD, OPTIONS and
+  a bot wall's challenge response. It allows a POST to
+  `/cdn-cgi/challenge-platform/` only on the site of the page that sends it.
+- Every action has a time limit, `SESSION_ACTION_MAX_S` at most.
+
+`type_secret` types a value from the caller's vault:
+
+- It types only into an https page and frame whose host is one of the vault
+  item's hosts, with or without `www.`. It refuses a subdomain of an item's
+  host. It types a password only into a password field, and a concealed value
+  never into a textarea.
+- The service then masks the value in every reply, as typed and in the encodings
+  that Firefox and page scripts are likely to use: URL and form encoding,
+  percent-encoding with upper-case or lower-case digits, and the snapshot's JSON
+  and YAML escapes. It masks the whole value of the field, even when the page
+  has changed it.
+- `wait` matches the page's text after masking, so it cannot confirm part of a
+  secret.
+- The service refuses a screenshot while the secret is visible, or while the
+  field holds a value and is not a password field.
+- A session refuses a navigation from an https page to an http address when it
+  is a form's POST or when the address contains the secret. Firefox's own
+  warning is off, since nobody can answer it. A redirect from https to http is
+  not checked, because the browser follows it without asking the service.
+
+### Handoff controls
+
+During a handoff, a person finishes a session's page in their own browser. The
+service rejects every agent action on the session with HTTP 409 `HANDOFF_LIVE`.
+`GET /session` returns the session's id, its ages, the handoff's state and the
+limits, and nothing about the page.
+
+#### Who can open the link
+
+- `HANDOFF_SOURCES` must list only the devices that people use to open links.
+  The agent receives the link, so an agent that can reach the handoff port from
+  a listed address can open it. The service refuses to start when
+  `HANDOFF_SOURCES` overlaps `UNATTENDED_CALLERS`.
+- The service refuses a claim from the address that requested the handoff when
+  the session's token is `browse`, or when the address is in
+  `UNATTENDED_CALLERS`. An attended agent with an `act` token can claim from its
+  own address, because the agent and the person may use the same machine.
+- Five refused claims or `/about` requests from one address within a minute
+  block further ones from it. A refusal is counted when the request arrives.
+  `/about` requires the link's token, as a claim does. It returns the agent's
+  reason and the site without using up the link, because a VNC claim takes about
+  half a minute to answer.
+- With `HANDOFF_TLS=off` the port is behind a TLS proxy, and every request comes
+  from the proxy's address. The claim limit and the address checks then see one
+  caller, and the proxy must admit only people's devices. The service cannot
+  distinguish a person's claim from the agent's, so it refuses to start with
+  `HANDOFF_TLS=off` and `HANDOFF_BROWSE_POSTS=on`.
+- Without `HANDOFF_TLS_CERT`, the service creates a certificate and the
+  authority that signs it, which each device must trust. The authority's
+  critical name constraints permit only `HANDOFF_URL`'s host and, for a DNS
+  name, its subdomains. Its private key is never written to a file.
+  `--handoff-cert` prints its fingerprint.
+
+#### What the agent can read afterwards
+
+The agent must not read what the person typed. It receives `[secret]` instead,
+for a user name or a search as well as a password.
+
+- A field scan reads the fields in every tab. It runs before the service relays
+  a click, Enter, a space, a copy, a cut or a paste of the session's clipboard,
+  when the handoff opens and when it ends. Once a person has opened a handoff on
+  a session, it also runs before every agent action and before the action's
+  reply, which finds a field the browser fills again after a reload or a step
+  back. `GET /session` runs no scan. It returns the page's address and title
+  with the values already known masked.
+- The field scan tracks every password, one-time-code and secret field from the
+  first time it finds one, empty or not. The service also tracks the field with
+  focus before each character the person types, including an element the page
+  made editable. The service masks a tracked field's whole value from then on,
+  whatever it becomes, so an agent that edits the field reads nothing of the old
+  value.
+- In both views, the service masks every run of typing and every paste of at
+  least four characters.
+- The service keeps the address, without its fragment, of each document the
+  person typed in, and tracks every filled text field in a document at one of
+  those addresses. This covers a code entered one digit per field, which is too
+  short to mask by value.
+- The service refuses the agent's screenshot, and its copy, while a value that
+  the agent typed with `type_secret`, or that the field scan read from a
+  password or code field, is visible anywhere on the page. For a value known
+  only from the person's typing, it refuses them while the value is visible in a
+  form field. Page text containing such a value blocks neither, and is masked in
+  replies.
+- The service refuses the agent's copy when the selection contains, or cuts
+  into, a typed value in the page's text. It tracks a field the agent pastes
+  into.
+- If the final field scan fails, the handoff ends as `failed`, and every action
+  on the session returns 409 `UNSWEPT` until a field scan succeeds.
+
+#### What the view can show
+
+- A person's copy or cut in the live view goes to their own device's clipboard,
+  and never to the session's. The service refuses it from a password field, and
+  while a value the agent typed with `type_secret`, or one read from a password
+  or code field, is visible on the page.
+- When the link is claimed from the address that requested the handoff, the
+  claimant may be the agent. The service then records every masked value and
+  every filled tracked field, and applies the agent's screenshot rule to them in
+  every live-view frame and every VNC screen update:
+  - A value read from a password or code field counts wherever it is visible. A
+    value known only from typing counts while it is visible in a form field. A
+    recorded field counts while it holds a value that is not shown as dots.
+  - If one is visible at the claim, the handoff ends as `failed` before the view
+    opens. If one becomes visible later, the stream stops and the handoff ends
+    as `failed`. The live view refuses the claim with 409 `UNSWEPT` when the
+    page cannot be scanned and a person has typed in the session before.
+  - A value first typed after the claim is not restricted. A recorded value
+    typed again is, such as the same user name entered a second time.
+  - Copying from such a live view follows the agent's copy rule, for text typed
+    before or after the claim.
+
+#### The VNC view
+
+These apply to the `-vnc` image with `HANDOFF_VNC=on`:
+
+- The X server listens on no network port. It accepts RFB on a unix socket in a
+  directory that only the service's user can enter. The handoff port's
+  WebSocket, after the same claim, is the only way to reach it.
+- The service parses every RFB message from the person's browser. It closes the
+  socket on a message type the view does not support, and limits the encodings
+  to the supported ones.
+- The X server receives only pointer movement, the left button and the wheel,
+  and only below the browser's toolbar.
+- The service sends the person's notes, such as one that says a click was
+  dropped, as text messages on the same WebSocket. They contain only the
+  service's own words.
+- The X server receives no keys. The service types them into the session's tab
+  through the browser's automation protocol, so they cannot trigger the
+  browser's shortcuts. It accepts the live view's keys and drops the rest.
+- Copy, cut and paste use the session's own clipboard. The service drops VNC
+  clipboard messages in both directions.
+- While the session holds a secret the agent typed, the service checks every
+  page, and every tab's address and title, before each screen update. If the
+  secret is visible, the handoff ends as `failed` and no more is sent.
+- Browser policies turn off developer tools, file dialogs, `file:` pages and
+  `about:config`. Every load in every window goes through the session's Guard.
+- When the handoff ends, the session returns to the headless browser on a blank
+  tab without loading a page. The service stops the X server and the headed
+  browser.
+
+## Known limits
+
+### Masking and typed values
+
+- The service cannot read a closed shadow root. It does not detect a typed
+  secret shown only inside one, and does not refuse a screenshot of it.
+- If a page replaces a field with a copy after a secret was typed, the field is
+  no longer tracked. The value is still masked where it appears as typed or in a
+  known encoding.
+- A page that writes a secret in another encoding, such as base64, exposes it in
+  a reply.
+- Masking replaces a value wherever it appears as a substring. An agent that can
+  put candidate values on a page, and see which come back as `[secret]`, can
+  confirm a guess. A short value takes few guesses. This applies to a secret the
+  agent typed and to what a person typed.
+- Outside its field, typing is masked in the runs it was sent in. If a page
   copies a field into its own text while the person types in pieces, with a
-  click between them, shows a piece under four characters. A page that
-  rewrites what was typed into its own text shows the rewritten text.
-- A typed value is found in a page's text as the characters that were typed.
-  A page that says it back another way, such as one word to an element with
-  other text between, is not matched, and the agent can copy a piece of it.
-- After a handoff, each sweep masks whatever a watched field holds. Text the
-  agent itself later types or pastes into a watched field is masked in what
-  the agent reads, and bars its screenshot while the field holds it.
-- At an address the person typed on, every filled text field stays masked
-  for the rest of the session, the page's own prefilled fields and the
-  agent's later typing included. The same form at another address, or a
-  query string that differs, is not covered by this rule.
-- A view claimed from the asking agent's address knows each field noted at
-  the claim only while the field's document stays. After a reload or a step
-  back the field is barred by its value alone. A value under four
-  characters, such as one digit of a code in a box of its own, then shows in
-  that view. The VNC view loads its page again as it opens, and goes by the
-  values alone.
-- An API key crosses the network in the clear, since the API speaks plain
-  HTTP. A caller on another network needs a TLS proxy in front of the API.
-- The API sets no limit on wrong keys. A key from `openssl rand -hex 32` has
-  256 bits, past any guessing. A short key can be guessed.
-- `API_KEYS` is read at start. A removed key works until the service
-  restarts.
-- An outcome line's `caller` field holds the `origin` a caller names in its
-  request body, as written, within its one word. It is the caller's own label,
-  and the service does not read it as a URL.
+  click between them, a piece under four characters is visible. If a page
+  rewrites the typed text, the rewritten text is visible.
+- The service matches a typed value by its characters. It does not match a page
+  that repeats the value in another form, such as one word per element with
+  other text between them, and the agent can copy a part of it.
+- Text the agent later types or pastes into a tracked field is masked in its own
+  replies, and blocks its screenshot while the field holds it.
+- At an address the person typed on, every filled text field stays masked for
+  the rest of the session, including prefilled fields and the agent's later
+  input. The same form at another address, or with a different query string, is
+  not covered.
+- In a view claimed from the requesting address, a recorded field is known only
+  while its document exists. After a reload or a step back, only its value is
+  checked, so a value under four characters, such as one digit of a code, is
+  then visible. The VNC view reloads the page when it opens, and checks values
+  only.
 - A vault field that is neither a password nor concealed, such as a member
-  number, may go into any text-like input on the item's site.
-- A `browse` session's page can open a WebSocket and send frames to any host
-  the Guard allows. The browse-only rule covers requests, and WebSocket
-  frames are not requests. Playwright's `route_web_socket` would cover them,
-  but it has no effect under Camoufox.
-- A `browse` session's rule reads each request as the page sent it. A site
-  that answers its own challenge POST with a 307 or 308 sends the browser on,
-  with the same POST, to the address it names, on any site. The session does
-  not see that request to refuse it.
-- The Guard and the egress rules judge an IPv6 address by its range. A host
-  on your own network with a global IPv6 address passes both. List your
+  number, can be typed into any text input on the item's site.
+
+### The API and sessions
+
+- The API uses plain HTTP, so an API key crosses the network unencrypted. Use a
+  TLS proxy for a caller on another network.
+- The API does not limit wrong keys. A key from `openssl rand -hex 32` has 256
+  bits and cannot be guessed. A short key can.
+- The service reads `API_KEYS` at start. A removed key works until the service
+  restarts.
+- An outcome line's `caller` field contains the `origin` from the caller's
+  request body, as one word. The caller chooses it, and the service does not
+  remove a password from it.
+- A page in a `browse` session can open a WebSocket and send frames to any host
+  the Guard allows. The browse rule covers requests, and WebSocket frames are
+  not requests. Playwright's `route_web_socket` has no effect under Camoufox.
+- The browse rule checks each request as the page sent it. If a site answers its
+  own challenge POST with a 307 or 308, the browser sends the same POST to the
+  new address, on any site, without asking the service.
+- A page that still answers 403, 429 or 503, or still has a challenge page's
+  title, after `CHALLENGE_WAIT_MS` starts a cooldown for its whole site,
+  whichever caller loaded it. An API load without its own `Cookie` also deletes
+  the site's cookie jar. One page that answers a plain 403 is enough.
+- With `REFUSE_RESULTS_PAGES` on, a site's own HTTP redirect to a search
+  engine's results page still loads, in the API and in a session. The browser
+  follows a redirect without asking the service.
+
+### The network and the handoff's certificate
+
+- The Guard and the egress rules classify an IPv6 address by its range, so both
+  allow a host on your own network that has a global IPv6 address. List your
   network's IPv6 prefix in `SESSION_DENY_ADDRS` or `DENY_ADDRS_FILE`, which
-  take IPv6 networks. A Docker network has no IPv6 unless it is created with
+  accept IPv6 networks. A Docker network has no IPv6 unless it is created with
   it.
-- The egress rules hold inside the container's network namespace. A process
-  that escapes the container is outside them, and outside the Guard.
-- The kernel's deny list is the copy read when the container started. The
-  Guard follows `DENY_ADDRS_FILE` while it runs. A connection that goes around
-  the Guard can reach an address added to the file since the start, until the
-  rules are reloaded or the container restarts.
-- The hidden-text marking does not see text pushed off the right or the bottom
-  of the page, `text-indent`, or text in its background's colour. It does not
-  read `zoom`, a filter function other than `opacity()`, a `clip-path` of
-  `path()`, `rect()` or `xywh()`, or a polygon whose points use `calc()`. That
-  text is scanned as page text.
-- Injection screening matches phrasings it knows. It flags likely attempts,
-  and cannot show that a page is safe. Lookalike letters from scripts other
-  than Cyrillic and Greek pass unread.
-- A page that still answers 403, 429 or 503, or still has a challenge's
-  title, after the challenge wait cools its whole site for
-  `BLOCK_COOLDOWN_S` and discards the site's jar, whichever caller's load met
-  it. A plain 403 on one page does that too.
-- A site's own HTTP redirect to a search engine's results page loads, in the
-  API and in a session, with `REFUSE_RESULTS_PAGES` on. The browser follows a
-  redirect without asking the service.
+- The egress rules apply inside the container's network namespace. A process
+  that escapes the container bypasses both them and the Guard.
+- The kernel's deny list is read when the container starts. The Guard follows
+  changes to `DENY_ADDRS_FILE` while it runs. Until the rules are reloaded or
+  the container restarts, a connection that bypasses the Guard can reach an
+  address added since the start.
+- An authority created for a DNS name in `HANDOFF_URL` can also sign for that
+  name's subdomains, which X.509 name constraints cannot exclude. An authority
+  created for an address can sign only for that address.
+- It is not confirmed that every browser and operating system enforces name
+  constraints on an authority that a person added by hand. OpenSSL does.
+
+### Prompt-injection screening
+
+- Screening matches known phrasings. It reports likely attempts and cannot show
+  that a page is safe. It does not recognize lookalike letters from scripts
+  other than Cyrillic and Greek.
+- Hidden-text detection misses text pushed off the right or bottom of the page,
+  `text-indent`, and text in its background's color. It does not evaluate
+  `zoom`, a filter function other than `opacity()`, a `clip-path` of `path()`,
+  `rect()` or `xywh()`, or a polygon whose points use `calc()`. The service
+  scans that text as visible page text.
 
 ## How the code is checked
 
 CI checks every push to `main` and every pull request into it for committed
-secrets, vulnerable dependencies and static-analysis findings. On GitHub it
-also builds the image, runs the tests under its entrypoint and egress rules,
-and scans it for known vulnerabilities with a fix.
-[docs/development.md](docs/development.md) lists each check and the
-repository's settings.
+secrets, vulnerable dependencies and static-analysis findings. On GitHub it also
+builds the image, runs the tests under its entrypoint and egress rules, and
+scans it for known vulnerabilities with a fix.
+[docs/development.md](docs/development.md) lists each check and the repository's
+settings.

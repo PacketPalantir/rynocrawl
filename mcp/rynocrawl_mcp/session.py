@@ -5,7 +5,7 @@ browser_type_secret have modules of their own."""
 from __future__ import annotations
 
 import re
-import time
+import secrets
 from typing import NoReturn
 from urllib.parse import urlencode
 
@@ -25,7 +25,6 @@ from .tokens import session_token
 # Seconds one session call waits before the service has said its SESSION_ACTION_MAX_S
 # (140 by default), which bounds every action and open; after that, that and 10.
 SESSION_TIMEOUT = 150
-SLACK = 2  # seconds either side of a lost open's window, for whole-second ages and the network
 # The service's session limits as its replies give them. Its settings decide them,
 # so these words quote its defaults only until it has answered once.
 _limits: dict[str, int] = {}
@@ -72,18 +71,18 @@ def life_words():
 def lost_words():
     return (
         "If the session opened anyway, this conversation has lost track of it. It closes itself "
-        "%s, and browser_close force=true ends it sooner while it is the only session open on "
-        "this client's token." % idle_words()
+        "%s, and browser_close force=true ends it sooner." % idle_words()
     )
 
 
 def session_send(action, body=None, method="POST", query=None, timeout=None):
     """(status, reply, body sent) of one call to the session API, whatever the status. A POST's
-    session id is this process's unless body names one; a GET names its own in query. It waits
-    timeout seconds, or session_wait()'s. ToolError when the call cannot be made or never
-    reaches the service; NoAnswer when it reached the service and got no answer."""
+    session id is this process's unless body names one, or the open that made it; a GET names
+    its own in query. It waits timeout seconds, or session_wait()'s. ToolError when the call
+    cannot be made or never reaches the service; NoAnswer when it reached the service and got
+    no answer."""
     data = dict(body or {})
-    if method == "POST" and action != "open" and "id" not in data:
+    if method == "POST" and action != "open" and "id" not in data and "opening" not in data:
         if not _browser["id"]:
             raise ToolError("No browser session is open in this conversation. Call browser_open first.")
         data["id"] = _browser["id"]
@@ -118,12 +117,13 @@ def session_call(action, body=None, method="POST"):
 
 
 # What the service's 404 says when it is about the session: "no open session ...", or
-# "session <id> has closed: ...". Its other 404 names an action it does not have.
+# "session <id> has closed: ...". Its other 404s are for an unknown action, and for a
+# session that has had no handoff. Neither means the session is gone.
 SESSION_GONE = re.compile(r"no open session\b|session \S+ has closed\b")
 
 
 # What the model is told of a refusal the service names by a code, keyed by status and
-# code. The session is still open after each.
+# code. No session is closed by any of them.
 CODED = {
     (403, "SCREENSHOT_REFUSED"): (
         "rynocrawl refused the screenshot: {error}. The session is still open; "
@@ -133,14 +133,18 @@ CODED = {
         "{action} was not run: {error}. Another call is running on this session, such as one "
         "this client stopped waiting for. Wait for it to finish, then try again."
     ),
+    (409, "ACCOUNT_SAVING"): (
+        "browser_open was not run: {error}. Nothing is wrong with the account, and its cookies "
+        "are kept. Call browser_open again after a few seconds."
+    ),
 }
 
 
 def session_failure(action, status, out, sent) -> NoReturn:
     """Raise the ToolError for a session call the service refused, naming the real cause. A
     401 forgets the cached token; a 404 or 410 that says this conversation's session is gone
-    forgets its id. Any other 404, an action the service does not know, leaves the id alone:
-    the session is still open, and forgetting it would strand it."""
+    forgets its id, as does a failure that says it closed the session. Any other 404
+    leaves the id alone: the session is still open, and forgetting it would strand it."""
     error = str(out.get("error") or f"HTTP {status}")
     if status == 401:
         _browser["token"] = None
@@ -168,11 +172,9 @@ def session_failure(action, status, out, sent) -> NoReturn:
     if coded:
         raise ToolError(coded.format(action=action, error=error))
     if status == 403:
-        raise ToolError(
-            f"rynocrawl refused this host's address: {error}. The service's "
-            "SESSION_SOURCES lists who may connect."
-        )
-    if action != "open" and (status == 410 or (status == 404 and SESSION_GONE.match(error))):
+        raise ToolError(forbidden(action, error))
+    gone = status == 410 or (status == 404 and SESSION_GONE.match(error)) or out.get("closed") is True
+    if action != "open" and gone:
         if sent.get("id") == _browser["id"]:
             _browser["id"] = None
         raise ToolError(f"{error}. Call browser_open to start another session.")
@@ -190,8 +192,20 @@ def session_failure(action, status, out, sent) -> NoReturn:
     raise ToolError(f"{action} failed (HTTP {status}): {why}")
 
 
+def forbidden(action, error):
+    """The message for a 403 without a code. Only one that names SESSION_SOURCES refuses this
+    host. Any other refuses the action, such as type_secret on a host the item does not list."""
+    if "SESSION_SOURCES" not in error:
+        return f"{action} was refused: {error}."
+    return (
+        f"rynocrawl refused this host's address: {error}. The service's "
+        "SESSION_SOURCES lists who may connect."
+    )
+
+
 def open_conflict(error, sent):
-    """Why browser_open was refused with 409: the token is at its cap, or the account is open."""
+    """Why browser_open was refused with 409: the token is at its cap, or the account is open.
+    CODED has the third cause, an account that is still being saved."""
     words = (
         f"{error}. The sessions open on this client's token belong to other conversations, and "
         f"each closes itself {idle_words()}: wait for that, or carry on without the browser."
@@ -201,7 +215,7 @@ def open_conflict(error, sent):
     if _browser.get("lost"):
         words += (
             " If one of them is the session this conversation lost track of, browser_close "
-            "force=true ends it while it is the only one open."
+            "force=true ends it."
         )
     return words
 
@@ -248,14 +262,15 @@ def run_browser_open(a):
                 f"This conversation already has session {_browser['id']} open. Use "
                 "it, or browser_close it first."
             )
-        sent = time.monotonic()
+        # The session's name until its id arrives: close_lost() closes by it.
+        body["opening"] = secrets.token_urlsafe(16)
         try:
             out = session_call("open", body)
         except NoAnswer as e:
-            _browser["lost"] = (sent, time.monotonic())
+            _browser["lost"] = body["opening"]
             raise NoAnswer(f"{e} {lost_words()}") from None
         if not isinstance(out.get("id"), str) or not out["id"]:
-            _browser["lost"] = (sent, time.monotonic())
+            _browser["lost"] = body["opening"]
             raise ToolError(f"rynocrawl answered browser_open with no session id. {lost_words()}")
         _browser["id"] = out["id"]
         _browser["secrets"] = []
@@ -326,8 +341,8 @@ def run_browser_close(a):
 
 
 def close_lost():
-    """Close the session this process opened and lost: the token's only one, opened while
-    that open was in flight. Another conversation's session is never closed here."""
+    """Close the session this process opened and lost, by the name its open gave it. No other
+    session has that name, so another conversation's is never closed here."""
     lost = _browser.get("lost")
     if not lost:
         raise ToolError(
@@ -335,38 +350,18 @@ def close_lost():
             "session another conversation opened is its own to close, and it closes itself "
             f"{idle_words()}."
         )
-    status, out, _ = session_send("", method="GET")
-    if status == 404:
+    status, out, sent = session_send("close", {"opening": lost})
+    if status == 404 and out.get("code") == "NO_SUCH_OPENING":
         _browser["lost"] = None
-        return "No session is open on this client's token: the one this conversation lost has closed."
-    if status == 409:
+        return "The session this conversation lost track of is not open: it has closed, or never opened."
+    if status == 404:
+        # A service from before 0.3.2 does not know the name, and its answer says nothing of the session.
+        _browser["lost"] = None
         raise ToolError(
-            f"{out.get('error') or 'several sessions are open'}. This conversation cannot tell which "
-            f"of them it lost, so it ends none. Each closes itself {idle_words()}."
+            "This rynocrawl is older than its client and cannot tell which session this conversation "
+            f"lost, so force ends none. The lost one closes itself {idle_words()}."
         )
     if status >= 400:
-        session_failure("close", status, out, {})
-    age, sid = out.get("age"), out.get("id")
-    if not isinstance(age, int) or isinstance(age, bool) or not isinstance(sid, str):
-        raise ToolError("rynocrawl did not say when the open session started, so force ends nothing.")
-    if out.get("handoff") is not None:
-        # An open this conversation lost never had a handoff: it never knew the id to ask
-        # one for. A session that had one is another conversation's, and its age moved
-        # on by the handoff's length, so the window below cannot tell.
-        _browser["lost"] = None
-        raise ToolError(
-            "The one session open on this client's token has had a handoff, so another "
-            "conversation opened it. It is that conversation's to close, and it closes itself "
-            f"{idle_words()}."
-        )
-    opened = time.monotonic() - age
-    if not lost[0] - SLACK <= opened <= lost[1] + SLACK:
-        _browser["lost"] = None
-        raise ToolError(
-            "The one session open on this client's token was opened by another conversation: it "
-            "did not start while this conversation's lost open was waiting for an answer. It is "
-            f"that conversation's to close, and it closes itself {idle_words()}."
-        )
-    out = session_call("close", {"id": sid})
+        session_failure("close", status, out, sent)
     _browser["lost"] = None
     return out

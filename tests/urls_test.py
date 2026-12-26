@@ -14,7 +14,6 @@ says how the tests are kept off real sites, and tests/run.sh runs this file.
 """
 
 import contextlib
-import hashlib
 import importlib
 import ipaddress
 import json
@@ -25,11 +24,7 @@ from urllib.parse import urlsplit
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import harness
-from harness import Fail, Fixture, Outcomes, expect, site
-
-
-def sha(text):
-    return hashlib.sha256(text.encode()).hexdigest()
+from harness import Fixture, Outcomes, expect, post, ref, sha, site
 
 
 harness.load_service(
@@ -48,7 +43,7 @@ harness.load_service(
     }
 )
 
-from rynocrawl import api, base, browser, engines, fetch, psl, session_port
+from rynocrawl import api, base, browser, crawling, engines, fetch, psl, session_port
 from rynocrawl.loading import Load
 
 from aiohttp import web
@@ -103,6 +98,11 @@ REFUSED = [
     "http://1.1.257/",  # 1.1.1.1
     "http://010.1.1.1/",  # 8.1.1.1
     "http://%31.1.1.1/",  # 1.1.1.1
+    # Parts int() reads and a browser does not: a sign, an underscore.
+    "http://0x-1.1/",
+    "http://0x+1.1/",
+    "http://0x1_0.1/",
+    "http://01_0.1/",
     "http://1.1.1.1\uff0e/",  # 1.1.1.1, with a full-width dot after it
 ]
 
@@ -370,6 +370,11 @@ async def site_handler(fx, request):
             "<url><loc>%s</loc></url></urlset>" % site("/plain"),
             content_type="application/xml",
         )
+    if host == "site.test" and path == "/":
+        return html(
+            "<!doctype html><title>Front</title><main><p>The front page.</p>"
+            "<p><a href='/'>Front</a> <a href='/plain'>Plain</a></p></main>"
+        )
     if path == "/hub":
         return html(
             "<!doctype html><title>Hub</title><main><h1>Hub</h1>"
@@ -382,13 +387,6 @@ async def site_handler(fx, request):
             % trap("site.test", "other.test", "/landed")
         )
     return html("<!doctype html><title>Page %s</title><main><p>page %s</p></main>" % (path, path))
-
-
-async def post(http, path, body):
-    async with http.post(
-        harness.API + path, data=json.dumps(body), headers={"Content-Type": "application/json"}
-    ) as r:
-        return r.status, await r.json(content_type=None)
 
 
 def others(fx):
@@ -415,6 +413,17 @@ async def t_crawl(http, fx):
     # The crawl's scope is map's same_site, which takes no link read two ways, so the link
     # is left out before any load, with no note, as a map leaves it out.
     expect("reads two ways" not in (got.get("warning") or ""), "the crawl's warning: %s" % got.get("warning"))
+
+
+async def t_crawl_bare_host(http, fx):
+    """A start given as a bare host is its own root page, which its links name with a slash."""
+    bare = site("/").rstrip("/")
+    st, got = await post(http, "/v2/crawl", {"url": bare, "limit": 2, "crawlEntireDomain": True})
+    pages = [d["metadata"]["url"] for d in got.get("data") or []]
+    expect(st == 200 and pages == [site("/"), site("/plain")], "the crawl's pages: %s" % pages)
+    # Two paths that differ by a slash are two pages everywhere else.
+    scope = crawling.Scope(bare, 2)
+    expect(scope.key(site("/docs")) != scope.key(site("/docs/")), "/docs and /docs/ are one page")
 
 
 async def t_map(http, fx):
@@ -445,13 +454,6 @@ def refused_note(b):
     expect(notes, "no note of a URL read two ways: %s" % b["notes"])
     expect(".test" not in notes[0], "the note echoes the URL: %s" % notes[0])
     expect(not any("navigation failed" in n for n in b["notes"]), b["notes"])
-
-
-def ref(snapshot, role, name):
-    m = re.search(r'%s "%s"[^\n]*?\[ref=([A-Za-z0-9_-]+)\]' % (role, re.escape(name)), snapshot or "")
-    if m is None:
-        raise Fail("no %s %r in the snapshot:\n%s" % (role, name, snapshot))
-    return m.group(1)
 
 
 async def t_session(http, fx):
@@ -503,6 +505,7 @@ async def main():
         ("the Pacer's site for every URL accepted", t_pacer_site),
         ("a scrape of a URL read two ways", t_scrape),
         ("a crawl leaves out a link read two ways", t_crawl),
+        ("a crawl that starts at a bare host", t_crawl_bare_host),
         ("a map leaves out a sitemap read two ways", t_map),
         ("a session's navigations", t_session),
     ]

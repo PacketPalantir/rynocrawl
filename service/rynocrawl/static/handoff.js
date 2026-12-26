@@ -27,6 +27,8 @@ const ENDS = {
   cancelled: ["back", "The agent took the page back", "You can close this tab."],
   failed: ["link", "The handoff stopped", "The service ended it, and the page went back to the agent. You can close this tab."],
   ended: ["clock", "This handoff ended", "The page went back to the agent. You can close this tab."],
+  handing: ["back", "Handing back\u2026", "Checking the page before the agent gets it. Keep this tab open for a moment."],
+  unsure: ["link", "The connection dropped", "It closed before the service said how the handoff ended. The agent can say whether it has the page."],
   used: ["link", "This link can't be opened", "It was already used, or it ran out of time. Ask the agent for a new one."],
   unopened: ["link", "The handoff could not be opened", "Ask the agent for a new link."],
   unreachable: ["link", "The handoff could not be reached", "The service did not answer. Check the connection, then reload this page."],
@@ -39,6 +41,7 @@ let step = 2;
 let isReady = false;
 let done = false;
 let guessed = false; // the end shown was read from the clock, and the service may yet say
+let waiting = false; // handed back over the view's socket, and the service has not said how it ended
 let handingBack = false;
 let refusal = null; // why the link was refused: {status, error}, or null
 let wantsWhere = false; // the view takes the tab's address from /info
@@ -116,7 +119,7 @@ export function setUp(view) {
 function paintSplash() {
   const elapsed = (performance.now() - started) / 1000;
   $("eta").textContent = step === 2 ? Math.floor(elapsed) + " s of " + expect.words : "";
-  // Toward 92% on the usual time. Only the view's first frame fills it.
+  // Toward 92% on the usual time. ready() fills it.
   const value = step === 2 ? Math.min(92, (elapsed / expect.s) * 92) : 95;
   $("progress").value = Math.max($("progress").value, value);
 }
@@ -169,7 +172,9 @@ export async function open() {
   toStep(3);
 }
 
-// The view's first frame is drawn: the splash goes, and the clock starts.
+// The splash goes, and the clock starts. The live view calls this once its first
+// frame is drawn, and the VNC view when noVNC connects, which can be before the
+// service sends any of the screen.
 export async function ready() {
   if (isReady || done) return;
   isReady = true;
@@ -272,11 +277,13 @@ function guess() {
 
 // -- the end ----------------------------------------------------------------------
 
-// end is one of ENDS. A guess gives way to the service's own word.
+// end is one of ENDS. A guess gives way to the service's own word, and the wait
+// for that word to anything.
 export function ended(end, detail, bare, isGuess) {
-  if (done && !(guessed && !isGuess)) return;
+  if (done && !waiting && !(guessed && !isGuess)) return;
   done = true;
   guessed = Boolean(isGuess);
+  waiting = end === "handing";
   clearInterval(loading);
   clearInterval(ticker);
   clearTimeout(poller);
@@ -301,6 +308,17 @@ export function ended(end, detail, bare, isGuess) {
 
 export function isDone() {
   return done;
+}
+
+// Handed back over the view's socket: no more input goes out. The service checks
+// the page once more, then says over the same socket how the handoff ended.
+export function handing() {
+  ended("handing", "", false, true);
+}
+
+// The socket closed. After a hand-back it took the service's word with it.
+export function unanswered() {
+  if (waiting) ended("unsure", "", false, true);
 }
 
 // The view's socket closed with the handoff still open, or so it seemed.

@@ -15,6 +15,11 @@ from .targets import check_target
 # --- tools ---------------------------------------------------------------------
 
 
+def said(warning):
+    """The service's warning on an answer that has nothing else to show, as a last sentence."""
+    return f" The service says: {str(warning).rstrip('.')}." if warning else ""
+
+
 def run_search(a):
     data = post("search", {"query": a["query"], "limit": a["limit"], "origin": ORIGIN}, 60)
     results = data.get("data") or {}
@@ -23,7 +28,7 @@ def run_search(a):
     if not web:
         return (
             f'No results for "{a["query"]}". The service\'s SearXNG found nothing, or every '
-            "engine behind it was refused."
+            f"engine behind it was refused.{said(data.get('warning'))}"
         )
     lines = [f'{len(web)} results for "{a["query"]}":', ""]
     if data.get("warning"):
@@ -45,14 +50,8 @@ def run_scrape(a):
     for k in ("waitFor", "timeout"):
         if k in a:
             body[k] = a[k]
-    # The load's turn, twice its timeout, its waitFor and loadS, and shotS when a
-    # screenshot is asked for. The service answers within the timeout, so this
-    # waits longer than a scrape takes.
-    lim = service_limits()
-    stop = (2 * a.get("timeout", SCRAPE_TIMEOUT) + a.get("waitFor", 0)) / 1000 + lim["loadS"]
-    if "screenshot" in a["formats"]:
-        stop += lim["shotS"]
-    data = post("scrape", body, wait_s(lim["queueS"] + stop))
+    # The service answers within the timeout, its queue and any screenshot included.
+    data = post("scrape", body, wait_s(a.get("timeout", SCRAPE_TIMEOUT) / 1000))
     doc = data.get("data") or {}
     meta = doc.get("metadata") or {}
     status = meta.get("statusCode")
@@ -63,6 +62,7 @@ def run_scrape(a):
             f"{final} came back with status 429{': ' + page_error if page_error else ''}. "
             "Either the service's per-site limit or its cooldown for a site that blocked it "
             "is holding the site, or the site itself is rate limiting. Do not retry."
+            f"{said(doc.get('warning') or data.get('warning'))}"
         )
     if status in (502, 504):
         raise ToolError(
@@ -120,6 +120,14 @@ def shot_block(doc):
     return {"type": "image", "data": data, "mimeType": "image/jpeg"}
 
 
+def spent(data):
+    """The page loads a map or a crawl made, as a line for its reply. None without a count."""
+    loads = data.get("creditsUsed")
+    if not isinstance(loads, int) or isinstance(loads, bool):
+        return None
+    return f"It spent {loads} page load{'' if loads == 1 else 's'} from the shared address."
+
+
 def run_map(a):
     url = check_target(a["url"])
     lim = service_limits()
@@ -131,9 +139,8 @@ def run_map(a):
     data = post("map", body, wait_s(lim["mapS"]))
     found = data.get("links") or []
     notes = [f"Warning: {data['warning']}"] if data.get("warning") else []
-    loads = data.get("creditsUsed")
-    if isinstance(loads, int) and not isinstance(loads, bool):
-        notes.insert(0, f"It spent {loads} page load{'' if loads == 1 else 's'} from the shared address.")
+    if said := spent(data):
+        notes.insert(0, said)
     if not found:
         return "\n".join([f"No URLs for {url}. It has no sitemap, and its start page gave no links.", *notes])
     links = found[: a["limit"]]
@@ -162,7 +169,9 @@ def run_crawl(a):
     # stops at its CRAWL_MAX_S with what it has.
     data = post("crawl", body, wait_s(service_limits()["crawlS"]))
     docs = data.get("data") or []
-    head = f"Crawl of {url}: {len(docs)} pages loaded."
+    head = f"Crawl of {url}: {len(docs)} page{'' if len(docs) == 1 else 's'}."
+    if said := spent(data):
+        head += f"\n{said}"
     if data.get("warning"):
         head += f"\nWarning: {data['warning']}"
     # Each page gets an even share of maxChars, so one long page cannot hide the rest.

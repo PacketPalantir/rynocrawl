@@ -23,20 +23,23 @@
 #   semgrep   no finding, from a pinned snapshot of the open rules
 #   mypy      no type error, against the service's own libraries
 #   hadolint  the Dockerfile passes at warning level
+#   shellcheck  no finding in a shell script
 #   osv       no known vulnerability the change adds to service/requirements.txt
 #             or uv.lock
 #   image     the service and vnc jobs run on service/Dockerfile's base, digest
 #             and all, in both copies of this workflow
 #   copies    the two copies of each workflow, Forgejo's and GitHub's, differ
 #             only as .github/workflow-diffs/ records
+#   lock      service/requirements.txt holds what service/requirements.in names
 #   tests     the MCP client's tests pass
 # The weekly audit.yml reports every known vulnerability on main, new or not.
 #
 # A first job, changes, reads which files the change touches. The gate skips a
 # check that has nothing to check (secrets, image and copies always run), and
-# the service job runs only for a change to service/ or tests/. A change to
-# this host's copy of this workflow runs everything. The other host's copy
-# never runs here, and the copies check holds it to this one.
+# the service job runs only for a change to service/, tests/, mcp/, a compose
+# file or setup_server.py. A change to ci/ or to this host's copy of this
+# workflow runs everything. The other host's copy never runs here, and the copies check holds
+# it to this one.
 #
 # The service job, beside the gate, runs the service's own tests in the
 # service's runtime. It says why it is shaped as it is. The vnc job, after it,
@@ -51,9 +54,12 @@
 # settings from, such as pyproject.toml's per-file-ignores. The verdict
 # names each one the change edits, for whoever reviews it.
 #
+# Each step runs a script in ci/, whose lib.sh says how a check leaves its
+# result. The checkouts are here, since the scripts come with them.
+#
 # There are no `uses:` steps: uv's image, which the gate runs on, has no node.
 # The clone goes to github.server_url. Every tool is pinned: Python ones in
-# uv.lock, binaries and the rules by sha256. The gate runs python3 with -I,
+# uv.lock, binaries and the rules by sha256 in ci/tools.env. The gate runs python3 with -I,
 # so no module in the checkout stands in for the standard library's.
 
 name: quality
@@ -70,8 +76,8 @@ permissions:
 jobs:
   # What the change touches. The gate skips each check whose files it leaves
   # alone, and the service job, which installs the browser, runs only for a
-  # change to the service or its tests. A change to this host's copy of this
-  # workflow runs everything. An output that is missing reads as "run", so a
+  # change to the service or its tests. A change to ci/ or to this host's copy
+  # of this workflow runs everything. An output that is missing reads as "run", so a
   # failure here never skips a check.
   changes:
     runs-on: ubuntu-24.04
@@ -89,10 +95,12 @@ jobs:
       semgrep: ${{ steps.classify.outputs.semgrep }}
       mypy: ${{ steps.classify.outputs.mypy }}
       hadolint: ${{ steps.classify.outputs.hadolint }}
+      shell: ${{ steps.classify.outputs.shell }}
       mcp: ${{ steps.classify.outputs.mcp }}
       service: ${{ steps.classify.outputs.service }}
     steps:
-      - name: Check out
+      - &clone
+        name: Check out
         env:
           TOKEN: ${{ secrets.GITHUB_TOKEN }}
           SERVER: ${{ github.server_url }}
@@ -145,32 +153,9 @@ jobs:
 
       - name: Classify
         id: classify
-        run: |
-          set -euo pipefail
-          base="$(cat "$GATE/base")"
-          changed="$(git diff --name-only "$base" HEAD)"
-          all=false lint=false fmt=false semgrep=false mypy=false hadolint=false mcp=false service=false
-          while IFS= read -r f; do
-            case "$f" in
-              # The other host's copies run there. The copies check covers them here.
-              .github/workflows/quality.yml) all=true ;;
-            esac
-            case "$f" in
-              *.py|*.pyi|pyproject.toml|uv.lock) lint=true fmt=true semgrep=true mypy=true ;;
-            esac
-            case "$f" in *.md) fmt=true ;; esac
-            case "$f" in service/requirements.txt) mypy=true ;; esac
-            case "$f" in service/Dockerfile|.hadolint.yaml) hadolint=true semgrep=true ;; esac
-            case "$f" in mcp/*) mcp=true ;; esac
-            case "$f" in service/*|tests/*) service=true ;; esac
-          done <<< "$changed"
-          if [[ $all == true ]]; then
-            lint=true fmt=true semgrep=true mypy=true hadolint=true mcp=true service=true
-          fi
-          echo "changed since $(git rev-parse --short "$base"):"
-          printf '%s\n' "$changed" | sed 's/^/  /'
-          printf '%s\n' "lint=$lint" "fmt=$fmt" "semgrep=$semgrep" "mypy=$mypy" \
-            "hadolint=$hadolint" "mcp=$mcp" "service=$service" | tee -a "$GITHUB_OUTPUT"
+        env:
+          WORKFLOW: .github/workflows/quality.yml
+        run: ci/classify.sh
 
   gate:
     needs: changes
@@ -196,510 +181,39 @@ jobs:
       RUN_SEMGREP: ${{ needs.changes.outputs.semgrep }}
       RUN_MYPY: ${{ needs.changes.outputs.mypy }}
       RUN_HADOLINT: ${{ needs.changes.outputs.hadolint }}
+      RUN_SHELL: ${{ needs.changes.outputs.shell }}
       RUN_MCP: ${{ needs.changes.outputs.mcp }}
     steps:
-      - name: Check out
-        env:
-          TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          SERVER: ${{ github.server_url }}
-          REPO: ${{ github.repository }}
-          EVENT: ${{ github.event_name }}
-          PR: ${{ github.event.pull_request.number }}
-          PR_SHA: ${{ github.event.pull_request.head.sha }}
-          PUSH_SHA: ${{ github.sha }}
-          BEFORE: ${{ github.event.before }}
-        run: |
-          set -euo pipefail
-          mkdir -p "$GATE"
-          # The token goes in a header for the fetch only, so it is never
-          # written into .git/config where the tests could read it.
-          auth="Authorization: Basic $(printf 'x-access-token:%s' "$TOKEN" | base64 -w0)"
-          # The runner owns the workspace and the job runs as the image's root,
-          # so git would refuse the checkout as another user's.
-          git config --global --add safe.directory "$PWD"
-          git init -q .
-          # The server's address as the runner gives it, so the clone goes where the
-          # runner itself connects rather than to a name the job may not reach.
-          echo "server: ${SERVER%/}"
-          git remote add origin "${SERVER%/}/${REPO}.git"
-          if [[ "$EVENT" == pull_request ]]; then
-            git -c http.extraHeader="$auth" fetch -q origin \
-              "+refs/heads/main:refs/remotes/origin/main" \
-              "+refs/pull/${PR}/head:refs/remotes/origin/pr"
-            head="$PR_SHA"
-            [[ "$(git rev-parse origin/pr)" == "$head" ]] \
-              || { echo "refs/pull/${PR}/head is not ${head}; the PR moved"; exit 1; }
-            base="$(git merge-base "$head" origin/main)"
-          else
-            git -c http.extraHeader="$auth" fetch -q origin "+refs/heads/main:refs/remotes/origin/main"
-            head="$PUSH_SHA"
-            git cat-file -e "${head}^{commit}" 2>/dev/null \
-              || { echo "${head} is no longer on main; it was force-pushed away"; exit 1; }
-            base="$BEFORE"
-            # A first push or a force push has no before on main: judge the
-            # pushed commit alone.
-            if [[ ! "$base" =~ ^[0-9a-f]{40}$ || "$base" =~ ^0+$ ]] \
-                || ! git merge-base --is-ancestor "$base" "$head" 2>/dev/null; then
-              base="$(git rev-parse "${head}^")"
-              echo "no usable before for this push; judging ${head:0:12} alone"
-            fi
-          fi
-          git checkout -q --detach "$head"
-          echo "$base" > "$GATE/base"
-          echo "${EVENT} at $(git rev-parse --short HEAD), judged against $(git rev-parse --short "$base")"
-          # The files the change edits that a check reads its settings from.
-          # Each can turn a finding off from inside the change, so the verdict
-          # names them:
-          #   pyproject.toml, ruff.toml, .ruff.toml  ruff, the nearest at any depth
-          #   pyproject.toml, mypy.ini, .mypy.ini, setup.cfg  mypy
-          #   .hadolint.yaml, .hadolint.yml  hadolint
-          #   uv.lock, uv.toml, .python-version  uv: which tools run, on what
-          #   .gitleaks.toml, .gitleaksignore, osv-scanner.toml  read from BASE,
-          #     so they steer the change after this one
-          #   .forgejo/, .github/  this workflow, its copy, the copies check
-          git diff --name-only --no-renames -z "$base" "$head" > /tmp/changed
-          while IFS= read -r -d '' f; do
-            case "$f" in
-              .forgejo/* | .github/* | uv.lock | uv.toml | .python-version | mypy.ini | .mypy.ini \
-                | setup.cfg | .hadolint.yaml | .hadolint.yml | .gitleaks.toml | .gitleaksignore \
-                | osv-scanner.toml | pyproject.toml | */pyproject.toml | ruff.toml | */ruff.toml \
-                | .ruff.toml | */.ruff.toml) printf '%s\n' "$f" ;;
-            esac
-          done < /tmp/changed > "$GATE/settings"
+      # The changes job's checkout, by YAML alias.
+      - *clone
 
-      # Before Install, so no code from the change has run yet. Scans each
-      # commit the change adds, so a secret added and removed again still
-      # counts: it is in the history every clone and mirror keeps. `-m`
-      # diffs a merge commit too. main's whole history was scanned clean when
-      # this step was added (2026-12-11).
-      #
-      # gitleaks reads .gitleaks.toml and .gitleaksignore from the tree it
-      # scans and skips a line marked gitleaks:allow. So it scans a bare mirror,
-      # takes either file only from BASE, and ignores the inline marker.
-      # --redact keeps a found secret out of the log; --verbose names the
-      # commit, file and line. A finding means the secret is already pushed:
-      # rotate it, do not just delete the line.
-      #
-      # Every check writes 2 first and its result last, so a step that stops
-      # anywhere between reads as did not run. A failed download is recorded
-      # and the step exits 0, since a failed step skips every step after it
-      # and the other checks can still run.
+      - name: Settings the change edits
+        run: ci/settings.sh
+
+      # Before Install, so no code from the change's locks has run yet.
       - name: Secret scanning
-        env:
-          GITLEAKS_VERSION: 8.30.1
-          GITLEAKS_SHA256: 551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb
-        run: |
-          set -euo pipefail
-          echo 2 > "$GATE/secrets.rc"
-          base="$(cat "$GATE/base")"
-          mkdir -p /tmp/gitleaks/base
-          url="https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz"
-          if ! { python3 -I -c 'import sys, urllib.request; urllib.request.urlretrieve(sys.argv[1], sys.argv[2])' \
-                   "$url" /tmp/gitleaks/gitleaks.tgz \
-                 && echo "${GITLEAKS_SHA256}  /tmp/gitleaks/gitleaks.tgz" | sha256sum -c --quiet - \
-                 && tar -xzf /tmp/gitleaks/gitleaks.tgz -C /tmp/gitleaks gitleaks \
-                 && git clone -q --mirror . /tmp/gitleaks/repo; }; then
-            echo "gitleaks did not download, did not match its sha256, or the mirror clone failed" \
-              | tee "$GATE/secrets.txt"
-            exit 0
-          fi
-          if git cat-file -e "$base:.gitleaks.toml" 2>/dev/null; then
-            git show "$base:.gitleaks.toml" > /tmp/gitleaks/base/.gitleaks.toml
-            export GITLEAKS_CONFIG=/tmp/gitleaks/base/.gitleaks.toml
-          fi
-          git show "$base:.gitleaksignore" > /tmp/gitleaks/base/.gitleaksignore 2>/dev/null \
-            || rm -f /tmp/gitleaks/base/.gitleaksignore
-          rc=0
-          /tmp/gitleaks/gitleaks git --verbose --redact --no-banner --no-color --ignore-gitleaks-allow \
-            --exit-code 3 --gitleaks-ignore-path /tmp/gitleaks/base \
-            --log-opts="-m ${base}..$(git rev-parse HEAD)" \
-            /tmp/gitleaks/repo > "$GATE/secrets.txt" 2>&1 || rc=$?
-          # A leak exits 3, as --exit-code asks. gitleaks' own failures exit 1,
-          # a partial scan included, even when it found something.
-          case $rc in 0) ;; 3) rc=1 ;; *) rc=2 ;; esac
-          echo "$rc" > "$GATE/secrets.rc"
-          cat "$GATE/secrets.txt"
+        run: ci/secrets.sh
 
-      # A failure here is the change's (uv.lock out of step with pyproject.toml)
-      # or a download's. ruff, Semgrep and mypy then report that they did not run.
       - name: Install
-        run: |
-          echo 2 > "$GATE/install.rc"
-          if [[ "${RUN_LINT:-true}${RUN_FMT:-true}${RUN_SEMGREP:-true}${RUN_MYPY:-true}" == falsefalsefalsefalse ]]; then
-            echo "skipped: no check that needs the tools has anything to check" | tee "$GATE/install.txt"
-            echo 0 > "$GATE/install.rc"; exit 0
-          fi
-          rc=0; uv sync --locked --group dev > "$GATE/install.txt" 2>&1 || rc=$?
-          cat "$GATE/install.txt"
-          (( rc == 0 )) && echo 0 > "$GATE/install.rc"
-          exit 0
+        run: ci/tools.sh
 
-      # Two checks here run code the change chooses, each with the job's tokens
-      # scrubbed: Semgrep, which is Python and so runs the .pth files of the
-      # packages uv.lock pins, and the copies check, a script in the tree. No
-      # other step before Type check does. Every check records its own exit;
-      # the verdict reads them.
       - name: Static checks
-        env:
-          # The open rules at a fixed commit, rather than the registry on every run.
-          RULES_COMMIT: 8eb1ac1eaf0926a8b0434a68552f74edcda40db4
-          RULES_SHA256: 8ed3ded7ad8380329d56ac54885f25654b08bf70db3027523c14d8dc7fcfd8c2
-          HADOLINT_VERSION: v2.16.1
-          HADOLINT_SHA256: a61d39d96e6567f80066a978f37374116392ebae7024f1e09130eb1c96402244
-        run: |
-          get() { python3 -I -c 'import sys, urllib.request; urllib.request.urlretrieve(sys.argv[1], sys.argv[2])' "$1" "$2" \
-                    && echo "$3  $2" | sha256sum -c --quiet -; }
-          scrub() { env -u ACTIONS_RUNTIME_TOKEN -u ACTIONS_ID_TOKEN_REQUEST_TOKEN \
-                      -u GITHUB_TOKEN -u GITEA_TOKEN -u FORGEJO_TOKEN "$@"; }
-          # A check the change gives nothing to check is skipped, and says so.
-          want() { [[ "${1:-true}" != false ]]; }
-          skip() { echo "skipped: the change touches nothing it checks" > "$GATE/$1.txt"
-                   touch "$GATE/$1.skipped"; echo "$1" >> "$GATE/skipped"; }
+        run: ci/static.sh
 
-          echo 2 | tee "$GATE/ruff.rc" "$GATE/format.rc" "$GATE/semgrep.rc" "$GATE/hadolint.rc" "$GATE/image.rc" \
-            > "$GATE/copies.rc"
-
-          # Each tool checks a file named to it even when the change's config
-          # excludes it (exclude, extend-exclude, .semgrepignore), unless that
-          # config sets ruff's force-exclude, which the command line turns off
-          # again. Named nothing, ruff and Semgrep fall back to the whole
-          # directory and its excludes, so an empty list is a check that did
-          # not run. The files follow --, so a file named like an option is
-          # read as a file. An empty one named --severity=INFO would otherwise
-          # leave Semgrep only its INFO rules.
-          mapfile -d '' py < <(git ls-files -z -- '*.py' '*.pyi')
-          mapfile -d '' fmt < <(git ls-files -z -- '*.py' '*.pyi' '*.md')
-          mapfile -d '' all < <(git ls-files -z)
-          echo "named: ${#py[@]} Python files to lint, ${#fmt[@]} files to format, ${#all[@]} to Semgrep"
-
-          # --ignore-noqa, as Semgrep has --disable-nosem: an accepted finding is
-          # a per-file-ignore in pyproject.toml with its reason, never a comment
-          # on the line. ruff exits 1 for findings, a file it cannot parse among
-          # them, and 2 for its own failure (a rule or config it cannot read).
-          rc=0
-          if ! want "$RUN_LINT"; then skip ruff
-          elif (( ${#py[@]} )); then
-            uv run --no-sync ruff check --ignore-noqa --output-format concise --config 'force-exclude = false' \
-              -- "${py[@]}" \
-              > "$GATE/ruff.txt" 2>&1 || rc=$?
-          else echo "git ls-files named no Python file" > "$GATE/ruff.txt"; rc=2; fi
-          if (( rc == 1 )) && ! grep -qE '^Found [0-9]+ errors?\.$' "$GATE/ruff.txt"; then rc=2
-          elif (( rc > 1 )); then rc=2; fi
-          echo "$rc" > "$GATE/ruff.rc"
-
-          # One commit formatted the tree (.git-blame-ignore-revs names it). The
-          # Markdown files are named too, for the Python blocks in the READMEs.
-          # ruff format exits 1 for a file it would change and 2 for its own
-          # failure (a syntax error, a config it cannot read); a clean run says
-          # how many files it checked.
-          rc=0
-          if ! want "$RUN_FMT"; then skip format
-          elif (( ${#fmt[@]} )); then
-            uv run --no-sync ruff format --check --output-format concise --config 'force-exclude = false' \
-              -- "${fmt[@]}" \
-              > "$GATE/format.txt" 2>&1 || rc=$?
-          else echo "git ls-files named no file to format" > "$GATE/format.txt"; rc=2; fi
-          if [[ -e "$GATE/format.skipped" ]]; then rc=0
-          elif (( rc == 0 )) && ! grep -qE '^[0-9]+ files? already formatted$' "$GATE/format.txt"; then rc=2
-          elif (( rc > 1 )); then rc=2; fi
-          echo "$rc" > "$GATE/format.rc"
-
-          # --disable-nosem: a change cannot silence a finding with a comment.
-          # Four rules are off, each by the id Semgrep gives it under /tmp/rules:
-          #   is-function-without-parentheses  takes ipaddress's is_global and
-          #     is_private, which are properties, for methods called without ()
-          #   return-not-in-function  takes the lambdas in a dict literal for a
-          #     return outside any function
-          #   dangerous-subprocess-use-audit  an audit rule, marking every
-          #     subprocess call for review. Each is an argv list with no shell,
-          #     and ruff's S603 and S607 accept them in pyproject.toml, with reasons
-          #   last-user-is-root  the image ends as root on purpose: its entrypoint
-          #     loads the egress rules, then drops to uid 10001 with no
-          #     capabilities before anything else runs (service/entrypoint.sh)
-          #   raw-html-format  a Django rule: any name `request` is its source and
-          #     only Django's escape clears it. The service answers only JSON,
-          #     and what it found were the tests' fixture sites
-          rc=0
-          if ! want "$RUN_SEMGREP"; then skip semgrep
-          elif (( ${#all[@]} == 0 )); then
-            echo "git ls-files named no file" > "$GATE/semgrep.txt"; rc=2
-          elif get "https://github.com/semgrep/semgrep-rules/archive/${RULES_COMMIT}.tar.gz" \
-                 /tmp/rules.tgz "$RULES_SHA256"; then
-            mkdir -p /tmp/rules && tar -xzf /tmp/rules.tgz -C /tmp/rules --strip-components=1
-            r=tmp.rules.python
-            scrub uv run --no-sync semgrep scan --metrics off --disable-version-check --quiet --error --strict \
-              --disable-nosem --json-output="$GATE/semgrep.json" \
-              --exclude-rule "$r.lang.maintainability.is-function-without-parentheses" \
-              --exclude-rule "$r.lang.maintainability.return-not-in-function" \
-              --exclude-rule "$r.lang.security.audit.dangerous-subprocess-use-audit" \
-              --exclude-rule "$r.django.security.injection.raw-html-format" \
-              --exclude-rule "tmp.rules.dockerfile.security.last-user-is-root" \
-              --config /tmp/rules/python --config /tmp/rules/dockerfile -- "${all[@]}" \
-              > "$GATE/semgrep.txt" 2>&1 || rc=$?
-          else
-            echo "the rules snapshot did not download or did not match its sha256" > "$GATE/semgrep.txt"; rc=2
-          fi
-          # Semgrep exits 1 for findings and so does a Python crash, so it
-          # counts only with the JSON report Semgrep writes when it finishes.
-          # A pass is exit 0 and no finding in the report.
-          n="$(python3 -I -c 'import json, sys; print(len(json.load(open(sys.argv[1]))["results"]))' \
-                 "$GATE/semgrep.json" 2>/dev/null)" || n=""
-          if [[ -e "$GATE/semgrep.skipped" ]]; then rc=0
-          elif [[ $rc == 0 && $n == 0 ]]; then rc=0
-          elif [[ $rc == 1 && $n =~ ^[1-9] ]]; then rc=1
-          else
-            # Stopped with nothing printed, its exit code is all there is to say why.
-            if ! grep -q . "$GATE/semgrep.txt"; then
-              case $rc in
-                2) why="a fatal error" ;;
-                137) why="killed, as when memory runs out" ;;
-                139) why="a segmentation fault" ;;
-                *) why="no known meaning here" ;;
-              esac
-              echo "semgrep printed nothing and exited $rc: $why" > "$GATE/semgrep.txt"
-            fi
-            rc=2
-          fi
-          echo "$rc" > "$GATE/semgrep.rc"
-
-          # --disable-ignore-pragma, as ruff has --ignore-noqa: an accepted
-          # finding goes in .hadolint.yaml's ignored, with its reason, never in
-          # a comment in the Dockerfile.
-          rc=0
-          if ! want "$RUN_HADOLINT"; then skip hadolint
-          elif get "https://github.com/hadolint/hadolint/releases/download/${HADOLINT_VERSION}/hadolint-linux-x86_64" \
-                 /tmp/hadolint "$HADOLINT_SHA256"; then
-            chmod +x /tmp/hadolint
-            /tmp/hadolint --no-color --disable-ignore-pragma service/Dockerfile > "$GATE/hadolint.txt" 2>&1 || rc=$?
-          else
-            echo "hadolint did not download or did not match its sha256" > "$GATE/hadolint.txt"; rc=2
-          fi
-          # hadolint exits 1 for findings and for its own errors. A config it
-          # cannot parse is reported and then ignored, so the lint runs without
-          # .hadolint.yaml's exceptions: findings count only when every line is one.
-          if (( rc == 1 )) && grep -q . "$GATE/hadolint.txt" \
-              && ! grep -qvE '^service/Dockerfile:[0-9]+ [A-Z]+[0-9]+ ' "$GATE/hadolint.txt"; then rc=1
-          elif (( rc != 0 )); then rc=2; fi
-          echo "$rc" > "$GATE/hadolint.rc"
-
-          # The service-part and vnc jobs test the image's runtime only if they run on
-          # the image's base: the same name and digest in the Dockerfile and in
-          # both jobs of each copy of this workflow, Forgejo's and GitHub's.
-          from="$(awk '$1 == "FROM" { print $2; exit }' service/Dockerfile)"
-          printf 'service/Dockerfile FROM                          %s\n' "$from" > "$GATE/image.txt"
-          ok=1; seen=0
-          for wf in .forgejo/workflows/quality.yml .github/workflows/quality.yml; do
-            [[ -f "$wf" ]] || continue
-            seen=$(( seen + 1 ))
-            for name in service-part vnc; do
-              job="$(awk -v at="  $name:" '$0 == at { s = 1 } s && $1 == "image:" { print $2; exit }' "$wf")"
-              printf '%-48s %s\n' "$wf, $name job" "$job" >> "$GATE/image.txt"
-              [[ -n "$from" && "$from" == "$job" ]] || ok=0
-            done
-          done
-          if (( ok && seen )); then echo 0; else echo 1; fi > "$GATE/image.rc"
-
-          # Every line where the two copies of a workflow differ is recorded in
-          # .github/workflow-diffs/, so a change made to one copy and not the
-          # other fails here. The script exits 1 for a difference and says so
-          # on its last line; any other end is a check that did not run.
-          rc=0
-          scrub python3 -I .github/workflow-diffs/check.py > "$GATE/copies.txt" 2>&1 || rc=$?
-          last="$(tail -n 1 "$GATE/copies.txt")"
-          if (( rc == 0 )) && [[ "$last" =~ ^the\ two\ copies\ of\ [0-9]+\ workflows\ differ\ only\ as\ recorded$ ]]; then rc=0
-          elif (( rc == 1 )) && [[ "$last" == "the workflow copies differ other than as recorded" ]]; then rc=1
-          else rc=2; fi
-          echo "$rc" > "$GATE/copies.rc"
-
-          cat "$GATE/ruff.txt" "$GATE/format.txt" "$GATE/semgrep.txt" "$GATE/hadolint.txt" "$GATE/image.txt" \
-            "$GATE/copies.txt"
-          exit 0
-
-      # Only when the change touches a lock file: what it adds is judged here,
-      # what was already known is audit.yml's. service/requirements.txt holds
-      # the service's wheels and uv.lock the CI tools.
       - name: Dependency audit
-        env:
-          OSV_VERSION: v2.7.1
-          OSV_SHA256: fb7dab19a8bd9bbe5c3189f09d4b7ee1820c9553a23bac202648a56efd2f6ee8
-        run: |
-          base="$(cat "$GATE/base")"
-          : > "$GATE/osv.txt"; echo 2 > "$GATE/osv.rc"
-          locks=()
-          git diff --quiet "$base" HEAD -- service/requirements.txt || locks+=(service/requirements.txt)
-          git diff --quiet "$base" HEAD -- uv.lock || locks+=(uv.lock)
-          if (( ${#locks[@]} == 0 )); then
-            echo "service/requirements.txt and uv.lock unchanged" | tee "$GATE/osv.txt"; echo 0 > "$GATE/osv.rc"; exit 0
-          fi
-          python3 -I -c 'import sys, urllib.request; urllib.request.urlretrieve(sys.argv[1], sys.argv[2])' \
-            "https://github.com/google/osv-scanner/releases/download/${OSV_VERSION}/osv-scanner_linux_amd64" /tmp/osv \
-            && echo "${OSV_SHA256}  /tmp/osv" | sha256sum -c --quiet - \
-            || { echo "osv-scanner did not download or did not match its sha256" > "$GATE/osv.txt"; exit 0; }
-          chmod +x /tmp/osv
-          # osv-scanner reads an osv-scanner.toml it finds beside the lock file it
-          # scans, so a change could add one there that accepts its own advisories.
-          # Both sides are scanned as copies under /tmp, with --config naming
-          # BASE's osv-scanner.toml. An advisory a change accepts counts from the
-          # next change on, once the acceptance is on main.
-          git show "$base:osv-scanner.toml" > /tmp/osv-config.toml 2>/dev/null || : > /tmp/osv-config.toml
-          for side in base head; do
-            mkdir -p "/tmp/osv-$side"
-            echo '{"results": []}' > "/tmp/osv-$side.json"
-            args=()
-            for lock in "${locks[@]}"; do
-              copy="/tmp/osv-$side/${lock##*/}"
-              if [[ $side == base ]]; then
-                git show "$base:$lock" > "$copy" 2>/dev/null || { rm -f "$copy"; continue; }
-              else
-                cp "$lock" "$copy"
-              fi
-              case "$lock" in
-                *requirements.txt) args+=(--lockfile "requirements.txt:$copy") ;;
-                *) args+=(--lockfile "$copy") ;;
-              esac
-            done
-            (( ${#args[@]} )) || continue
-            rc=0; /tmp/osv scan source --format json --config /tmp/osv-config.toml "${args[@]}" \
-              > "/tmp/osv-$side.json" 2>/dev/null || rc=$?
-            # 0 is clean, 1 is findings; anything else is the scanner failing.
-            if (( rc > 1 )); then echo "osv-scanner failed on the $side side (exit $rc)" > "$GATE/osv.txt"; exit 0; fi
-          done
-          python3 -I - /tmp/osv-base.json /tmp/osv-head.json > "$GATE/osv.txt" <<'EOF'
-          import json, os, sys
-          def found(path):
-              out = {}
-              for result in json.load(open(path)).get("results") or []:
-                  lock = os.path.basename((result.get("source") or {}).get("path") or "")
-                  for pkg in result.get("packages") or []:
-                      p = pkg["package"]
-                      for v in pkg.get("vulnerabilities") or []:
-                          out[(lock, p["name"], p["version"], v["id"])] = v.get("summary", "")
-              return out
-          base, head = found(sys.argv[1]), found(sys.argv[2])
-          known = {(lock, name, vid) for lock, name, _, vid in base}
-          for (lock, name, version, vid), summary in sorted(head.items()):
-              if (lock, name, vid) not in known:
-                  print(f"{lock}: {name} {version} {vid} https://osv.dev/{vid} {summary}")
-          EOF
-          if [[ -s "$GATE/osv.txt" ]]; then echo 1 > "$GATE/osv.rc"; else echo 0 > "$GATE/osv.rc"; fi
-          cat "$GATE/osv.txt"
-          exit 0
+        run: ci/osv.sh
 
-      # mypy over the tracked Python files, against the service's own
-      # libraries: service/requirements.txt in a venv of its own, hash-pinned
-      # and wheels only as service/install.sh installs it, so nothing is built.
-      # From here the change's code can run: mypy asks that venv's interpreter
-      # for its paths, which runs the wheels' .pth files, and it loads any
-      # plugin pyproject.toml names. So the job's tokens are scrubbed.
+      # From here the change's code can run.
       - name: Type check
-        run: |
-          echo 2 > "$GATE/mypy.rc"
-          scrub() { env -u ACTIONS_RUNTIME_TOKEN -u ACTIONS_ID_TOKEN_REQUEST_TOKEN \
-                      -u GITHUB_TOKEN -u GITEA_TOKEN -u FORGEJO_TOKEN "$@"; }
-          mapfile -d '' py < <(git ls-files -z -- '*.py' '*.pyi')
-          if [[ "${RUN_MYPY:-true}" == false ]]; then
-            echo "skipped: the change touches nothing it checks" | tee "$GATE/mypy.txt"
-            echo 0 > "$GATE/mypy.rc"; echo mypy >> "$GATE/skipped"; exit 0
-          elif [[ "$(cat "$GATE/install.rc")" != 0 ]]; then
-            echo "not run: the install failed" | tee "$GATE/mypy.txt"; exit 0
-          elif (( ${#py[@]} == 0 )); then
-            echo "git ls-files named no Python file" | tee "$GATE/mypy.txt"; exit 0
-          fi
-          rc=0
-          { uv venv -q --python 3.13 /tmp/svc \
-              && scrub uv pip install -q --python /tmp/svc/bin/python \
-                   --require-hashes --only-binary :all: -r service/requirements.txt
-          } > "$GATE/mypy.txt" 2>&1 || rc=$?
-          if (( rc != 0 )); then
-            echo "service/requirements.txt did not install into /tmp/svc" | tee -a "$GATE/mypy.txt"; exit 0
-          fi
-          scrub uv run --no-sync mypy --cache-dir /tmp/mypy-cache --python-executable /tmp/svc/bin/python \
-            -- "${py[@]}" > "$GATE/mypy.txt" 2>&1 || rc=$?
-          # mypy exits 1 for type errors and 2 for its own failures (a crash, a
-          # plugin it cannot load, a file it cannot parse). It exits 0 after an
-          # option in its config it does not know or cannot read, which it
-          # reports and drops. It also exits 0, saying Success, when
-          # pyproject.toml is not TOML at all, and then checks with no config.
-          # Each of these is reported on a line that starts with pyproject.toml:.
-          if grep -q '^pyproject\.toml:' "$GATE/mypy.txt"; then rc=2
-          elif (( rc == 0 )) && grep -qE '^Success: no issues found in [0-9]+ source files?$' "$GATE/mypy.txt"; then rc=0
-          elif (( rc == 1 )) && grep -qE '^Found [0-9]+ errors? in [0-9]+ files? \(checked [0-9]+ source files?\)$' \
-                 "$GATE/mypy.txt"; then rc=1
-          else rc=2; fi
-          echo "$rc" > "$GATE/mypy.rc"
-          cat "$GATE/mypy.txt"
-          exit 0
+        run: ci/mypy.sh
 
       - name: Tests
-        run: |
-          echo 2 > "$GATE/tests.rc"
-          if [[ "${RUN_MCP:-true}" == false ]]; then
-            echo "skipped: the change touches nothing it checks" | tee "$GATE/tests.txt"
-            echo 0 > "$GATE/tests.rc"; echo tests >> "$GATE/skipped"; exit 0
-          fi
-          # The job's tokens are scrubbed: this is where the change's code runs.
-          rc=0
-          env -u ACTIONS_RUNTIME_TOKEN -u ACTIONS_ID_TOKEN_REQUEST_TOKEN \
-              -u GITHUB_TOKEN -u GITEA_TOKEN -u FORGEJO_TOKEN \
-            python3 -I mcp/test_server.py > "$GATE/tests.txt" 2>&1 || rc=$?
-          # unittest exits 1 for a failing test and for a crash before any ran;
-          # only a run that started prints "Ran N tests".
-          if (( rc != 0 )); then
-            if grep -qE '^Ran [0-9]+ tests? in' "$GATE/tests.txt"; then rc=1; else rc=2; fi
-          fi
-          echo "$rc" > "$GATE/tests.rc"
-          tail -n 40 "$GATE/tests.txt"
-          exit 0
+        run: ci/client-tests.sh
 
       # Also after a step failed outright, so the report says what never ran.
       - name: Verdict
         if: ${{ !cancelled() }}
-        run: |
-          set +e -uo pipefail
-          fail=0
-          report="$GATE/report.md"
-          : > "$report"
-          section() {
-            printf '### %s\n\n```\n' "$1" >> "$report"
-            if [[ -s "$2" ]]; then head -n 150 "$2" >> "$report"
-            else echo "(no output here: the step stopped first or never ran; its log has the rest)" >> "$report"; fi
-            printf '```\n\n' >> "$report"
-          }
-          # 1 is findings. Anything but 0 or 1, or no file, is a check that did
-          # not run to the end: the run says nothing about the code it skipped.
-          check() {
-            case "$(cat "$GATE/$1.rc" 2>/dev/null)" in
-              0) ;;
-              1) fail=1; section "$2" "$GATE/$1.txt" ;;
-              *) fail=1; section "$1: did not run to the end, so this is not a verdict on the code" "$GATE/$1.txt" ;;
-            esac
-          }
-          check install  "install"
-          check secrets  "secrets: gitleaks found a credential in this change's commits (rotate it)"
-          check ruff     "ruff: findings (accept one only as a per-file-ignore in pyproject.toml, with its reason)"
-          check format   "format: files ruff format would change (uv run ruff format)"
-          check semgrep  "semgrep: findings"
-          check mypy     "mypy: type errors"
-          check hadolint "hadolint: service/Dockerfile"
-          check osv      "osv: known vulnerabilities this change adds to service/requirements.txt or uv.lock"
-          check image    "image: the service or vnc job's container is not service/Dockerfile's base"
-          check copies   "copies: the workflow copies differ other than as .github/workflow-diffs/ records"
-          check tests    "tests: mcp/test_server.py failed"
-          # The settings files change no result. They are named for the reviewer.
-          if [[ -s "$GATE/settings" ]]; then
-            section "settings: files this change edits that a check reads its settings from (read each before merging)" \
-              "$GATE/settings"
-          fi
-          if [[ -s "$GATE/skipped" ]]; then
-            printf '### skipped\n\nThe change touches nothing these check: %s\n\n' \
-              "$(sort -u "$GATE/skipped" | paste -sd ' ' -)" >> "$report"
-          fi
-          echo "===== QUALITY REPORT BEGIN ====="
-          if (( fail )); then echo "Result: FAIL"; else echo "Result: PASS"; fi
-          echo
-          cat "$report"
-          echo "===== QUALITY REPORT END ====="
-          exit "$fail"
+        run: ci/verdict.sh gate
 
   # The service's own tests, in the service's own runtime: service/Dockerfile's
   # base image, with service/install.sh run as the Dockerfile runs it, so this
@@ -791,220 +305,26 @@ jobs:
           rm /tmp/src.tgz
           echo "${SHA:0:12}, from its archive"
 
-      # install.sh is the change's code, run as root: the job's tokens are
-      # scrubbed, all but one. Its `camoufox fetch` asks GitHub's API where the
-      # browser is, and GitHub-hosted runners share addresses, so an anonymous
-      # request often meets the API's rate limit. Camoufox reads GITHUB_TOKEN,
-      # so install.sh gets the job token, which can only read this public
-      # repository and expires with the job. The Forgejo copy needs none.
       - name: Install
         env:
           FETCH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          echo 1 > "$GATE/install.rc"
-          rc=0
-          env -u ACTIONS_RUNTIME_TOKEN -u ACTIONS_ID_TOKEN_REQUEST_TOKEN -u GITHUB_TOKEN -u GITEA_TOKEN -u FORGEJO_TOKEN \
-              -u FETCH_TOKEN GITHUB_TOKEN="$FETCH_TOKEN" \
-            sh service/install.sh service/requirements.txt > "$GATE/install.txt" 2>&1 || rc=$?
-          tail -n 30 "$GATE/install.txt"
-          (( rc == 0 )) && echo 0 > "$GATE/install.rc"
-          exit 0
+        run: ci/service-install.sh
 
       # From here on, nothing resolves but the fixture names.
       - &seal
         name: Seal the network
-        run: |
-          echo 2 > "$GATE/seal.rc"
-          echo "127.0.0.1 site.test other.test inside.test denied.test" >> /etc/hosts
-          echo "nameserver 127.0.0.1" > /etc/resolv.conf
-          rc=0
-          python3 -I - > "$GATE/seal.txt" 2>&1 <<'EOF' || rc=$?
-          import socket, sys
-          for name in ("site.test", "other.test", "inside.test", "denied.test"):
-              got = {info[4][0] for info in socket.getaddrinfo(name, 80, type=socket.SOCK_STREAM)}
-              if got != {"127.0.0.1"}:
-                  sys.exit("%s resolves to %s" % (name, sorted(got)))
-          for name in ("pypi.org", "github.com", "deb.debian.org"):
-              try:
-                  socket.getaddrinfo(name, 443, type=socket.SOCK_STREAM)
-              except socket.gaierror:
-                  continue
-              sys.exit("%s still resolves" % name)
-          print("sealed: the four fixture names resolve to 127.0.0.1 and nothing else resolves")
-          EOF
-          cat "$GATE/seal.txt"
-          (( rc == 0 )) && echo 0 > "$GATE/seal.rc"
-          exit 0
+        run: ci/seal.sh
 
-      # service/entrypoint.sh builds the egress rules the image runs under.
-      # `entrypoint.sh --print-rules` prints them, changes nothing and exits 0,
-      # so it runs here as camoufox, twice: with SESSION_DENY_ADDRS empty, and
-      # with a v4 and a v6 entry, so an empty set is checked too. Every address
-      # is from a documentation range.
-      #
-      # A job has no NET_ADMIN, and Forgejo's runner drops --cap-add. Without
-      # it `nft -c` parses the rules, then fails at its first call to the
-      # kernel with "cache initialization failed: Operation not permitted".
-      # A syntax error is reported before that line and fails this check. A
-      # value only the kernel refuses, such as a /33 prefix, passes here:
-      # tests/egress_test.py loads the rules for real.
       - name: Egress rules
-        run: |
-          echo 2 > "$GATE/nft.rc"
-          : > "$GATE/nft.txt"
-          if [[ "$PART" != 1 ]]; then
-            echo "nft: part 1 parses the rules" >> "$GATE/skipped"
-            echo 0 > "$GATE/nft.rc"; exit 0
-          fi
-          if [[ ! -e service/entrypoint.sh ]]; then
-            echo "skipped: the commit has no service/entrypoint.sh" | tee "$GATE/nft.txt"
-            echo "nft: the commit has no service/entrypoint.sh" >> "$GATE/skipped"
-            echo 0 > "$GATE/nft.rc"; exit 0
-          fi
-          why=""
-          command -v nft > /dev/null || why="nft is not installed"
-          [[ "$(cat "$GATE/seal.rc")" == 0 ]] || why="the network is not sealed, and the change's code never runs with it open"
-          [[ "$(cat "$GATE/install.rc")" == 0 ]] || why="service/install.sh failed"
-          if [[ -n "$why" ]]; then echo "not run: $why" | tee "$GATE/nft.txt"; exit 0; fi
-          mkdir -p /tmp/nft-data && chown camoufox: /tmp/nft-data
-          rc=0
-          for deny in "" "198.51.100.7 2001:db8:7::/48"; do
-            say="SESSION_DENY_ADDRS=\"$deny\""
-            n=0
-            runuser -u camoufox -- env -u ACTIONS_RUNTIME_TOKEN -u ACTIONS_ID_TOKEN_REQUEST_TOKEN -u GITHUB_TOKEN -u GITEA_TOKEN -u FORGEJO_TOKEN \
-              HOME=/home/camoufox DATA_DIR=/tmp/nft-data SEARXNG_URL=http://192.0.2.10:8080 SESSION_DENY_ADDRS="$deny" \
-              service/entrypoint.sh --print-rules > "$GATE/rules.nft" 2> "$GATE/rules.err" || n=$?
-            if (( n != 0 )); then
-              { echo "$say: service/entrypoint.sh --print-rules exited $n"; cat "$GATE/rules.err"; } >> "$GATE/nft.txt"
-              rc=1; continue
-            fi
-            if ! grep -q '[^[:space:]]' "$GATE/rules.nft"; then
-              echo "$say: service/entrypoint.sh --print-rules printed nothing" >> "$GATE/nft.txt"
-              rc=1; continue
-            fi
-            echo "== the rules with $say"; cat -n "$GATE/rules.nft"
-            n=0; out="$(nft -c -f "$GATE/rules.nft" 2>&1)" || n=$?
-            if (( n == 0 )); then
-              echo "$say: nft -c accepted the rules, the kernel's check included" >> "$GATE/nft.txt"
-            elif [[ -n "$out" ]] && ! grep -qv '^netlink: Error: .*Operation not permitted$' <<< "$out"; then
-              echo "$say: nft parsed the rules; the kernel's check needs NET_ADMIN, which this job lacks" >> "$GATE/nft.txt"
-            else
-              { echo "$say: nft -c refused the rules"; echo "$out"; } >> "$GATE/nft.txt"
-              rc=1
-            fi
-          done
-          echo "$rc" > "$GATE/nft.rc"
-          cat "$GATE/nft.txt"
-          exit 0
+        run: ci/egress-rules.sh
 
       # As the image runs them: user camoufox, the code from the checkout.
-      # This part's files, as tests/parts.py splits every tests/*_test.py but
-      # those NOT_IN_CI names, run one after another, each writing
-      # tests-<name>.rc and .txt. Each prints "all N passed" or "N of M
-      # failed" when it finishes; without either it did not finish. timeout
-      # stops one that runs past 10 minutes, and says so in its output.
       - name: Tests
-        run: |
-          shopt -s nullglob
-          suites=(smoke)
-          for f in tests/*_test.py; do
-            t="${f#tests/}"; t="${t%_test.py}"
-            if [[ " ${NOT_IN_CI:-} " == *" $t "* ]]; then echo "$f: named in NOT_IN_CI" >> "$GATE/skipped"; fi
-          done
-          mapfile -t files < <(python3 -I tests/parts.py "$PART" "$PARTS")
-          for f in "${files[@]}"; do t="${f#tests/}"; suites+=("tests-${t%_test.py}"); done
-          for t in "${suites[@]}"; do echo 2 > "$GATE/$t.rc"; done
-          why=""
-          [[ "$(cat "$GATE/install.rc")" == 0 ]] || why="service/install.sh failed"
-          [[ "$(cat "$GATE/seal.rc")" == 0 ]] || why="the network is not sealed, and the tests never run with it open"
-          if [[ -n "$why" ]]; then
-            for t in "${suites[@]}"; do echo "not run: $why" > "$GATE/$t.txt"; done
-            echo "not run: $why"; exit 0
-          fi
-          # runuser keeps the environment, so the job's tokens are scrubbed here.
-          as_camoufox() {
-            runuser -u camoufox -- env -u ACTIONS_RUNTIME_TOKEN -u ACTIONS_ID_TOKEN_REQUEST_TOKEN -u GITHUB_TOKEN -u GITEA_TOKEN -u FORGEJO_TOKEN \
-              HOME=/home/camoufox SERVICE_FILE="$PWD/service/service.py" "$@"
-          }
-          # For sizing the runner. The cgroup's own peak counts page cache, which
-          # the installs fill to the limit, so sample the anonymous memory.
-          ( peak=0
-            while sleep 1; do
-              a="$(awk '$1 == "anon" { print $2 }' /sys/fs/cgroup/memory.stat 2>/dev/null)" || a=""
-              if [[ "$a" =~ ^[0-9]+$ ]] && (( a > peak )); then peak=$a; echo "$peak" > "$GATE/anon.peak"; fi
-            done ) > /dev/null 2>&1 &
-          sampler=$!
-          # However the step ends: a child left holding its output open would hang it.
-          trap 'kill "$sampler" 2>/dev/null' EXIT
-          if [[ "$PART" == 1 ]]; then
-            rc=0; as_camoufox env DATA_DIR=/tmp/smoke timeout --verbose -k 30 600 python -I service/service.py --smoke \
-              > "$GATE/smoke.txt" 2>&1 || rc=$?
-            (( rc == 0 )) || rc=1
-            cat "$GATE/smoke.txt"
-          else
-            echo "smoke: part 1 runs it" >> "$GATE/skipped"; rc=0
-          fi
-          echo "$rc" > "$GATE/smoke.rc"
-          for t in "${suites[@]:1}"; do
-            f="tests/${t#tests-}_test.py"
-            rc=0; as_camoufox timeout --verbose -k 30 600 python -I "$f" > "$GATE/$t.txt" 2>&1 || rc=$?
-            if (( rc != 0 )); then
-              if grep -qE '^(all [0-9]+ passed|[0-9]+ of [0-9]+ failed)$' "$GATE/$t.txt"; then rc=1; else rc=2; fi
-            fi
-            echo "$rc" > "$GATE/$t.rc"
-            echo "== $f"; tail -n 40 "$GATE/$t.txt"
-          done
-          exit 0
+        run: ci/service-tests.sh
 
       - name: Verdict
         if: ${{ !cancelled() }}
-        run: |
-          set +e -uo pipefail
-          fail=0
-          report="$GATE/report.md"
-          : > "$report"
-          section() {
-            printf '### %s\n\n```\n' "$1" >> "$report"
-            if [[ -s "$2" ]]; then head -n 150 "$2" >> "$report"
-            else echo "(no output here: the step stopped first or never ran; its log has the rest)" >> "$report"; fi
-            printf '```\n\n' >> "$report"
-          }
-          check() {
-            case "$(cat "$GATE/$1.rc" 2>/dev/null)" in
-              0) ;;
-              1) fail=1; section "$2" "$GATE/$1.txt" ;;
-              *) fail=1; section "$1: did not run to the end, so this is not a verdict on the code" "$GATE/$1.txt" ;;
-            esac
-          }
-          check install "install: service/install.sh failed on the image's base"
-          check seal    "seal"
-          check nft     "nft: service/entrypoint.sh --print-rules failed, or nft refused the rules it printed"
-          check smoke   "smoke: service.py --smoke failed"
-          # The same files the Tests step ran: this part's.
-          mapfile -t suites < <(python3 -I tests/parts.py "$PART" "$PARTS" 2> "$GATE/parts.err")
-          if (( ${#suites[@]} == 0 )); then
-            { echo "tests/parts.py gave part $PART of $PARTS no test files"; cat "$GATE/parts.err"; } > "$GATE/none.txt"
-            fail=1; section "tests: none found" "$GATE/none.txt"
-          fi
-          for f in "${suites[@]}"; do
-            t="${f#tests/}"; t="${t%_test.py}"
-            [[ " ${NOT_IN_CI:-} " == *" $t "* ]] || check "tests-$t" "tests: $f failed"
-          done
-          if [[ -s "$GATE/skipped" ]]; then
-            { printf '### skipped\n\n'; sort -u "$GATE/skipped" | sed 's/^/- /'; echo; } >> "$report"
-          fi
-          # For sizing the runner, which runs this job beside its others.
-          peak="$(cat "$GATE/anon.peak" 2>/dev/null)"
-          if [[ "$peak" =~ ^[0-9]+$ ]]; then peak="$(( peak / 1048576 )) MiB"; else peak=unknown; fi
-          kills="$(awk '$1 == "oom_kill" { print $2 }' /sys/fs/cgroup/memory.events 2>/dev/null)"
-          echo "memory in the tests: ${peak} anonymous at peak, sampled each second;" \
-               "${kills:-unknown} OOM kills; limit $(cat /sys/fs/cgroup/memory.max 2>/dev/null || echo unknown)"
-          echo "===== QUALITY REPORT BEGIN ====="
-          if (( fail )); then echo "Result: FAIL"; else echo "Result: PASS"; fi
-          echo
-          cat "$report"
-          echo "===== QUALITY REPORT END ====="
-          exit "$fail"
+        run: ci/verdict.sh service
 
   # The service parts again, on GitHub's arm64 runner, so a change that breaks
   # the arm64 image fails on its pull request, before a release tag builds
@@ -1097,28 +417,10 @@ jobs:
       # The service job's checkout, by YAML alias.
       - *checkout
 
-      # The -vnc variant's install, the Dockerfile's two runs of install.sh in
-      # order. --vnc on adds to the plain install and needs its camoufox user,
-      # wheels and browser. install.sh is the change's code, run as root: the
-      # job's tokens are scrubbed, all but one. Its `camoufox fetch` asks
-      # GitHub's API where the browser is, and GitHub-hosted runners share
-      # addresses, so an anonymous request often meets the API's rate limit.
-      # Camoufox reads GITHUB_TOKEN, so install.sh gets the job token, which can
-      # only read this public repository and expires with the job. The Forgejo
-      # copy needs none.
       - name: Install
         env:
           FETCH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          echo 1 > "$GATE/install.rc"
-          rc=0
-          env -u ACTIONS_RUNTIME_TOKEN -u ACTIONS_ID_TOKEN_REQUEST_TOKEN -u GITHUB_TOKEN -u GITEA_TOKEN -u FORGEJO_TOKEN \
-              -u FETCH_TOKEN GITHUB_TOKEN="$FETCH_TOKEN" \
-            sh -c 'sh service/install.sh service/requirements.txt && sh service/install.sh --vnc on service/requirements.txt' \
-            > "$GATE/install.txt" 2>&1 || rc=$?
-          tail -n 30 "$GATE/install.txt"
-          (( rc == 0 )) && echo 0 > "$GATE/install.rc"
-          exit 0
+        run: ci/service-install.sh --vnc
 
       # From here on, nothing resolves but the fixture names: the service
       # job's seal, by YAML alias.
@@ -1126,63 +428,8 @@ jobs:
 
       # As the image runs it: user camoufox, the code from the checkout.
       - name: Tests
-        run: |
-          echo 2 > "$GATE/tests-vnc.rc"
-          why=""
-          [[ -e tests/vnc_test.py ]] || why="the commit has no tests/vnc_test.py"
-          [[ "$(cat "$GATE/install.rc")" == 0 ]] || why="service/install.sh failed"
-          [[ "$(cat "$GATE/seal.rc")" == 0 ]] || why="the network is not sealed, and the tests never run with it open"
-          if [[ -n "$why" ]]; then echo "not run: $why" | tee "$GATE/tests-vnc.txt"; exit 0; fi
-          # For sizing the runner, as in the service job.
-          ( peak=0
-            while sleep 1; do
-              a="$(awk '$1 == "anon" { print $2 }' /sys/fs/cgroup/memory.stat 2>/dev/null)" || a=""
-              if [[ "$a" =~ ^[0-9]+$ ]] && (( a > peak )); then peak=$a; echo "$peak" > "$GATE/anon.peak"; fi
-            done ) > /dev/null 2>&1 &
-          sampler=$!
-          trap 'kill "$sampler" 2>/dev/null' EXIT
-          rc=0
-          runuser -u camoufox -- env -u ACTIONS_RUNTIME_TOKEN -u ACTIONS_ID_TOKEN_REQUEST_TOKEN -u GITHUB_TOKEN -u GITEA_TOKEN -u FORGEJO_TOKEN \
-            HOME=/home/camoufox SERVICE_FILE="$PWD/service/service.py" \
-            timeout --verbose -k 30 600 python -I tests/vnc_test.py > "$GATE/tests-vnc.txt" 2>&1 || rc=$?
-          if (( rc != 0 )); then
-            if grep -qE '^(all [0-9]+ passed|[0-9]+ of [0-9]+ failed)$' "$GATE/tests-vnc.txt"; then rc=1; else rc=2; fi
-          fi
-          echo "$rc" > "$GATE/tests-vnc.rc"
-          tail -n 60 "$GATE/tests-vnc.txt"
-          exit 0
+        run: ci/vnc-tests.sh
 
       - name: Verdict
         if: ${{ !cancelled() }}
-        run: |
-          set +e -uo pipefail
-          fail=0
-          report="$GATE/report.md"
-          : > "$report"
-          section() {
-            printf '### %s\n\n```\n' "$1" >> "$report"
-            if [[ -s "$2" ]]; then head -n 150 "$2" >> "$report"
-            else echo "(no output here: the step stopped first or never ran; its log has the rest)" >> "$report"; fi
-            printf '```\n\n' >> "$report"
-          }
-          check() {
-            case "$(cat "$GATE/$1.rc" 2>/dev/null)" in
-              0) ;;
-              1) fail=1; section "$2" "$GATE/$1.txt" ;;
-              *) fail=1; section "$1: did not run to the end, so this is not a verdict on the code" "$GATE/$1.txt" ;;
-            esac
-          }
-          check install   "install: service/install.sh, then --vnc on, failed on the image's base"
-          check seal      "seal"
-          check tests-vnc "tests: tests/vnc_test.py failed"
-          peak="$(cat "$GATE/anon.peak" 2>/dev/null)"
-          if [[ "$peak" =~ ^[0-9]+$ ]]; then peak="$(( peak / 1048576 )) MiB"; else peak=unknown; fi
-          kills="$(awk '$1 == "oom_kill" { print $2 }' /sys/fs/cgroup/memory.events 2>/dev/null)"
-          echo "memory in the tests: ${peak} anonymous at peak, sampled each second;" \
-               "${kills:-unknown} OOM kills; limit $(cat /sys/fs/cgroup/memory.max 2>/dev/null || echo unknown)"
-          echo "===== QUALITY REPORT BEGIN ====="
-          if (( fail )); then echo "Result: FAIL"; else echo "Result: PASS"; fi
-          echo
-          cat "$report"
-          echo "===== QUALITY REPORT END ====="
-          exit "$fail"
+        run: ci/verdict.sh vnc

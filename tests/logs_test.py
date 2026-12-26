@@ -13,7 +13,6 @@ one runs is caught, at DEBUG. tests/harness.py says how the tests are kept off
 real sites, and tests/run.sh runs this file.
 """
 
-import hashlib
 import json
 import logging
 import os
@@ -22,11 +21,7 @@ from urllib.parse import quote
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import harness
-from harness import expect
-
-
-def sha(text):
-    return hashlib.sha256(text.encode()).hexdigest()
+from harness import expect, sha
 
 
 harness.load_service(
@@ -103,29 +98,10 @@ class Quoting:
         Page.goto = real_goto  # type: ignore[method-assign]
 
 
-class Lines(logging.Handler):
+class Lines(harness.Said):
     """Every line the service logs while a with block runs, at any level."""
 
-    def __init__(self):
-        super().__init__()
-        self.lines = []
-
-    def emit(self, record):
-        self.lines.append(record.getMessage())
-
-    def __enter__(self):
-        log = harness.service_log()
-        self.was = log.level, log.propagate
-        log.addHandler(self)
-        log.setLevel(logging.DEBUG)
-        log.propagate = False
-        return self
-
-    def __exit__(self, *exc):
-        log = harness.service_log()
-        log.removeHandler(self)
-        log.setLevel(self.was[0])
-        log.propagate = self.was[1]
+    LEVEL = logging.DEBUG
 
     def clean(self, what, host="site.test", begins=None):
         """No line holds the userinfo, and one names host. begins is how the line
@@ -195,7 +171,7 @@ async def t_bare(http, fx):
     for text in (
         "Page.goto: NS_ERROR_NET_RESET",
         "http://site.test/@user/post?to=a@b.test",
-        "site.test, at 127.0.0.1, is a private, denied or non-routable address",
+        "site.test is a private, denied or non-routable address",
         "outcome site=site.test result=error wall=- status=- via=api caller=10.0.0.5/mcp ms=12",
         "mail a@b.test at 10:30: done",
         "",

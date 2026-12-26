@@ -116,13 +116,17 @@ TOOLS = [
             "load from the shared address, as a scrape is: one map spends up to the service's "
             "MAP_MAX_LOADS (6 by default) on robots.txt and sitemaps, plus the start page when they "
             "give no URLs, and the reply says how "
-            "many it spent. search puts URLs containing its words first. Internal and private "
+            "many it spent. search puts URLs that contain it first. Internal and private "
             "addresses are refused."
         ),
         "params": [
             P("url", "string", "The site.", required=True),
             P("limit", "integer", "Most URLs to return.", default=200, lo=1, hi=100_000),
-            P("search", "string", "Words to look for in the URLs; matching URLs come first."),
+            P(
+                "search",
+                "string",
+                "A piece of text to look for in the URLs, matched whole, such as one word.",
+            ),
         ],
     },
     {
@@ -343,16 +347,15 @@ TOOLS = [
         "run": run_browser_close,
         "description": (
             "End this conversation's browser session. force is for a session this conversation "
-            "opened and lost track of, when browser_open got no answer: it ends that session "
-            "while it is the only one open on this client's token. A session another "
-            "conversation opened is never ended here; it closes itself when idle (5 minutes by "
-            "default)."
+            "opened and lost track of, when browser_open got no answer: it ends that session. A "
+            "session another conversation opened is never ended here; it closes itself when idle "
+            "(5 minutes by default)."
         ),
         "params": [
             P(
                 "force",
                 "boolean",
-                "End the session this conversation lost track of, while it is the token's only one.",
+                "End the session this conversation lost track of when browser_open got no answer.",
                 default=False,
             )
         ],

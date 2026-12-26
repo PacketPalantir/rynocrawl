@@ -18,10 +18,10 @@ from camoufox.fingerprints import generate_fingerprint, load_presets
 from camoufox.multiversion import get_active_path
 from camoufox.pkgman import INSTALL_DIR
 from camoufox.utils import resolve_verstr
-from playwright.async_api import Playwright
 
 from . import probe
 from .base import DATA_DIR, flag, log, log_line, whole, write_json
+from .playwright_private import driver_end, driver_pid, playwright_of, report_closed
 
 if TYPE_CHECKING:
     from .session import Session
@@ -165,10 +165,20 @@ LAUNCH = {
         # of the document itself. A sitemap at the protocol's limit of 50,000 URLs
         # took 1.65 GB of a tab with the tree and 365 MB without it. A document of
         # 630,000 small elements, 6 MB, crashed a tab in a 3 GB container. The
-        # service reads an XML body from the response and never from the tree, so
-        # its output is the same. A page can see the pref is off, by framing an
+        # API reads an XML body from the response, so its output is the same. A
+        # session's snapshot reads the tree. A page can see the pref is off, by framing an
         # XML document of its own and reading its height, as it can see WebGL is.
         "layout.xml.prettyprint": False,
+        # By default Firefox fails a navigation whose response is an error status with an
+        # empty body (NS_ERROR_NET_EMPTY_RESPONSE), and the status is lost: an empty 429
+        # would be reported as a 502 and start no cooldown. With this pref it loads blank.
+        "browser.http.blank_page_with_error_response.enabled": True,
+        # Before a form on an https page is sent to an http address, Firefox asks the user in
+        # a dialog that Playwright does not report. Until it is answered the page answers
+        # nothing: an agent's actions time out, and the sweep before a person's click fails,
+        # which drops the click that would answer it. Session.on_route refuses such a
+        # form instead.
+        "security.warn_submit_secure_to_insecure": False,
         **UNASKED,
     },
 }
@@ -310,8 +320,8 @@ def launch_options():
 # What a headed Firefox shows a page that the headless one does not, with WebGL
 # off in both (LAUNCH): five system colours, which a headed one takes from GTK.
 # These are the headless browser's, so a site reads one machine before, during
-# and after a VNC handoff (tests/spike/h0_spike.py measured both, and
-# tests/vnc_test.py holds them equal). What is left is one pixel of outerHeight.
+# and after a VNC handoff (tests/vnc_test.py holds them equal). What is left is one pixel of outerHeight,
+# and what HEADED_WINDOWS and HEADED_ISOLATION below change.
 HEADED_COLOURS = {
     "ui.accentcolor": "#0060df",
     "ui.highlight": "#3399ff",
@@ -442,25 +452,10 @@ def family(roots):
     return found[::-1]
 
 
-def driver_pid(manager):
-    """The pid of Playwright's driver, which a manager started, or None.
-
-    Neither camoufox nor Playwright's API names it. It is the transport's
-    subprocess, which is not part of Playwright's API, so a release may move it."""
-    try:
-        return manager._connection._transport._proc.pid
-    except AttributeError:
-        return None
-
-
 def driver_ended(manager):
-    """Whether Playwright's driver under manager ended without being asked to, as read
-    from its pipe. The future it settles is not part of Playwright's API either:
-    False when a release moves it."""
-    try:
-        return manager._connection._transport.on_error_future.done()
-    except AttributeError:
-        return False
+    """Whether Playwright's driver under manager ended without being asked to."""
+    end = driver_end(manager)
+    return end is not None and end.done()
 
 
 def processes(manager):
@@ -468,7 +463,7 @@ def processes(manager):
     Playwright's driver, the browser under it, and the browser's own. A headed
     browser launched on the same driver is among them.
 
-    Empty when the manager has no driver yet, or its place has moved."""
+    Empty when the manager has no driver yet."""
     driver = driver_pid(manager)
     return family([driver]) if driver is not None else []
 
@@ -476,9 +471,9 @@ def processes(manager):
 def kill(manager):
     """Kill the browser a manager launched, and its driver. Returns how many processes."""
     pids = processes(manager)
-    with contextlib.suppress(AttributeError):
-        # The driver's end is an error on a future of Playwright's that nothing waits for.
-        manager._connection._transport.on_error_future.add_done_callback(taken)
+    ended = driver_end(manager)
+    if ended is not None:  # its error is one that nothing waits for
+        ended.add_done_callback(taken)
     for pid in pids:
         with contextlib.suppress(OSError):  # it ended meanwhile
             os.kill(pid, signal.SIGKILL)
@@ -524,11 +519,12 @@ class BrowserHolder:
     after a relaunch. Only a synthetic identity is drawn again. options holds
     the last launch's options, for a VNC handoff's headed browser.
 
-    The age check runs when a load starts (begin), when one ends (end) and when
-    a session closes (session_closed), and relaunches only while no load and no
-    session has a page open. With RELAUNCH_STUCK on, a browser whose loads all
-    time out is checked (load_timed_out), and relaunched the same way if it is
-    the browser that does not load.
+    The age check runs when a load starts (begin) or ends (end), when a session
+    closes (session_closed), and when the browser is asked for (ensure), as GET /
+    does. It relaunches only while no load and no session has a page open. With
+    RELAUNCH_STUCK on, a browser whose loads all time out is checked
+    (load_timed_out), and relaunched the same way if it is the browser that does
+    not load.
 
     A relaunch is a task of its own, so a caller that stops waiting for it,
     its request out of time or its client gone, leaves it running for the next
@@ -548,11 +544,14 @@ class BrowserHolder:
         self.starting: asyncio.Task | None = None  # the relaunch under way
         self.lock = asyncio.Lock()
         self.options: dict | None = None  # the last launch's: see headed_options()
+        # Sessions removed from `sessions` whose contexts are still open. A relaunch would
+        # destroy the context while its account is saved or its VNC view is moved back.
+        self.leaving: set[str] = set()
 
     def stale(self):
         """Whether the browser is due a relaunch and nothing has a page open in it."""
         aged = RECYCLE_AFTER > 0 and self.served >= RECYCLE_AFTER
-        return (self.spoiled or aged) and self.active == 0 and not sessions
+        return (self.spoiled or aged) and self.active == 0 and not sessions and not self.leaving
 
     def load_timed_out(self, site, seconds):
         """A load of site ran out of time after that many seconds. The one that makes
@@ -639,8 +638,7 @@ class BrowserHolder:
         Playwright marks a browser disconnected when its driver says the browser
         has closed. A driver that is killed, by the OOM killer say, says nothing,
         and the browser goes on reporting itself connected while every call to
-        it fails at once. The driver's end settles a future of Playwright's, which
-        is not part of its API, so a release may move it."""
+        it fails at once."""
 
         def ended(future):
             taken(future)
@@ -648,11 +646,11 @@ class BrowserHolder:
                 log.warning(
                     "Playwright's driver ended, and the browser with it; the next load relaunches both"
                 )
-                with contextlib.suppress(AttributeError):
-                    browser._impl_obj._on_close()
+                report_closed(browser)
 
-        with contextlib.suppress(AttributeError):
-            manager._connection._transport.on_error_future.add_done_callback(ended)
+        end = driver_end(manager)
+        if end is not None:
+            end.add_done_callback(ended)
 
     async def ensure(self):
         async with self.lock:
@@ -682,9 +680,14 @@ class BrowserHolder:
         session is not counted as an open load: stale() reads the list of sessions."""
         self.served += 1
 
-    def session_closed(self):
-        """A session has closed. Relaunches an aged browser, in the background, if no
+    def session_leaving(self, sid):
+        """Session sid is off the list, and uses the browser until session_closed(sid)."""
+        self.leaving.add(sid)
+
+    def session_closed(self, sid):
+        """Session sid has closed. Relaunches an aged browser, in the background, if no
         other session is open and no load is."""
+        self.leaving.discard(sid)
         self._retire()
 
     def _retire(self):
@@ -724,6 +727,63 @@ pages = asyncio.Semaphore(MAX_PAGES)
 sessions: dict[str, "Session"] = {}  # session id -> the open Session; a caller may hold several
 
 
+# -- contexts -----------------------------------------------------------------------------
+
+
+# Seconds a context has to close.
+DISCARD_S = 10
+
+
+# Contexts being closed that nobody holds, each a task of its own, held until done.
+discarding: set[asyncio.Task] = set()
+
+
+async def discard(context):
+    """Close a context nobody holds. One whose browser died is already gone."""
+    with contextlib.suppress(Exception):
+        await asyncio.wait_for(context.close(), DISCARD_S)
+
+
+def dropped(context):
+    """Close a context nobody holds, in a task of its own: the caller may be stopped, or
+    may not wait on a browser that does not answer."""
+    task = asyncio.ensure_future(discard(context))
+    discarding.add(task)
+    task.add_done_callback(discarding.discard)
+
+
+def unwanted(making):
+    """Done callback for new_context(): close the context its cancelled caller never received."""
+    if making.cancelled() or making.exception() is not None:
+        return
+    dropped(making.result())
+
+
+async def make_context(browser, **options):
+    """browser.new_context(). Cancelling the caller does not cancel the browser's work, so a
+    cancelled caller's context is closed when it arrives. Otherwise it would stay open, with
+    its cookies, until the browser is relaunched."""
+    making = asyncio.ensure_future(browser.new_context(**options))
+    try:
+        return await asyncio.shield(making)
+    except asyncio.CancelledError:
+        making.add_done_callback(unwanted)
+        raise
+
+
+def kept_state(path):
+    """The storage state in the file at path, or None if there is no file. A blocked load
+    deletes its site's jar, so a path that existed a moment ago can fail in Playwright.
+
+    Any other error fails the session's open. An account opened without its cookies would
+    overwrite them when it closes. Blocks on disk I/O."""
+    try:
+        with open(path, encoding="utf-8") as f:
+            return json.load(f)
+    except FileNotFoundError:
+        return None
+
+
 # -- the headed browser of a VNC handoff ----------------------------------------------
 
 
@@ -751,7 +811,8 @@ class Headed:
 
     It lives while the holder's driver does: a relaunch of the headless browser
     stops the driver and this browser with it. The holder relaunches an aged
-    browser only while no session is open, and a VNC handoff's session is."""
+    browser only while no session is open or closing, and a VNC handoff's session
+    is one of the two."""
 
     def __init__(self, browser, roots):
         self.browser = browser
@@ -791,12 +852,9 @@ async def launch_headed(display, guard_port, xauthority=None):
         def started():
             return [pid for pid, parent in parents().items() if parent == driver and pid not in before]
 
-        # The Playwright the headless browser was launched on. camoufox's manager
-        # keeps no name for it, and a browser's type does.
-        playwright = Playwright(headless.browser_type._impl_obj._playwright)
         try:
             browser = await asyncio.wait_for(
-                AsyncNewBrowser(playwright, **headed_options(display, guard_port, xauthority)),
+                AsyncNewBrowser(playwright_of(headless), **headed_options(display, guard_port, xauthority)),
                 HEADED_LAUNCH_S,
             )
         except BaseException:

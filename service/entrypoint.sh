@@ -12,11 +12,13 @@
 # NET_ADMIN (to load the rules) and SETUID, SETGID and SETPCAP (to drop).
 # rynocrawl/egress.py says what the rules are.
 #
-# Each step that fails stops the container, naming the step. Nothing runs
-# without the rules unless EGRESS_RULES=off says so.
+# Each step that fails stops the container, naming the step. The command runs
+# without the rules only with EGRESS_RULES=off, or with --drop-only, which does not
+# check that they are loaded.
 #
 # --print-rules prints the rules the settings give, for `nft -c -f`, and loads
-# nothing. It needs no root and no network, and prints nothing else.
+# nothing. It needs no root, and prints nothing else. It resolves the hosts of
+# SEARXNG_URL and EXTRACT_URL, so it needs DNS when one is a name.
 #
 # --drop-only skips the rules and only drops. It is for a command started
 # inside a running container, where the rules are already loaded: the image's

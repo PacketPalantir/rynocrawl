@@ -64,7 +64,8 @@ def file_token(path):
         why = getattr(e, "strerror", None) or type(e).__name__
         raise ToolError(
             f"Could not read the browser session token from the file --token-file names ({why}). "
-            "Tell the user; it is written there when the token is made."
+            "Tell the user: it is written there when the token is made. If `connect` has saved "
+            "another service since this client started, restart the client."
         ) from None
     if not TOKEN_RE.fullmatch(token):
         raise ToolError(f"{path} does not hold a session token (64 hex characters). Tell the user.")

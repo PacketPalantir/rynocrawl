@@ -24,7 +24,7 @@ from typing import Any
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import harness
-from harness import Fixture, expect, site
+from harness import Fixture, alive, expect, site
 
 TOKEN = "recovery-token"
 
@@ -46,7 +46,7 @@ harness.load_service(
     }
 )
 
-from rynocrawl import api, browser, probe, session_port
+from rynocrawl import api, browser, playwright_private, probe, session_port
 
 from aiohttp import web
 
@@ -104,20 +104,11 @@ async def session_call(http, name, body):
         return r.status, await r.json(content_type=None)
 
 
-def alive(pid):
-    """Whether a process is running: there, and no zombie waiting to be reaped."""
-    try:
-        with open("/proc/%d/stat" % pid, encoding="ascii") as f:
-            return f.read().rsplit(")", 1)[1].split()[0] != "Z"
-    except OSError:
-        return False
-
-
 async def kill(driver_too):
     """SIGKILL the browser's processes, and with driver_too Playwright's driver as well, as
     the bench does. Returns once every one has ended."""
     manager = holder.manager
-    driver = browser.driver_pid(manager)
+    driver = playwright_private.driver_pid(manager)
     expect(driver is not None, "the service has no Playwright driver")
     pids = [pid for pid in browser.processes(manager) if driver_too or pid != driver]
     expect(len(pids) >= 2, "the browser has too few processes to kill: %s" % pids)
@@ -185,7 +176,10 @@ async def t_driver_killed(http, fx):
     # a load that begins before that read fails. kill() can return before it.
     expect(len(failed) <= 1, "%d scrapes failed after the driver had ended: %s" % (len(failed), failed[:3]))
     expect(holder.browser is not old, "the browser of the killed driver is still the holder's")
-    expect(browser.driver_pid(holder.manager) not in killed, "the holder's driver is the one that was killed")
+    expect(
+        playwright_private.driver_pid(holder.manager) not in killed,
+        "the holder's driver is the one that was killed",
+    )
 
 
 def dead_actions():
@@ -389,7 +383,11 @@ async def t_check(http, fx):
     hits = COUNT[0]
     expect(await probe.loads(holder.browser, browser.PROBE_S), "a browser that works failed the check")
     expect(COUNT[0] == hits, "the check reached the site")
-    pids = [pid for pid in browser.processes(holder.manager) if pid != browser.driver_pid(holder.manager)]
+    pids = [
+        pid
+        for pid in browser.processes(holder.manager)
+        if pid != playwright_private.driver_pid(holder.manager)
+    ]
     for pid in pids:
         os.kill(pid, signal.SIGSTOP)
     try:

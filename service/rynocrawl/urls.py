@@ -157,14 +157,14 @@ def address4(labels):
     numbers = []
     for label in labels:
         try:
+            if not NUMBER.fullmatch(label):  # int() also takes a sign and underscores
+                return None
             if label.startswith("0x"):
                 numbers.append(int(label[2:] or "0", 16))
             elif label.startswith("0") and len(label) > 1:
                 numbers.append(int(label, 8))
-            elif label.isascii() and label.isdigit():
-                numbers.append(int(label))
             else:
-                return None
+                numbers.append(int(label))
         except ValueError:
             return None
     last = numbers.pop()

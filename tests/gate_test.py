@@ -10,7 +10,6 @@ import ast
 import asyncio
 import base64
 import contextlib
-import hashlib
 import importlib
 import json
 import logging
@@ -55,7 +54,7 @@ if __name__ == "__main__" and sys.argv[1:2] == ["--stall"]:
 
 sys.path.insert(0, HERE)
 import harness
-from harness import Fixture, expect, site
+from harness import Fixture, expect, sha, site
 
 harness.load_service(
     {
@@ -314,10 +313,6 @@ WRONG_KEY = "rk-" + "77" * 20
 # A body the schema refuses: a 400 with details means the gate let the request in.
 BOGUS = {"url": "http://site.test/article", "bogus": 1}
 BIG = b"x" * (2 * 1024 * 1024)  # past client_max_size: a 413 would mean the body was read
-
-
-def sha(key):
-    return hashlib.sha256(key.encode()).hexdigest()
 
 
 # Everything that must never reach a log line: each key, its hash in either case, and

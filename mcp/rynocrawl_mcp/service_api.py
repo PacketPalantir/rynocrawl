@@ -12,18 +12,17 @@ import urllib.request
 from dataclasses import dataclass, field
 
 from .errors import NoAnswer, ToolError
-from .pinning import OPENER, PinMismatch
-from .settings import ALLOW, API, API_KEY_FILE, API_KEY_MAX, API_KEY_RE, LOG, PATHS
+from .pinning import OPENER, PinMismatch, session_opener
+from .settings import ALLOW, API, API_KEY_FILE, API_KEY_MAX, API_KEY_RE, LOG, PATHS, SESSION_API
 from .state import PROFILE
+from .tokens import session_token
 
 
-# The service's /v2 limits, as GET / reports them (its api_limits()): a load's turn,
-# loadS and shotS, which run_scrape() adds to twice a scrape's timeout and its
-# waitFor, a whole crawl and a whole map, in seconds, and the most URLs a map
-# returns. Read when the client starts, with the
+# The service's /v2 limits, as GET / reports them (its api_limits()): a whole crawl
+# and a whole map, in seconds, and the most URLs a map returns. Read when the client starts, with the
 # search flag below, or else by the first call that needs them; until a read
 # succeeds, the service's defaults.
-API_LIMITS = {"queueS": 60, "loadS": 123, "shotS": 20, "crawlS": 300, "mapS": 100, "mapUrls": 5000}
+API_LIMITS = {"crawlS": 300, "mapS": 100, "mapUrls": 5000}
 _api_limits: dict[str, float] = {}
 # Seconds a call waits past the service's own bound, for the reply to be made and sent.
 MARGIN_S = 30
@@ -39,7 +38,7 @@ START_READ_S = 10
 def read_root(timeout):
     """GET / on the API: its body when it answers 200, else {}. Keeps the limits it reports.
     A service that cannot be reached raises the ToolError a call would have."""
-    status, data = api("GET", "/", None, timeout)
+    status, data = api("GET", "/", None, timeout, Port(API) if API else v2_port())
     if status != 200:
         return {}
     got = data.get("limits")
@@ -126,7 +125,10 @@ def api_key():
 
 
 def v2_port():
-    """Where a /v2 call goes: the API, with its key in Authorization when one is set."""
+    """Where a /v2 call goes: the API, with its key in Authorization when one is set. With no
+    RYNOCRAWL_API_URL, the session port, which answers /v2 for a token API_CALLERS names."""
+    if not API:
+        return Port(SESSION_API, {"Authorization": f"Bearer {session_token()}"}, session_opener())
     key = api_key()
     return Port(API, {"Authorization": f"Bearer {key}"} if key else {})
 
@@ -293,10 +295,18 @@ def gate_refusal(status, data, setting):
 
 
 def key_refusal(status, data):
-    """The words for the /v2 API's 401, or None for any other answer."""
+    """The words for a /v2 call refused for its key or token, or None for any other answer."""
+    if status == 403 and data.get("code") == "API_REFUSED":
+        return (
+            f"rynocrawl refused the request (HTTP 403 API_REFUSED): {data.get('error')}. The site is "
+            "fine, and every request will be refused the same way until the service's API_CALLERS "
+            "names this client's token. Do not retry; tell the user."
+        )
     if status != 401:
         return None
-    if API_KEY_FILE:
+    if not API:
+        why = "the service does not know this client's session token. Its SESSION_CALLERS holds the hash"
+    elif API_KEY_FILE:
         why = (
             f"the service does not take the key in {os.path.expanduser(API_KEY_FILE)}. Either the "
             "key in that file or the service's API_KEYS changed"

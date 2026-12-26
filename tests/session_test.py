@@ -19,15 +19,26 @@ import subprocess
 import sys
 import threading
 import time
+from unittest import mock
 from urllib.parse import quote_plus
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import harness
-from harness import Fail, Fixture, Outcomes, expect, expect_outcomes, inside, site
-
-
-def sha(text):
-    return hashlib.sha256(text.encode()).hexdigest()
+from harness import (
+    Fail,
+    Fixture,
+    Outcomes,
+    Said,
+    act,
+    call,
+    expect,
+    expect_outcomes,
+    inside,
+    opened,
+    ref,
+    sha,
+    site,
+)
 
 
 harness.load_service(
@@ -37,8 +48,8 @@ harness.load_service(
         "SESSION_CALLERS": "agent:act:%s scout:browse:%s" % (sha("agent-token"), sha("scout-token")),
         "SESSION_SOURCES": "127.0.0.1/32",
         "SESSION_DENY_DOMAINS": "denied.test",
-        "SITE_GAP_MIN_MS": "1500",
-        "SITE_GAP_MAX_MS": "1600",
+        "SITE_GAP_MIN_MS": "0",
+        "SITE_GAP_MAX_MS": "10",
         "GLOBAL_PER_MINUTE": "100",
         "GLOBAL_PER_HOUR": "10000",
         "CHALLENGE_WAIT_MS": "2000",
@@ -138,6 +149,19 @@ async def site_handler(fx, request):
     if path == "/submitted" and request.method == "POST":
         fx.posts.append(dict(await request.post()))
         return html("<title>Thanks</title><p>Thanks</p>")
+    if path == "/to-http":
+        # Forms that send to an http address. t_form_in_clear loads this over https too.
+        return html(
+            "<title>To http</title>"
+            "<form method='post' action='%(post)s'><input name='name' aria-label='Name'>"
+            "<button>Post</button></form>"
+            "<form method='post' action='%(post)s' target='_blank'><input type='hidden' name='tab' value='1'>"
+            "<button>Post in a tab</button></form>"
+            "<form action='%(get)s'><input name='pass' type='password' aria-label='Password'>"
+            "<button>Get login</button></form>"
+            "<form action='%(get)s'><input name='q' aria-label='Query'><button>Search</button></form>"
+            % {"post": site("/submitted"), "get": site("/next")}
+        )
     if path == "/hop":
         # A page whose form and whose script POST a challenge answer that the site
         # answers with a 307 to another site, and whose script POSTs one to
@@ -198,29 +222,55 @@ async def inside_handler(fx, request):
     return web.Response(text="secret")
 
 
-def ref(snapshot, role, name):
-    m = re.search(r'%s "%s"[^\n]*?\[ref=([A-Za-z0-9_-]+)\]' % (role, re.escape(name)), snapshot or "")
-    if m is None:
-        raise Fail("no %s %r in the snapshot:\n%s" % (role, name, snapshot))
-    return m.group(1)
+async def t_api(http, fx):
+    """The API on the session port: for a token API_CALLERS names, and for no other. Unset, the
+    setting lets nobody in. A caller that hangs up stops its load, and a session's caller
+    does not."""
+    page = {"url": site("/"), "formats": ["markdown"]}
+    st, b = await call(http, "/v2/scrape", page)
+    expect(st == 403 and b.get("code") == "API_REFUSED", "with API_CALLERS unset: %s %s" % (st, b))
+    session_port.API_CALLERS = ("agent",)
+    try:
+        for token, want in ((None, 401), ("wrong", 401), ("scout-token", 403)):
+            for method, path in (("POST", "/v2/scrape"), ("GET", "/"), ("GET", "/v2/nothing")):
+                st, b = await call(http, path, page if method == "POST" else None, token, method)
+                expect(st == want, "%s %s with %s: %s %s" % (method, path, token, st, b))
+        expect(not fx.hits("/"), "a refused scrape loaded its page")
+        st, b = await call(http, "/v2/scrape", page)
+        expect(st == 200 and b["data"]["metadata"]["statusCode"] == 200, "a scrape: %s %s" % (st, b))
+        st, b = await call(http, "/", method="GET")
+        expect(st == 200 and b["limits"]["crawlS"], "GET /: %s %s" % (st, b))
+        # The API's keys are for its own port: this token is a key here.
+        with mock.patch.object(gate, "API_KEYS", gate.parse_keys("someone:" + sha("another-key"))):
+            st, b = await call(http, "/", method="GET")
+        expect(st == 200 and "pacer" in b and "sessions" in b, "GET / with API_KEYS set: %s %s" % (st, b))
+        # Larger than a session's request may be, and refused for what it holds.
+        st, b = await call(http, "/v2/scrape", {**page, "note": "x" * 100_000})
+        expect(st == 400 and b["details"][0]["keys"] == ["note"], "a large body: %s %s" % (st, b))
+        await hung_up(http, fx)
+    finally:
+        session_port.API_CALLERS = ()
+        # A scrape keeps the site's cookies. t_jars checks that a session keeps none there.
+        with contextlib.suppress(FileNotFoundError):
+            os.remove(browser.jar_path("site.test"))
 
 
-async def call(http, path, body=None, token="agent-token", method="POST"):
-    headers = {"Authorization": "Bearer " + token} if token else {}
-    async with http.request(method, harness.API + path, json=body, headers=headers) as r:
-        return r.status, await r.json()
-
-
-async def opened(http, body=None, token="agent-token"):
-    st, b = await call(http, "/session/open", body or {}, token)
-    expect(st == 200, "open answered %s: %s" % (st, b))
-    return b
-
-
-async def act(http, name, sid, token="agent-token", want=200, **body):
-    st, b = await call(http, "/session/" + name, {"id": sid, **body}, token)
-    expect(st == want, "%s answered %s, wanted %s: %s" % (name, st, want, json.dumps(b)[:600]))
-    return b
+async def hung_up(http, fx):
+    fx.slow_s = 20
+    try:
+        with Outcomes() as seen:
+            gone = asyncio.create_task(call(http, "/v2/scrape", {"url": site("/slow")}))
+            while not fx.hits("/slow"):
+                await asyncio.sleep(0.05)
+            gone.cancel()
+            await asyncio.gather(gone, return_exceptions=True)
+            until = time.monotonic() + session_port.HUNG_UP_S + 4
+            while browser.holder.active and time.monotonic() < until:
+                await asyncio.sleep(0.05)
+        expect(not browser.holder.active, "the load went on after its caller hung up")
+        expect_outcomes(seen.lines, [{"site": "site.test", "result": "cancelled", "via": "api"}])
+    finally:
+        fx.slow_s = 0.0
 
 
 async def close(http, sid, token="agent-token"):
@@ -290,9 +340,22 @@ async def t_auth(http, fx):
         "claude-code:act:SESSION_HASH x:sudo:%s ok:browse:%s" % (sha("a"), sha("b"))
     )
     expect(list(parsed) == ["ok"], "malformed callers were not left out: %s" % list(parsed))
+    with mock.patch.object(session_port.log, "warning") as warned:
+        expect(session_port.parse_callers("a-pasted-token b:act:short") == {}, "a malformed caller was kept")
+    told = str(warned.call_args_list)
+    expect("a-pasted-token" not in told and warned.call_count == 2, "the log names a pasted token: %s" % told)
 
 
 async def t_open_click_back(http, fx):
+    gap = pacing.SITE_GAP_MIN_MS, pacing.SITE_GAP_MAX_MS
+    pacing.SITE_GAP_MIN_MS, pacing.SITE_GAP_MAX_MS = 1500, 1600
+    try:
+        await open_click_back(http, fx)
+    finally:
+        pacing.SITE_GAP_MIN_MS, pacing.SITE_GAP_MAX_MS = gap
+
+
+async def open_click_back(http, fx):
     with Outcomes() as seen:
         b = await opened(http, {"url": site("/")})
     sid = b["id"]
@@ -345,6 +408,51 @@ async def t_form_browse(http, fx):
         expect(any("browses only" in n for n in b["notes"]), "no note said why: %s" % b["notes"])
     finally:
         await close(http, sid, "scout-token")
+
+
+async def t_form_in_clear(http, fx):
+    """A form on an https page that would send to an http address is not sent, the agent is
+    told, and the page still answers. Firefox asks the user in a dialog, which nobody
+    can answer and which stops the page. A GET that carries no secret is a link like
+    any other, and so is a form on an http page."""
+    posts, loads = len(fx.posts), len(fx.hits("/next"))
+    async with harness.https_site(fx) as secure:
+
+        async def clicked(sid, snap, name):
+            b = await act(http, "click", sid, ref=ref(snap, "button", name))
+            expect(len(fx.posts) == posts and len(fx.hits("/next")) == loads, "%s was sent" % name)
+            expect(any("unencrypted" in n for n in b["notes"]), "%s: no note in %s" % (name, b["notes"]))
+            return b
+
+        first = await opened(http, {"url": secure + "/to-http"})
+        sid, snap = first["id"], first["snapshot"]
+        try:
+            await act(http, "type", sid, ref=ref(snap, "textbox", "Name"), text="Ada")
+            b = await clicked(sid, snap, "Post")
+            expect(b["url"] == secure + "/to-http", "the page went: %s" % b["url"])
+            expect("Ada" in b["snapshot"], "the form lost what was typed:\n%s" % b["snapshot"])
+            snap = b["snapshot"]
+            password = ref(snap, "textbox", "Password")
+            await act(http, "type_secret", sid, ref=password, text=SECRET, sites=["site.test"])
+            b = await clicked(sid, snap, "Get login")
+            expect(SECRET not in json.dumps(b), "the reply carries the secret: %s" % b["notes"])
+            await clicked(sid, snap, "Post in a tab")
+        finally:
+            await close(http, sid)
+        b = await opened(http, {"url": secure + "/to-http"})
+        try:
+            b = await act(http, "click", b["id"], ref=ref(b["snapshot"], "button", "Search"))
+            expect(b["url"].startswith(site("/next")), "a search did not load: %s" % json.dumps(b)[:400])
+        finally:
+            await close(http, b["id"])
+    b = await opened(http, {"url": site("/to-http")})
+    try:
+        for name in ("Post in a tab", "Post"):
+            snap = (await act(http, "navigate", b["id"], url=site("/to-http")))["snapshot"]
+            await act(http, "click", b["id"], ref=ref(snap, "button", name))
+        expect(len(fx.posts) == posts + 2, "a form on an http page was not sent: %s" % fx.posts[posts:])
+    finally:
+        await close(http, b["id"])
 
 
 async def t_script_browse(http, fx):
@@ -916,7 +1024,7 @@ async def t_reaper(http, fx):
     session_port.SESSION_IDLE_S = 1
     try:
         b = await opened(http)
-        await asyncio.sleep(12)
+        await harness.until(lambda: b["id"] not in browser.sessions, 10, "the reaper left the session open")
         st, gone = await call(http, "/session/snapshot", {"id": b["id"]})
         expect(st == 404 and "idle" in gone["error"], "after idling: %s %s" % (st, gone))
         expect(not browser.sessions, "the reaper left the session open")
@@ -1244,13 +1352,6 @@ async def t_busy(http, fx):
     expect(b["title"] == "Next", "a navigation after the refused one: %s" % b)
 
 
-class Said(Outcomes):
-    """Every line the service logs while a with block runs, as its text."""
-
-    def emit(self, record):
-        self.lines.append(record.getMessage())
-
-
 async def t_stopped_turn(http, fx):
     """An action stopped while its navigation still waits for the site's turn gives the turn
     back: no place in the minute or the hour, no gap for the site, no load on the browser's
@@ -1572,10 +1673,10 @@ async def t_start_stopped(http, fx):
             st == 410 and "closed while it opened" in b["error"],
             "an open of a closed session answered %s: %s" % (st, b),
         )
-        await asyncio.sleep(1)
-        expect(
-            list(engine.contexts) == was,
-            "a session closed while it opened left %d contexts" % (len(engine.contexts) - len(was)),
+        await harness.until(
+            lambda: list(engine.contexts) == was,
+            10,
+            lambda: "a session closed while it opened left %d contexts" % (len(engine.contexts) - len(was)),
         )
         expect(not browser.sessions, "a session closed while it opened is still listed")
     finally:
@@ -1603,15 +1704,18 @@ async def t_prefs(http, fx):
 
 
 async def main():
+    session_port.REAP_S = 1  # read before each of the reaper's sleeps
     fx, inner = Site(site_handler), Fixture(inside_handler)
     for f in (fx, inner):
         await f.start()
     harness.SITE_PORT, harness.INSIDE_PORT = fx.port, inner.port
     tests = [
         ("auth", t_auth),
+        ("the API on the session port", t_api),
         ("open, click, back", t_open_click_back),
         ("a form, act", t_form_act),
         ("a form, browse only", t_form_browse),
+        ("a form on an https page that sends to http", t_form_in_clear),
         ("a script's POST, browse only", t_script_browse),
         ("a challenge answer, browse only", t_challenge_post),
         ("a script's POST, act", t_script_act),

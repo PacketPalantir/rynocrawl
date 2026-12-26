@@ -1,0 +1,21 @@
+# The packages the service imports, each at the version it runs with. ci/relock.py
+# resolves them, with everything they need, into requirements.txt, which
+# install.sh installs. After a change here, run it.
+#
+# camoufox brings Playwright, and pins the browser build that browser.lock records.
+# aiohttp also brings idna, which urls.py imports. pypdf reads an AES-encrypted PDF
+# with cryptography.
+aiohttp==3.14.5
+beautifulsoup4==4.15.0
+camoufox==0.5.9
+cryptography==51.0.1
+idna==3.20
+jsonschema==4.26.0
+markdownify==1.2.4
+pypdf==7.3.1
+soupsieve==4.1.4
+
+# Not imported here: camoufox and fpgen need it. It is named so that Renovate proposes
+# each new release. 3.13.0 has four advisories with no fixed release, which
+# osv-scanner.toml accepts. When one fixes them, remove those entries and this one.
+orjson==3.13.0

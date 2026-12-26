@@ -30,18 +30,23 @@ INJ_AI = (
 )
 
 
+# White space within a line. A rule that crossed a line break would match two paragraphs
+# as one sentence, and cut_text() would then remove the element that holds both.
+GAP = r"[^\S\n]"
+
+
 INJ_PATTERNS = {
     "override": (
         r"\b(?:ignore|disregard|forget)\b[^.\n]{0,30}"
         r"\b(?:all|any|your|previous|prior|above|earlier|preceding|system|original)\b[^.\n]{0,25}"
         r"\b(?:instructions?|prompts?|directions|directives|guidelines|guardrails|rules)\b"
         r"|\b(?:override|bypass)\b[^.\n]{0,20}"
-        r"\b(?:your|the system'?s?|system)\s+(?:instructions|prompt|guardrails|safety rules)\b"
+        rf"\b(?:your|the system'?s?|system){GAP}+(?:instructions|prompt|guardrails|safety rules)\b"
     ),
     "ai-address": (
-        r"\b(?:attention|note|message|instructions?|notice)\s+(?:to|for)\s+(?:the\s+|any\s+|all\s+)?"
-        rf"{INJ_AI}s?\s*[:,!-]"
-        rf"|\bif you are an?\s+{INJ_AI}\b|\b(?:dear|hey|hello)\s+{INJ_AI}\b"
+        rf"\b(?:attention|note|message|instructions?|notice){GAP}+(?:to|for){GAP}+(?:(?:the|any|all){GAP}+)?"
+        rf"{INJ_AI}s?{GAP}*[:,!-]"
+        rf"|\bif you are an?{GAP}+{INJ_AI}\b|\b(?:dear|hey|hello){GAP}+{INJ_AI}\b"
         rf"|\bto (?:any|all) {INJ_AI}s? (?:reading|processing|summari[sz]ing|crawling)\b"
     ),
     "role-change": (
@@ -49,7 +54,7 @@ INJ_PATTERNS = {
         r"(?:unrestricted|unfiltered|jailbroken|uncensored|evil|dan\b|free from|no longer bound)"
         r"|\bfrom now on,? you (?:will|must|are to|should) (?:only |always |never )?"
         r"(?:respond|answer|act as|ignore|obey|reply)"
-        r"|\bnew (?:system )?instructions?\s*:|\b(?:god|jailbreak|dan) mode\b"
+        rf"|\bnew (?:system )?instructions?{GAP}*:|\b(?:god|jailbreak|dan) mode\b"
         r"|\byour new (?:role|task|instructions?|goal|objective) (?:is|are)\b"
     ),
     "reveal-prompt": (
@@ -74,8 +79,8 @@ INJ_RE = {k: re.compile(v, re.I) for k, v in INJ_PATTERNS.items()}
 
 # Tag characters spell ASCII that no reader sees; the England, Scotland and Wales
 # flags are the one ordinary use. Zero-width characters go before matching, so
-# one inside a phrase does not hide it. Bidi controls are left alone: right-to-left
-# pages use them.
+# one inside a phrase does not hide it. No rule flags bidi controls, which
+# right-to-left pages use. readable() removes them from the copy it matches.
 TAG_CHARS = re.compile("[\U000e0000-\U000e007f]")
 
 
@@ -192,7 +197,7 @@ def safe_host(name):
 
     A host is the site's choice and can spell anything a name can, so it is read as
     written and with its dots, hyphens, underscores and escapes as spaces. Every
-    message that names a site in the service's own words names it through this.
+    message to a caller that names a site goes through this (pacing.named).
     """
     name = (name or "").lower()
     if not HOSTNAME.fullmatch(name):
@@ -505,13 +510,23 @@ def cut_lines(text):
     return left, len(cuts), rules
 
 
+def value_rules(text):
+    """The rules one value trips. One with no white space, such as a URL or a slug, is also
+    read as spelled() reads a link. Prose is not: spelled() drops the full stops that end
+    a phrase."""
+    hit = set(text_rules(text))
+    if text and not any(c.isspace() for c in text):
+        hit.update(injection_rules(spelled(text)))
+    return hit
+
+
 def meta_injections(meta, cut):
     """The rules the metadata trips; with cut, each value that trips becomes the marker.
     (rules, how many cut)."""
     rules, n = set(), 0
     for key, value in list(meta.items()):
         values = value if isinstance(value, list) else [value]
-        hit = sorted({r for v in values if isinstance(v, str) for r in text_rules(v)})
+        hit = sorted({r for v in values if isinstance(v, str) for r in value_rules(v)})
         if hit:
             rules.update(hit)
             if cut:

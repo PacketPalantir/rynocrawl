@@ -26,15 +26,10 @@
 +          # The runner owns the workspace and the job runs as the image's root,
 +          # so git would refuse the checkout as another user's.
 +          git config --global --add safe.directory "$PWD"
--              .forgejo/workflows/quality.yml) all=true ;;
-+              .github/workflows/quality.yml) all=true ;;
+-          WORKFLOW: .forgejo/workflows/quality.yml
++          WORKFLOW: .github/workflows/quality.yml
 -    runs-on: docker
 +    runs-on: ubuntu-24.04
--          auth="Authorization: Basic $(printf 'x:%s' "$TOKEN" | base64 -w0)"
-+          auth="Authorization: Basic $(printf 'x-access-token:%s' "$TOKEN" | base64 -w0)"
-+          # The runner owns the workspace and the job runs as the image's root,
-+          # so git would refuse the checkout as another user's.
-+          git config --global --add safe.directory "$PWD"
 -    runs-on: docker
 +    runs-on: ubuntu-24.04
 -    strategy:
@@ -54,16 +49,8 @@
 -          req = urllib.request.Request(sys.argv[1], headers={"Authorization": "token " + os.environ["TOKEN"]})
 +          req = urllib.request.Request(sys.argv[1], headers={"Authorization": "Bearer " + os.environ["TOKEN"],
 +                                                             "Accept": "application/vnd.github+json"})
--      # install.sh is the change's code, run as root: the job's tokens are scrubbed.
-+      # install.sh is the change's code, run as root: the job's tokens are
-+      # scrubbed, all but one. Its `camoufox fetch` asks GitHub's API where the
-+      # browser is, and GitHub-hosted runners share addresses, so an anonymous
-+      # request often meets the API's rate limit. Camoufox reads GITHUB_TOKEN,
-+      # so install.sh gets the job token, which can only read this public
-+      # repository and expires with the job. The Forgejo copy needs none.
 +        env:
 +          FETCH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-+              -u FETCH_TOKEN GITHUB_TOKEN="$FETCH_TOKEN" \
 +  # The service parts again, on GitHub's arm64 runner, so a change that breaks
 +  # the arm64 image fails on its pull request, before a release tag builds
 +  # it. Its container, environment and steps are the parts', by YAML
@@ -101,13 +88,5 @@
 +    # copy of this workflow.
 -    runs-on: docker
 +    runs-on: ubuntu-24.04
--      # job's tokens are scrubbed.
-+      # job's tokens are scrubbed, all but one. Its `camoufox fetch` asks
-+      # GitHub's API where the browser is, and GitHub-hosted runners share
-+      # addresses, so an anonymous request often meets the API's rate limit.
-+      # Camoufox reads GITHUB_TOKEN, so install.sh gets the job token, which can
-+      # only read this public repository and expires with the job. The Forgejo
-+      # copy needs none.
 +        env:
 +          FETCH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-+              -u FETCH_TOKEN GITHUB_TOKEN="$FETCH_TOKEN" \

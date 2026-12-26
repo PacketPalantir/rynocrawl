@@ -190,7 +190,7 @@ def run_browser_handoff_wait(a):
     # back on a blank tab. The snapshot below is a read of its own, which has none.
     notes = [n for n in out.get("notes") or [] if isinstance(n, str)]
     if state == "completed":
-        return handed_back(a, out)
+        return handed_back(a, out, sid)
     if state not in HANDOFF_SAID:
         raise ToolError(
             f"rynocrawl answered the wait with a state this client does not know: {str(state)[:40]!r}. "
@@ -234,24 +234,32 @@ def poll_handoff(sid):
             return out
 
 
-def handed_back(a, out):
+def handed_back(a, out, sid):
     """The session's page once the person has handed it back, rendered as browser_snapshot
     renders it. out is the wait's last reply, which carries the page as the service
     scanned and masked it at the hand-back, and the notes it gives once. A reply with no
     snapshot, when the page did not answer in time, is followed by browser_snapshot's own
-    call, with those notes put before its own."""
+    call, with those notes put before its own.
+
+    sid is the session that was handed over. No lock was held while the wait ran, so this
+    conversation may have closed it since, and opened another."""
     notes = [n for n in out.get("notes") or [] if isinstance(n, str)]
     if not isinstance(out.get("snapshot"), str):
         try:
             with _browser_lock:
-                out = session_call("snapshot", {})
+                if _browser["id"] != sid:
+                    raise ToolError("this conversation has closed that session since")
+                out = session_call("snapshot", {"id": sid})
         except ToolError as e:
             said = "".join(f" Note: {n}" for n in notes)
             raise ToolError(
                 f"The person handed the session back. Reading its page failed: {e}{said}"
             ) from None
         out = {**out, "notes": [*notes, *(out.get("notes") or [])]}
-    lead = "The person handed the session back. It takes your actions again. Its page now:"
+    if _browser["id"] == sid:
+        lead = "The person handed the session back. It takes your actions again. Its page now:"
+    else:
+        lead = "The person handed the session back. This conversation has closed it since. Its page then:"
     return render(out, a["maxChars"], lead=lead)
 
 

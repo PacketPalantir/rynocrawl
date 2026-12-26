@@ -105,7 +105,7 @@ def tcp_connect(host, port):
 def udp_send(host, port):
     """Send one datagram on a connected socket and read the error that comes back, if one does."""
     got = ""
-    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+    with socket.socket(socket.AF_INET6 if ":" in host else socket.AF_INET, socket.SOCK_DGRAM) as s:
         s.settimeout(1)
         try:
             s.connect((host, port))
@@ -307,6 +307,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 CHECKOUT = os.path.dirname(HERE)
 TAG = "%d" % os.getpid()
 NET = "rc-egress-%s" % TAG
+NET6 = "fd00:7263:%x::/64" % (os.getpid() & 0xFFFF)
 SEARCH = "rc-test-egress-%s-search" % TAG
 SUBJECT = "rc-test-egress-%s-subject" % TAG
 LOCK = "/tmp/rc-test.lock"
@@ -478,10 +479,12 @@ def deny_tar():
 def start():
     """The internal network, the stand-in SearXNG and model on it, and the container under test."""
     image = world["image"]
-    docker("network", "create", "--internal", NET)
+    docker("network", "create", "--internal", "--ipv6", "--subnet", NET6, NET)
     world["net"] = True
     config = json.loads(docker("network", "inspect", NET).stdout)[0]["IPAM"]["Config"]
     world["gateway"] = next(c["Gateway"] for c in config if ":" not in c.get("Gateway", ":"))
+    # An address on the link that no container has: a refusal of it is the rules' own.
+    world["neighbour6"] = NET6.replace("/64", "99")
     with slots(2):
         # The stand-in needs no rules and gets no capability for them; it only listens.
         docker(
@@ -741,6 +744,17 @@ def test_udp_refused():
     expect(counter("refused other") > before, "the reject counter stayed at %d" % before)
 
 
+def test_ipv6_refused():
+    before = counter("refused tcp")
+    got = as_user("tcp", world["neighbour6"], "80")
+    expect(got["errno"] == "ECONNREFUSED" and got["seconds"] < 1, "a connect to a private IPv6: %s" % got)
+    expect(counter("refused tcp") > before, "the reject counter stayed at %d" % before)
+    before = counter("refused other")
+    got = as_user("udp", world["neighbour6"], "80")
+    expect(got["errno"] != "ETIMEDOUT", "a datagram to a private IPv6 address drew no error: %s" % got)
+    expect(counter("refused other") > before, "the reject counter stayed at %d" % before)
+
+
 def test_dns_still_answers():
     r = world["report"]
     expect(r["resolves"] is True, "the container's resolver after the rules loaded: %s" % r["resolves"])
@@ -800,6 +814,7 @@ TOGETHER = [
     ("SearXNG's address and port connect, its other port does not", test_search_exception),
     ("EXTRACT_URL's address and port connect", test_model_exception),
     ("UDP to a private address is refused and counted", test_udp_refused),
+    ("a private IPv6 address is refused and counted", test_ipv6_refused),
     ("Docker's resolver still answers under the rules", test_dns_still_answers),
     ("the deny sets hold SESSION_DENY_ADDRS and the deny file", test_deny_set),
     ("the internal set agrees with the Guard", test_mirrors_guard),

@@ -2,3 +2,6 @@ __pycache__/
 *.pyc
 .DS_Store
 .venv/
+.env
+compose.override.yaml
+handoff-ca.pem

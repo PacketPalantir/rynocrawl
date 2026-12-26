@@ -4,18 +4,21 @@ challenge, taking a download, and rendering a scrape.
 
 import asyncio
 import contextlib
+import ipaddress
 import os
 import random
 import re
 import time
 from dataclasses import dataclass, field, replace
+from urllib.parse import urlsplit
 
 from playwright.async_api import TimeoutError as PlaywrightTimeout
 
 from . import urls
-from .base import at_pace, log, megabytes, registrable_domain, whole, write_site_jar
-from .browser import CLOSE_S, MAX_PAGES, holder, pages
+from .base import at_pace, log, megabytes, registrable_domain, site_state, whole, write_site_jar
+from .browser import CLOSE_S, MAX_PAGES, holder, make_context, pages
 from .pacing import Refused
+from .playwright_private import landing
 from .psl import is_suffix
 from .outcomes import wall_of
 from .reading import FILE_MAX_BYTES, TITLE_S, FileProblem, header_size, is_raw, raw_text, rendered, take_file
@@ -72,8 +75,18 @@ CHALLENGE_TITLE = re.compile(
 CHALLENGE_STATUS = {403, 429, 503}
 
 
-# The browser never reached the site, so a plain request from the same address
-# would not either: Playwright's own timeout, or a Necko network error.
+# A challenge page's complete title. It is required when the status is not in
+# CHALLENGE_STATUS, because an ordinary page's title can contain one of the phrases,
+# as "Just a Moment (song)" does.
+CHALLENGE_WHOLE = re.compile(
+    r"\s*(?:%s)(?:[\s.!?\u2026]*|[\s.!?\u2026]*\|.*|,? (?:before|by|to|because) .*)"
+    % CHALLENGE_TITLE.pattern,
+    re.I | re.S,
+)
+
+
+# A load that ran out of time or failed on the network, which fetch.loaded() answers
+# with a 504 or a 502. After a timeout the site may have been reached.
 UNREACHABLE = re.compile(r"Timeout \d+ms exceeded|NS_ERROR_NET_|NS_ERROR_CONNECTION_REFUSED")
 
 
@@ -134,7 +147,8 @@ class Load:
     proxy the port of the Guard the load goes through. files is the API's: XML
     stays raw, a PDF or a download comes back as bytes. The visitor wanders and
     scrolls when human is true, by default when there is a jar. judge false is
-    for a load whose block says nothing of the site: it leaves the jar alone.
+    for a load whose block says nothing of the site: a blocked load then keeps the
+    jar. A load that is not blocked saves its cookies to it all the same.
     shot is the screenshot a scrape asked for, taken once the page is read.
     """
 
@@ -213,14 +227,18 @@ async def title_of(page):
 
 def challenged(response, title):
     status = response.status if response is not None else None
-    return status in CHALLENGE_STATUS or bool(CHALLENGE_TITLE.search(title or ""))
+    return status in CHALLENGE_STATUS or named_wall(response, title)
 
 
 def named_wall(response, title):
-    """Whether a page that reads as blocked says it is a bot wall's challenge, in its title
-    or in a header."""
-    mitigated = response is not None and "cf-mitigated" in response.headers
-    return mitigated or bool(CHALLENGE_TITLE.search(title or ""))
+    """Whether the title or a response header identifies a bot wall's challenge. A phrase
+    anywhere in the title is enough with a CHALLENGE_STATUS. With any other status, the
+    complete title must match CHALLENGE_WHOLE."""
+    if response is not None and "cf-mitigated" in response.headers:
+        return True
+    if response is not None and response.status in CHALLENGE_STATUS:
+        return bool(CHALLENGE_TITLE.search(title or ""))
+    return bool(CHALLENGE_WHOLE.fullmatch((title or "").strip()))
 
 
 def finishable(response, title):
@@ -259,9 +277,10 @@ async def wait_out(page, doc_of, human, spare=None):
     return began
 
 
-async def take_download(doc, downloads, how):
+async def take_download(seen, how):
     """A response the browser saved instead of showing (an attachment, a .gz): its bytes,
     from the same load, which has until its deadline to arrive."""
+    doc, downloads = seen.doc, seen.downloads
     until = time.monotonic() + 5
     while not downloads and time.monotonic() < until:
         await asyncio.sleep(0.05)
@@ -275,7 +294,7 @@ async def take_download(doc, downloads, how):
             "the file is %s; this service reads files up to %s"
             % (megabytes(header_size(headers)), megabytes(FILE_MAX_BYTES))
         )
-    path = await landed(download, how)
+    path = await landed(download, seen, how)
     failure = await download.failure()
     if failure or path is None:
         raise RuntimeError("the download failed: %s" % (failure or "no file"))
@@ -297,44 +316,31 @@ async def take_download(doc, downloads, how):
 DOWNLOAD_LOOK_S = 0.2
 
 
-def landing(download):
-    """The file the browser is writing a download to, or None when it does not say.
-
-    Playwright gives a download's path once it has ended. The artifact beneath
-    it carries the path from the start, which is the one way to see the file
-    grow. It is not part of Playwright's API, so a release may move it."""
-    try:
-        return download._impl_obj._artifact.absolute_path or None
-    except AttributeError:
-        return None
-
-
-async def landed(download, how):
-    """The path of a download once it has ended, watched while it arrives: one that
-    grows past FILE_MAX_BYTES is cancelled there, and one still arriving at the
-    load's deadline is a timeout."""
+async def landed(download, seen, how):
+    """The path of a download once it has ended. One still arriving at the load's deadline is
+    a timeout. Watch.limit() cancels one over FILE_MAX_BYTES, which is a FileProblem here."""
     whole_file = asyncio.ensure_future(download.path())
     # A cancelled download ends its path() with an error nobody is left to take.
     whole_file.add_done_callback(lambda ended: ended.cancelled() or ended.exception())
-    where = landing(download)
     try:
-        while True:
-            done, _ = await asyncio.wait({whole_file}, timeout=DOWNLOAD_LOOK_S)
-            if done:
-                return whole_file.result()
-            if how.left <= 0:
-                await download.cancel()
-                raise out_of_time(how, "downloading")
-            try:
-                size = os.path.getsize(where) if where else 0
-            except OSError:  # not yet written to
-                size = 0
-            if size > FILE_MAX_BYTES:
-                await download.cancel()
-                raise FileProblem("the file is over %s" % megabytes(FILE_MAX_BYTES))
+        done, _ = await asyncio.wait({whole_file}, timeout=max(how.left, 0))
+        if not done:
+            await download.cancel()
+            raise out_of_time(how, "downloading")
+        if seen.too_big:
+            raise FileProblem("the file is over %s" % megabytes(FILE_MAX_BYTES))
+        return whole_file.result()
     finally:
         if not whole_file.done():
             whole_file.cancel()
+
+
+async def unkept(download):
+    """Stop a download and delete its file. A cancel does nothing to one that has already
+    ended, whose file would stay until the load's context closes."""
+    with contextlib.suppress(Exception):  # its page has gone, and its file with it
+        await download.cancel()
+        await download.delete()
 
 
 class Watch:
@@ -346,6 +352,9 @@ class Watch:
         self.doc = None
         self.navigations = []
         self.downloads = []
+        self.shown = False  # the requested URL loaded as a page
+        self.too_big = False  # the first download was cancelled for its size
+        self.watching: set[asyncio.Task] = set()  # tasks that cancel or limit downloads
         page.on("response", self.on_response)
         if files:
             page.on("request", self.on_request)
@@ -366,7 +375,55 @@ class Watch:
                 self.navigations.append(request.url)
 
     def on_download(self, download):
+        """Keep only a download that can be the requested URL itself, which take_download()
+        reads: the first one, before the page has loaded. Cancel the rest. Playwright writes
+        every accepted download to /tmp in full, and a page can start any number."""
         self.downloads.append(download)
+        mine = len(self.downloads) == 1 and not self.shown
+        task = asyncio.ensure_future(self.limit(download) if mine else unkept(download))
+        self.watching.add(task)
+        task.add_done_callback(self.watching.discard)
+
+    async def limit(self, download):
+        """Cancel the download when its file exceeds FILE_MAX_BYTES. This starts with the
+        download, because a page can start one before its load event, and the load does
+        not wait for that one."""
+        where = landing(download)
+        ended = asyncio.ensure_future(download.path())
+        ended.add_done_callback(lambda t: t.cancelled() or t.exception())
+        while where and not (await asyncio.wait({ended}, timeout=DOWNLOAD_LOOK_S))[0]:
+            with contextlib.suppress(OSError):  # not yet written to
+                if os.path.getsize(where) > FILE_MAX_BYTES:
+                    self.too_big = True
+                    await unkept(download)
+                    return
+
+    def page_shown(self):
+        """The requested URL loaded as a page, so its first download is the page's own."""
+        self.shown = True
+        for download in self.downloads[:1]:
+            task = asyncio.ensure_future(unkept(download))
+            self.watching.add(task)
+            task.add_done_callback(self.watching.discard)
+
+
+# Firefox does not commit a navigation answered with one of these, and goto() raises.
+EMPTY_STATUS = {204, 205}
+
+
+def empty(doc):
+    """The result of a load the site answered with one of EMPTY_STATUS."""
+    return {
+        "content": "",
+        "url": doc.url,
+        "status": doc.status,
+        "contentType": None,
+        "blocked": False,
+        "challenged": False,
+        "wall": "-",
+        "named": False,
+        "finishable": False,
+    }
 
 
 async def salvage(exc, seen, url, how):
@@ -374,7 +431,9 @@ async def salvage(exc, seen, url, how):
     whose bytes arrived though pdf.js held the load event at its password prompt, so
     a locked PDF is a 422 that says so, not a 504. Otherwise the failure, as LoadFailed."""
     if "Download is starting" in str(exc):
-        return await take_download(seen.doc, seen.downloads, how)
+        return await take_download(seen, how)
+    if seen.doc is not None and seen.doc.status in EMPTY_STATUS:
+        return empty(seen.doc)
     try:
         found = await take_file(seen.doc, seen.page)
     except FileProblem:
@@ -445,6 +504,7 @@ async def load(page, url, how):
         return await salvage(exc, seen, url, how)
     if seen.doc is None:
         seen.doc = first
+    seen.page_shown()
     if how.files:
         found = await take_file(seen.doc, page)
         if found is not None:
@@ -461,18 +521,31 @@ async def load(page, url, how):
 
 async def seed_cookies(context, url, header):
     domain = registrable_domain(url)
+    try:
+        ipaddress.ip_address(domain)
+        scope = domain  # the browser takes no domain cookie for an address
+    except ValueError:
+        scope = "." + domain
+    secure = urlsplit(url).scheme == "https"  # a login sent over TLS never leaves it
     cookies = []
     for pair in header.split(";"):
         name, sep, value = pair.strip().partition("=")
         if sep and name.strip():
             cookies.append(
-                {"name": name.strip(), "value": value.strip(), "domain": "." + domain, "path": "/"}
+                {
+                    "name": name.strip(),
+                    "value": value.strip(),
+                    "domain": scope,
+                    "path": "/",
+                    "secure": secure,
+                }
             )
     if cookies and not is_suffix(domain):  # one for .github.io would go to every site under it
         try:
             await context.add_cookies(cookies)
         except Exception as exc:
-            log.warning("could not seed cookies: %s", urls.bare(str(exc)))
+            # The browser's words can quote a cookie, so only the kind of error is logged.
+            log.warning("could not seed cookies: %s", type(exc).__name__)
 
 
 def hard_limit(how):
@@ -533,7 +606,8 @@ async def visit(browser, url, how):
         extra_options = {}
         if how.proxy:
             extra_options["proxy"] = {"server": "socks5://127.0.0.1:%d" % how.proxy}
-        context = await browser.new_context(
+        context = await make_context(
+            browser,
             ignore_https_errors=how.skip_tls,
             service_workers="block",
             storage_state=state,
@@ -552,7 +626,8 @@ async def visit(browser, url, how):
         if how.jar:
             if not result["blocked"]:
                 # In a thread: a jar can be large, and writing it must not hold the loop.
-                await asyncio.to_thread(write_site_jar, how.jar, await context.storage_state())
+                state = site_state(await context.storage_state(), url, result["url"])
+                await asyncio.to_thread(write_site_jar, how.jar, state)
             elif how.judge and os.path.exists(how.jar):
                 os.remove(how.jar)
         await add_shot(page, result, how.shot)
@@ -597,7 +672,7 @@ async def to_the_end(work):
     return task.result()
 
 
-async def render(url, how, deadline=None):
+async def render(url, how, deadline=None, begun=None):
     """One page load in its own context, within the browser-wide page limit.
 
     With a deadline (a monotonic time), a load that cannot have a page slot by
@@ -617,6 +692,9 @@ async def render(url, how, deadline=None):
     The load runs in a task of its own, which holds the page slot. A stopped
     load's caller is answered at once, and the task closes the page behind it,
     within CLOSE_S, before it gives the slot back.
+
+    begun is called when that task is created. If render() ends before then, no
+    request has reached the site.
     """
     if deadline is not None:
         waited = max(0.1, deadline - time.monotonic())
@@ -647,6 +725,8 @@ async def render(url, how, deadline=None):
         raise
     # From here the count and the slot are the task's to give back.
     began = time.monotonic()
+    if begun is not None:
+        begun()
     task = asyncio.create_task(slotted(browser, url, how))
     LOADS.add(task)
     task.add_done_callback(reaped)

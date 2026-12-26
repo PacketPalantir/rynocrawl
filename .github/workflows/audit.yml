@@ -6,7 +6,7 @@
 # files against osv.dev every Monday: the service's wheels and the CI tools.
 # It fails while any advisory applies.
 # An advisory accepted for now goes in osv-scanner.toml with its reason and an
-# ignoreUntil date, so it comes back.
+# effectiveUntil date, so it comes back.
 #
 # The GitHub Actions copy of .forgejo/workflows/audit.yml. The two differ only
 # as .github/workflow-diffs/audit.yml.diff records, which quality.yml's gate
@@ -35,8 +35,7 @@ jobs:
       run:
         shell: bash
     env:
-      OSV_VERSION: v2.7.1
-      OSV_SHA256: fb7dab19a8bd9bbe5c3189f09d4b7ee1820c9553a23bac202648a56efd2f6ee8
+      GATE: /tmp/gate
     steps:
       - name: Check out main
         env:
@@ -57,12 +56,4 @@ jobs:
           echo "main at $(git rev-parse --short HEAD)"
 
       - name: osv-scanner
-        run: |
-          set -euo pipefail
-          python3 -I -c 'import sys, urllib.request; urllib.request.urlretrieve(sys.argv[1], sys.argv[2])' \
-            "https://github.com/google/osv-scanner/releases/download/${OSV_VERSION}/osv-scanner_linux_amd64" /tmp/osv
-          echo "${OSV_SHA256}  /tmp/osv" | sha256sum -c --quiet -
-          chmod +x /tmp/osv
-          args=(scan source --lockfile requirements.txt:service/requirements.txt --lockfile uv.lock)
-          [[ -f osv-scanner.toml ]] && args+=(--config osv-scanner.toml)
-          /tmp/osv "${args[@]}"
+        run: ci/audit.sh

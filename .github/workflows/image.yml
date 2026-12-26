@@ -1,7 +1,7 @@
 # The service image, built and checked the way it is meant to run, on every
-# push to main and every pull request into it that touches the image or its
-# tests, and every Monday, so an advisory published against an image that has
-# not changed is found.
+# push to main and every pull request into it that touches the image, its
+# tests or a compose file, and every Monday, so an advisory published against
+# an image that has not changed is found.
 #
 # tests/image-check.sh does the work, and runs the same way on a developer's
 # machine. It builds the image from service/, then:
@@ -12,6 +12,8 @@
 #           capabilities, a read-only root and EGRESS_RULES on, on an
 #           --internal network
 #   egress  tests/egress_test.py, which quality.yml's service job cannot run
+#   compose Docker Compose starts compose.yaml, and reads the ports that
+#           compose.agent.yaml adds to it
 #   scan    osv-scanner, the gate's version and sha256, fails on a known
 #           vulnerability with a fix in the image's Debian or Python packages
 #
@@ -42,10 +44,10 @@ name: image
 on:
   push:
     branches: [main]
-    paths: ["service/**", "tests/**", "osv-scanner.toml", ".github/workflows/image.yml"]
+    paths: ["service/**", "tests/**", "compose.yaml", "compose.agent.yaml", "ci/tools.env", "osv-scanner.toml", ".github/workflows/image.yml"]
   pull_request:
     branches: [main]
-    paths: ["service/**", "tests/**", "osv-scanner.toml", ".github/workflows/image.yml"]
+    paths: ["service/**", "tests/**", "compose.yaml", "compose.agent.yaml", "ci/tools.env", "osv-scanner.toml", ".github/workflows/image.yml"]
   schedule:
     - cron: "47 11 * * 1"   # Monday 11:47 UTC, after audit.yml
   workflow_dispatch:
@@ -55,7 +57,15 @@ permissions:
 
 jobs:
   image:
-    runs-on: ubuntu-24.04
+    # A release publishes both architectures, and its tag cannot move, so both are
+    # checked here first.
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { runner: ubuntu-24.04, platform: linux/amd64 }
+          - { runner: ubuntu-24.04-arm, platform: linux/arm64 }
+    runs-on: ${{ matrix.runner }}
     # Under Rosetta on a Mac the checks take about 27 minutes, 24 of them the
     # test files. The build adds a few. Each test file has 10 of its own.
     timeout-minutes: 60
@@ -65,7 +75,8 @@ jobs:
     steps:
       # The gate's checkout, without the token and the base it judges against.
       # A scheduled or manual run takes main's newest commit.
-      - name: Check out
+      - &clone
+        name: Check out
         env:
           SERVER: ${{ github.server_url }}
           REPO: ${{ github.repository }}
@@ -107,7 +118,7 @@ jobs:
         run: |
           docker version --format 'docker {{.Server.Version}}, {{.Server.Os}}/{{.Server.Arch}}'
           env -u ACTIONS_RUNTIME_TOKEN -u ACTIONS_ID_TOKEN_REQUEST_TOKEN -u GITHUB_TOKEN -u GITEA_TOKEN -u FORGEJO_TOKEN \
-              -u FETCH_TOKEN GITHUB_TOKEN="$FETCH_TOKEN" tests/image-check.sh
+              -u FETCH_TOKEN GITHUB_TOKEN="$FETCH_TOKEN" PLATFORM="${{ matrix.platform }}" tests/image-check.sh
 
   image-vnc:
     runs-on: ubuntu-24.04
@@ -117,44 +128,10 @@ jobs:
       run:
         shell: bash
     steps:
-      # The gate's checkout, without the token and the base it judges against.
-      # A scheduled or manual run takes main's newest commit.
-      - name: Check out
-        env:
-          SERVER: ${{ github.server_url }}
-          REPO: ${{ github.repository }}
-          EVENT: ${{ github.event_name }}
-          PR: ${{ github.event.pull_request.number }}
-          PR_SHA: ${{ github.event.pull_request.head.sha }}
-          PUSH_SHA: ${{ github.sha }}
-        run: |
-          set -euo pipefail
-          git init -q .
-          # The server's address as the runner gives it, so the clone goes where the
-          # runner itself connects rather than to a name the job may not reach.
-          echo "server: ${SERVER%/}"
-          git remote add origin "${SERVER%/}/${REPO}.git"
-          if [[ "$EVENT" == pull_request ]]; then
-            git fetch -q origin "+refs/pull/${PR}/head:refs/remotes/origin/pr"
-            head="$PR_SHA"
-            [[ "$(git rev-parse origin/pr)" == "$head" ]] \
-              || { echo "refs/pull/${PR}/head is not ${head}; the PR moved"; exit 1; }
-          else
-            git fetch -q origin "+refs/heads/main:refs/remotes/origin/main"
-            head="$PUSH_SHA"
-            git cat-file -e "${head}^{commit}" 2>/dev/null \
-              || { echo "${head} is not on main: it was force-pushed away, or the run is on another branch"; exit 1; }
-          fi
-          git checkout -q --detach "$head"
-          echo "${EVENT} at $(git rev-parse --short HEAD)"
+      # The image job's checkout, by YAML alias.
+      - *clone
 
-      # install.sh's `camoufox fetch` asks GitHub's API where the browser is,
-      # and GitHub-hosted runners share addresses, so an anonymous request
-      # often meets the API's rate limit. As in quality.yml's service job,
-      # install.sh gets the job token, which can only read this public
-      # repository and expires with the job. image-check.sh passes it to
-      # `docker build` as the secret GITHUB_TOKEN, which service/Dockerfile
-      # mounts for install.sh's step alone. Every other token is scrubbed.
+      # With the job token, as in the image job.
       - name: Build and check the -vnc image
         env:
           FETCH_TOKEN: ${{ secrets.GITHUB_TOKEN }}

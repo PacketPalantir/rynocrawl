@@ -14,7 +14,7 @@ from .browser import holder, sessions
 from .pacing import MAX_QUEUE_MS, pacer
 from .loading import LOAD_BASE_S, reply_margin
 from .screenshot import SHOT_S
-from .injection import CUT_MARK, injection_rules, log_injection
+from .injection import CUT_MARK, injection_rules, log_injection, spelled, text_rules
 from .document import CONVERT_MAX_S, PAGE_TEXT, PAGE_UNREAD, PDF_MAX_S
 from .body import Body, COMMON_KEYS, MISSING, SCRAPE_ELSEWHERE, SCRAPE_KEYS, common, scrape_options
 from .fetch import scrape_doc
@@ -65,6 +65,11 @@ async def api_root(request):
     it holds gets the service's health, version, limits and search alone. The other
     fields say what the service is doing for callers with keys, such as the sites
     that blocked it."""
+    return await root_reply(keyed(request))
+
+
+async def root_reply(full):
+    """The reply of GET /, with every field when full."""
     try:
         browser = await holder.ensure()
     except Exception as exc:
@@ -72,7 +77,7 @@ async def api_root(request):
             {"success": False, "status": "unhealthy", "error": first_line(exc)}, status=503
         )
     reply: dict[str, object] = {"service": "rynocrawl", "version": __version__, "status": "healthy"}
-    if keyed(request):
+    if full:
         reply.update(
             activePages=holder.active,
             sessions=len(sessions),
@@ -91,10 +96,9 @@ def api_limits():
 
     A scrape answers within its own timeout, which its turn, its load, a
     screenshot and the conversion all come out of. loadS and shotS are kept
-    for a client that waits queueS, twice its timeout, its waitFor and loadS,
-    with shotS for a screenshot, as the MCP client does: loadS is
-    loading.LOAD_BASE_S with PDF_MAX_S and CONVERT_MAX_S, and shotS is the
-    most a screenshot takes. That wait is longer than any scrape takes."""
+    for an MCP client older than 0.3.2, which adds them to its wait for a
+    scrape: loadS is loading.LOAD_BASE_S with PDF_MAX_S and CONVERT_MAX_S,
+    and shotS is the most a screenshot takes."""
     return {
         "queueS": MAX_QUEUE_MS / 1000,
         "loadS": LOAD_BASE_S + PDF_MAX_S + CONVERT_MAX_S,
@@ -182,11 +186,12 @@ async def searx(request, params, timeout, origin):
 
 
 def flag_snippet(result, cut):
-    """The injection rules a result's title and description trip, sorted. A snippet is the
-    site's text too: flagged like a page, and with cut each field that trips is replaced."""
+    """The injection rules a result's title, description and URL trip, sorted. A snippet is
+    the site's text too: flagged like a page, and with cut each field that trips is replaced."""
     rules = set()
-    for field in ("title", "description"):
-        hit = injection_rules(result[field])
+    for field in ("title", "description", "url"):
+        text = result.get(field, "")
+        hit = sorted(injection_rules(spelled(text)) if field == "url" else text_rules(text))
         rules.update(hit)
         if hit and cut:
             result[field] = CUT_MARK % ", ".join(hit)
@@ -194,7 +199,7 @@ def flag_snippet(result, cut):
 
 
 def web_results(data, limit, cut, caller):
-    """(SearXNG's results as Firecrawl's, each URL once, at most limit; which of them read
+    """(SearXNG's results shaped as Firecrawl's data.web, each URL once, at most limit; which read
     as a prompt injection, by position and rule)."""
     results: list[dict] = []
     seen: set[str] = set()
@@ -290,13 +295,24 @@ async def api_search(request):
     return web.json_response(reply)
 
 
+# The largest request body the API reads. A json format's schema takes most of one.
+API_BODY_MAX = 1024 * 1024
+
+
+def v2_app(*doors):
+    """The /v2 endpoints, without their /v2, behind the middlewares doors."""
+    app = web.Application(client_max_size=API_BODY_MAX, middlewares=[*doors, api_failures])
+    app.router.add_post("/scrape", api_scrape)
+    app.router.add_post("/search", api_search)
+    app.router.add_post("/map", api_map)
+    app.router.add_post("/crawl", api_crawl)
+    app.router.add_get("/crawl/{id}", api_crawl_status)
+    return app
+
+
 def api_app():
     # The gate comes first, so a request it refuses reaches nothing else.
-    app = web.Application(client_max_size=1024 * 1024, middlewares=[gate, api_failures])
+    app = web.Application(client_max_size=API_BODY_MAX, middlewares=[gate, api_failures])
     app.router.add_get("/", api_root)
-    app.router.add_post("/v2/scrape", api_scrape)
-    app.router.add_post("/v2/search", api_search)
-    app.router.add_post("/v2/map", api_map)
-    app.router.add_post("/v2/crawl", api_crawl)
-    app.router.add_get("/v2/crawl/{id}", api_crawl_status)
+    app.add_subapp("/v2", v2_app())
     return app

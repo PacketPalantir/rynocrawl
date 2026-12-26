@@ -74,7 +74,7 @@ from aiohttp import WSCloseCode, WSMsgType, web
 
 from . import clipboard, handoff
 from .base import ApiError, log, log_line
-from .handoff_view import View
+from .handoff_view import UNCHECKED, View
 
 
 # The person's page and the files it loads.
@@ -183,8 +183,9 @@ PASTE_MAX = 2000
 
 
 # The longest message the person's page sends: a paste of PASTE_MAX characters,
-# each at most six bytes of JSON, and the rest of the message. The door gives
-# its WebSocket this as max_msg_size, and the view drops a longer one as well.
+# each at most six bytes of JSON, and the rest of the message. The view drops a
+# longer one. The door closes the socket on one over View.msg_max, 16 KiB, so a
+# larger PASTE_MAX also needs a larger msg_max here.
 MSG_MAX = 6 * PASTE_MAX + 256
 
 
@@ -201,8 +202,9 @@ ACT_S = 10
 SWEEP_S = 10
 
 
-# Seconds a hand-back waits for the input sent before it to reach the tab.
-DRAIN_S = 5
+# Seconds a hand-back waits for relayed input to reach the tab. ACT_S lets the input in
+# progress finish or time out by itself.
+DRAIN_S = ACT_S + 2
 
 
 # Seconds one frame may take to go out before the person's page is taken to be gone.
@@ -238,8 +240,9 @@ KEYS = frozenset(
 # Letters relayed with Control or Meta: select all, copy, cut, paste and undo.
 # Meta goes to the page as Control, which its browser, on Linux, reads as the
 # same chord a Mac's Command makes. Select all and undo are pressed in the
-# tab. Copy, cut and paste are done by the service on the session's own
-# clipboard (press_key).
+# tab. The service does a copy or a cut itself and sends the text to the person's
+# own clipboard. The person's paste arrives as a paste message. A paste chord
+# pastes the session's clipboard, which a handoff starts and keeps empty.
 CHORDS = frozenset("acxvz")
 
 
@@ -365,7 +368,6 @@ class Live(View):
         self.sent_at = 0.0
         self.size = VIEWPORT  # the shown tab's viewport
         self.told = {}  # the size and where the person's page was last sent
-        self.notes: deque[str] = deque(maxlen=16)  # what to tell the person at the next tick
         self.copies: deque[tuple[int, str]] = deque(maxlen=8)  # (number, text) for the person's clipboard
         self.caret_at = 0.0  # when the caret was last read
         self.caret_due = False  # an input that can move the caret was relayed since
@@ -428,9 +430,9 @@ class Live(View):
             self.typed.end()
             await self.stop_stream()
             await self.release()
-            if self.handed_back and self.ended is None:
-                # The socket stays for close(), which tells the page how the handoff
-                # ended. The core closes it either way.
+            if self.handed_back or self.ended is not None:
+                # The socket stays for tell(), which says how the handoff ended. The
+                # core closes it either way.
                 self.reader = None
             else:
                 await self.hang_up(ws, "the view closed")
@@ -441,15 +443,10 @@ class Live(View):
         if self.ended is not None:
             return
         self.ended = end
-        ws, reader = self.ws, self.reader
-        if ws is not None:
-            with contextlib.suppress(TimeoutError):
-                await asyncio.wait_for(self.send(ws, {"t": "end", "end": end}), STEP_S)
-            await self.hang_up(ws, "the handoff ended")
-            if reader is not None:
-                reader.cancel()
-            with contextlib.suppress(TimeoutError):
-                await asyncio.wait_for(self.idle.wait(), STEP_S * 3)
+        if self.reader is not None:
+            self.reader.cancel()
+        with contextlib.suppress(TimeoutError):
+            await asyncio.wait_for(self.idle.wait(), STEP_S * 3)
         # Whatever serve() left, or all of it when no page ever connected. What
         # was typed is masked by now whether or not serve() got to its end: the
         # agent reads the session from here on.
@@ -464,6 +461,13 @@ class Live(View):
             self.moves,
             self.dropped,
         )
+        if not self.idle.is_set():
+            raise RuntimeError("the person's input did not stop")
+
+    async def tell(self, end):
+        ws, self.ws = self.ws, None
+        if ws is not None:
+            await self.send(ws, {"t": "end", "end": end})
 
     def url(self):
         page = self.session.current
@@ -599,11 +603,6 @@ class Live(View):
         else:
             self.inbox.append(event)
         self.waiting.set()
-
-    def say(self, text):
-        """Tell the person text at the next tick, once however often it is said meanwhile."""
-        if text not in self.notes:
-            self.notes.append(text)
 
     # -- input -----------------------------------------------------------------
 
@@ -745,7 +744,7 @@ class Live(View):
 
     async def clip(self, page, op, copy=None):
         """A copy or cut for the person's own clipboard, or a paste of the session's
-        own (Shift+Insert), and tell the person what happened. The person's page
+        (Control+v), and tell the person what happened. The person's page
         is waiting on every copy and cut it numbered, so each gets a copied
         message, empty when refused. The sweep runs first, so a password the person typed
         is known before it could be copied or pasted to where the agent reads it."""
@@ -800,7 +799,7 @@ class Live(View):
             await held.keyboard.up("Shift")
 
     async def swept(self, what):
-        """Run the core's sweep before what: a click, an Enter or a space. False, with
+        """Run the core's sweep before what: a click, Enter, space, copy, cut or paste. False, with
         the person told, when it fails: what it guards is dropped, since a password
         typed into the page could then reach the agent unmasked."""
         # What was typed so far is masked when the fields are, the run left open.
@@ -816,10 +815,7 @@ class Live(View):
                 log_line(exc),
             )
             self.dropped += 1
-            self.say(
-                "That %s was not passed to the page, since its fields could not be checked first. "
-                "Try it again." % what
-            )
+            self.say(UNCHECKED % what)
             return False
         return True
 
@@ -836,10 +832,16 @@ class Live(View):
                 await asyncio.wait_for(pressed.mouse.up(), STEP_S)
 
     async def drain(self):
-        """Wait, up to DRAIN_S, for the input sent before a hand-back to reach the tab."""
+        """Wait up to DRAIN_S for input sent before the hand-back to reach the tab. Input still
+        queued then is dropped, and a note tells the agent."""
         until = time.monotonic() + DRAIN_S
         while (self.inbox or self.acting) and time.monotonic() < until:
             await asyncio.sleep(0.05)
+        if self.inbox or self.acting:
+            self.session.note(
+                "the person handed back while the page was still taking their last input, and some of "
+                "it may not have reached the page"
+            )
 
     # -- the stream ------------------------------------------------------------
 
@@ -926,7 +928,7 @@ class Live(View):
         the agent typed, and, for a view claimed from the agent's own address,
         none shows what a person typed before the claim where the agent's own
         screenshot is refused for it (handoff.withheld). With no secret in the
-        session this asks the page nothing.
+        session, and nothing recorded at the claim, this asks the page nothing.
 
         The core looks every WATCH_S, and frames made between two looks would
         carry a secret that came into view to the person's screen. So the look

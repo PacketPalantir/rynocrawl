@@ -97,7 +97,7 @@ def masked(text):
     a text twice changes nothing.
     """
     forms = {MASK}
-    for v in _browser.get("secrets") or ():
+    for v in tuple(_browser.get("secrets") or ()):  # another call can add one
         forms |= secret_forms(v)
     while len(forms) > 1:
         spans = []

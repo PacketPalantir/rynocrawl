@@ -12,21 +12,15 @@ them, and tests/run.sh runs this file:
     tests/run.sh . tests/input_test.py
 """
 
-import hashlib
 import json
 import os
-import re
 import statistics
 import sys
 from typing import Any
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import harness
-from harness import Fail, Fixture, expect, site
-
-
-def sha(text):
-    return hashlib.sha256(text.encode()).hexdigest()
+from harness import Fixture, call, expect, ref, sha, site
 
 
 harness.load_service(
@@ -108,19 +102,6 @@ document.addEventListener('click', function (ev) {
 
 async def handler(fx, request):
     return web.Response(text="<!doctype html><html><body>%s</body></html>" % PAGE, content_type="text/html")
-
-
-def ref(snapshot, role, name):
-    m = re.search(r'%s "%s"[^\n]*?\[ref=([A-Za-z0-9_-]+)\]' % (role, re.escape(name)), snapshot or "")
-    if m is None:
-        raise Fail("no %s %r in the snapshot:\n%s" % (role, name, snapshot))
-    return m.group(1)
-
-
-async def call(http, path, body=None):
-    headers = {"Authorization": "Bearer agent-token"}
-    async with http.post(harness.API + path, json=body, headers=headers) as r:
-        return r.status, await r.json()
 
 
 class Agent:
