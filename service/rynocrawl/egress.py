@@ -294,7 +294,8 @@ def require():
 
 
 def status():
-    """What api_root reports: {"state": "on" or "off", "rules": the count the entrypoint read back}."""
+    """What api_root reports: {"state": "on" or "off"}, and when on, "rules", the count the
+    entrypoint read back, and "probe", how the test connection failed."""
     return dict(state)
 
 

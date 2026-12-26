@@ -325,7 +325,8 @@ def handoff_ca_file():
 
 
 def fingerprint_of(cert):
-    """A certificate file's SHA-256 fingerprint as a browser shows it: AB:CD:..."""
+    """The SHA-256 of a certificate file's first certificate, in upper-case hex. colons()
+    puts it in the form a browser shows."""
     with open(cert, encoding="ascii") as f:
         pem = f.read()
     begin, end = "-----BEGIN CERTIFICATE-----", "-----END CERTIFICATE-----"
@@ -337,8 +338,8 @@ def colons(hexed):
     return ":".join(hexed[i : i + 2] for i in range(0, len(hexed), 2))
 
 
-# The fingerprint a person is given, read once: the certificates change only at
-# start, in handoff_context().
+# The fingerprint a person is given. handoff_context() refreshes it at start and each
+# time the port opens, so it matches the certificate then served.
 _fingerprints: dict[str, str] = {}
 
 

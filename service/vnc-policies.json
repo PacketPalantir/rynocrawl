@@ -1,5 +1,5 @@
 {
-  "__COMMENT__": "The browser policies the -vnc image adds to the ones Camoufox ships, for a person at the VNC view. install.sh --vnc on merges policies into the browser's distribution/policies.json, and handoff_settings.py refuses HANDOFF_VNC unless the browser holds every one. tests/spike/h0_policies.py proves each.",
+  "__COMMENT__": "The browser policies the -vnc image adds to the ones Camoufox ships, for a person at the VNC view. install.sh --vnc on merges policies into the browser's distribution/policies.json, and handoff_settings.py refuses HANDOFF_VNC unless the browser holds every one.",
   "policies": {
     "DisableDeveloperTools": true,
     "BlockAboutConfig": true,

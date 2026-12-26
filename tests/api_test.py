@@ -41,12 +41,15 @@ from rynocrawl import api, callers, gate, guard, injection, pacing, screenshot
 import pypdf
 from aiohttp import web
 
-# The MCP client's --self-test bodies, from the client itself (mcp/server.py
+# The MCP client's --self-test bodies, from the client itself (its settings'
 # SELF_TEST): every field the client sends, and one invalid value that must be
 # the only issue reported. The service is loaded already, so mcp/ first on the
 # path can shadow nothing it imports.
 sys.path.insert(0, os.path.join(os.path.dirname(HERE), "mcp"))
-from server import SELF_TEST
+import server
+
+server.package()  # rynocrawl_mcp, which the next import reads
+from rynocrawl_mcp.settings import SELF_TEST
 
 
 def lock_pdf(data, user=""):

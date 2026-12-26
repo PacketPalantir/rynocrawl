@@ -11,8 +11,9 @@ from .base import log
 
 
 # Signs that a bot-wall vendor fronts a page: (vendor, response headers, cookie
-# name prefixes, frame hosts). Names only, never a value. What the outcome log
-# calls the wall is a guess from these, and nothing acts on it.
+# name prefixes, frame hosts). Names only, never a value. The wall in the outcome
+# log is a guess from these. fetch.scrape_doc() words a 403's warning by it, and
+# handoff_jar.py saves to a site's jar the cookies with these prefixes.
 WALL_SIGNS = (
     ("cloudflare", ("cf-ray", "cf-mitigated"), ("__cf_bm", "cf_clearance"), ("challenges.cloudflare.com",)),
     ("akamai", (), ("_abck", "bm_sz", "ak_bmsc"), ()),
@@ -66,12 +67,14 @@ def token(text):
 
 
 def log_outcome(site, via, caller, ms, seen):
-    """One line per page load, for counting outcomes by site in Loki.
+    """One line for a page load or a refusal by the Pacer, for counting outcomes by site.
+    A load that got no browser, or whose address the Guard refused, has none.
 
     seen is a loaded page's result, with "blocked", "challenged", "status" and
     "wall", which judged() makes passed, cleared (a challenge that cleared
-    within the wait) or walled (still a challenge after it). For a load that
-    reached no page it is the word: a refusal's kind, such as cooling (refused
+    within the wait) or walled (still a challenge after it). Any other load gives
+    the word: passed for a file the service will not read, a refusal's kind, such as
+    cooling (refused
     while the site is left alone after a block, or held for the session it
     walled), timeout, error, or cancelled (stopped from outside: its caller hung
     up, or its crawl or map ran out of time). The line carries the registrable
@@ -111,9 +114,9 @@ def outcome_line(site, via, caller, ms, said):
     )
 
 
-# The result words of a handoff's closing outcome line: the person left the
-# page with no wall (handed), had the page and left it walled (unsolved), or
-# never opened it (unanswered).
+# The result words of a handoff's closing outcome line: the person left the page with
+# no wall (handed), opened it and left it walled, closed or on another site
+# (unsolved), or never opened it (unanswered).
 HANDOFF_RESULTS = ("handed", "unsolved", "unanswered")
 
 
@@ -169,9 +172,9 @@ class HandoffLine(NamedTuple):
 
 
 def log_handoff(line):
-    """The handoff line, one per handoff, written at its end beside its closing
-    outcome line: the record of a person's time in a session. line is a
-    HandoffLine.
+    """The handoff line, one per handoff, written at its end: the record of a person's
+    time in a session. A handoff asked for on a walled page also writes a closing
+    outcome line. line is a HandoffLine.
 
     It never holds "outcome site=", so the dashboard's outcome panels never
     count it.

@@ -9,19 +9,12 @@ are kept off real sites, and tests/run.sh runs this file.
 
 import asyncio
 import contextlib
-import hashlib
-import json
 import os
-import re
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import harness
-from harness import Fail, Fixture, expect, site
-
-
-def sha(text):
-    return hashlib.sha256(text.encode()).hexdigest()
+from harness import Fail, Fixture, act, call, expect, ref, sha, site
 
 
 harness.load_service(
@@ -350,25 +343,6 @@ async def site_handler(fx, request):
     if path.startswith("/results"):
         return html("<title>Results</title><p>ten blue links</p>")
     return html("<title>Missing</title>")
-
-
-def ref(snapshot, role, name):
-    m = re.search(r'%s "%s"[^\n]*?\[ref=([A-Za-z0-9_-]+)\]' % (role, re.escape(name)), snapshot or "")
-    if m is None:
-        raise Fail("no %s %r in the snapshot:\n%s" % (role, name, snapshot))
-    return m.group(1)
-
-
-async def call(http, path, body=None, token="agent-token"):
-    headers = {"Authorization": "Bearer " + token}
-    async with http.post(harness.API + path, json=body, headers=headers) as r:
-        return r.status, await r.json()
-
-
-async def act(http, name, sid, **body):
-    st, b = await call(http, "/session/" + name, {"id": sid, **body})
-    expect(st == 200, "%s answered %s: %s" % (name, st, json.dumps(b)[:600]))
-    return b
 
 
 def refused_note(b):

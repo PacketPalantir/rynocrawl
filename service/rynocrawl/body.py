@@ -1,4 +1,5 @@
-"""An API request's body, checked against Firecrawl's field names and types."""
+"""Validation of an API request's body. The fields the API accepts have Firecrawl's
+names and types. It accepts only some of Firecrawl's fields."""
 
 import ipaddress
 import json
@@ -62,7 +63,7 @@ def kind_of(v):
 
 
 def url_shape(url):
-    """http or https to a host Firecrawl would take: a dotted name or an IP literal."""
+    """Whether url is http or https to a dotted host name or an IP literal."""
     if not isinstance(url, str) or not valid_url(url):
         return False
     try:
@@ -83,10 +84,13 @@ def url_shape(url):
 
 
 class Body:
-    """A request body checked as Firecrawl's schema checks it, every problem at once.
+    """A request body, validated in full before it is refused, so that one 400 lists every
+    problem under `details` with Firecrawl's issue codes. A json format's schema is
+    checked afterwards, in a worker process, and its problem comes in a 400 of its own.
 
-    A key Firecrawl does not know is unrecognized_keys. A Firecrawl feature not
-    offered here is an issue that says so. Each reader returns the value, or its
+    A key this API does not know is unrecognized_keys, including one that Firecrawl
+    accepts, such as regexOnFullURL. A Firecrawl feature this API names but does not
+    offer is an issue that says so. Each reader returns the value, or its
     default when the value is missing, null or wrong, and records what was wrong.
     Readers called only to check a key that changes nothing here keep the schema
     strict without pretending to honour it.

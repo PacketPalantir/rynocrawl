@@ -30,25 +30,46 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
 OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
 
 
-def der_element(buf, i):
-    """(start of contents, end) of the DER element at offset i."""
+INTEGER, SEQUENCE, VERSION = 0x02, 0x30, 0xA0
+
+
+def der_element(buf, i, end, tag):
+    """(start of contents, end) of the DER element at offset i. Raises ValueError unless the
+    element has this tag, a DER length, and ends at or before end.
+
+    OpenSSL also accepts BER, including indefinite-length encoding (0x80). If this parser
+    accepted an encoding that OpenSSL reads differently, an attacker could send a
+    certificate that OpenSSL uses with the attacker's key and that parses here to the
+    pinned key. Accepting DER alone removes that ambiguity."""
+    if i + 2 > end or buf[i] != tag:
+        raise ValueError("not the element expected")
     n, i = buf[i + 1], i + 2
-    if n & 0x80:
-        k = n & 0x7F
+    if n >= 0x80:
+        k = n - 0x80  # 0 is BER's indefinite length
+        if not 1 <= k <= 4 or i + k > end:
+            raise ValueError("not a DER length")
         n, i = int.from_bytes(buf[i : i + k], "big"), i + k
+        if n < 0x80 or n >> (8 * (k - 1)) == 0:
+            raise ValueError("a non-minimal length")
+    if n > end - i:
+        raise ValueError("an element that runs past its container")
     return i, i + n
 
 
 def spki_pin(cert):
     """curl's sha256// pin of a DER certificate's public key, its SubjectPublicKeyInfo."""
     try:
-        i = der_element(cert, der_element(cert, 0)[0])[0]  # into tbsCertificate
-        if cert[i] == 0xA0:  # its explicit version
-            i = der_element(cert, i)[1]
-        for _ in range(5):  # serial, signature algorithm, issuer, validity, subject
-            i = der_element(cert, i)[1]
-        spki = cert[i : der_element(cert, i)[1]]
-    except (IndexError, TypeError):
+        i, end = der_element(cert, 0, len(cert), SEQUENCE)
+        if end != len(cert):
+            raise ValueError("bytes after the certificate")
+        i, end = der_element(cert, i, end, SEQUENCE)  # tbsCertificate
+        if cert[i] == VERSION:
+            i = der_element(cert, i, end, VERSION)[1]
+        # serial, signature algorithm, issuer, validity, subject
+        for tag in (INTEGER, SEQUENCE, SEQUENCE, SEQUENCE, SEQUENCE):
+            i = der_element(cert, i, end, tag)[1]
+        spki = cert[i : der_element(cert, i, end, SEQUENCE)[1]]
+    except (IndexError, TypeError, ValueError):
         return "(a certificate that does not parse)"
     return "sha256//" + base64.b64encode(hashlib.sha256(spki).digest()).decode("ascii")
 

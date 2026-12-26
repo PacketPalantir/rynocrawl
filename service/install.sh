@@ -46,7 +46,7 @@ vnc_parts() {
   # Xtigervnc is the X server and the VNC server in one process. Started with
   # -rfbunixpath, -rfbport -1 and -nolisten local, it takes viewers on a unix
   # socket and opens no TCP port: -rfbunixpath alone still listens on TCP 5900
-  # plus the display number (tests/spike/h0_spike.py xserver).
+  # plus the display number.
   export DEBIAN_FRONTEND=noninteractive
   apt-get update
   apt-get install -y --no-install-recommends tigervnc-standalone-server
@@ -147,6 +147,8 @@ chown -R camoufox /data
 
 # The browser, into the user's own cache, where USER camoufox looks for it.
 runuser -u camoufox -- env HOME=/home/camoufox python -I -m camoufox fetch
+# The service reads the fingerprint model and never writes it.
+chown -R root:root "$site/fpgen/data"
 
 # The build camoufox fetch installed, read from the version.json beside the
 # build camoufox launches, against browser.lock: its version, its build, and

@@ -11,6 +11,7 @@ from __future__ import annotations
 import ast
 import base64
 import contextlib
+import functools
 import hashlib
 import importlib.util
 import io
@@ -21,8 +22,10 @@ import socket
 import ssl
 import subprocess
 import sys
+import tempfile
 import threading
 import time
+import tomllib
 import types
 import unittest
 from collections.abc import Callable, Iterator
@@ -51,6 +54,8 @@ server = importlib.util.module_from_spec(spec)
 # up by name to read string annotations, and Python 3.13 fails if it is absent.
 sys.modules[spec.name] = server
 loader.exec_module(server)
+importlib.import_module("rynocrawl_mcp.main")  # a run imports these two as it needs them
+importlib.import_module("rynocrawl_mcp.connect")
 # The package server.py loaded. client.<module>.<name> is where each name of the client lives.
 client = sys.modules["rynocrawl_mcp"]
 # Every module of the client, the entry point first.
@@ -143,11 +148,17 @@ class FakeSessions:
         self.open: dict[str, dict[str, Any]] = {}
         self.count = 0
 
-    def start(self, token, account=None, age=0):
+    def start(self, token, account=None, age=0, opening=None):
         self.count += 1
         sid = f"sid-{self.count}"
         now = time.monotonic()
-        self.open[sid] = {"token": token, "account": account, "opened": now - age, "used": now}
+        self.open[sid] = {
+            "token": token,
+            "account": account,
+            "opened": now - age,
+            "used": now,
+            "opening": opening,
+        }
         return sid
 
     def answer(self, method, path, body, token):
@@ -155,7 +166,15 @@ class FakeSessions:
         if method == "GET":
             return self.listing(path, mine)
         if path == "/session/open":
-            return self.open_one((body or {}).get("account"), mine, token)
+            return self.open_one(body or {}, mine, token)
+        if path == "/session/close" and "opening" in (body or {}):
+            named = [sid for sid, s in mine.items() if s["opening"] == body["opening"]]
+            if not named:
+                return 404, {
+                    "error": "no open session was opened with that name",
+                    "code": "NO_SUCH_OPENING",
+                }
+            return self.act(path, named[0], mine)
         return self.act(path, (body or {}).get("id"), mine)
 
     @staticmethod
@@ -185,7 +204,8 @@ class FakeSessions:
         told = {"handoff": s["handoff"]} if s.get("handoff") else {}
         return 200, {**STATE, "id": sid, "age": age, "idle": idle, **told, "limits": self.LIMITS}
 
-    def open_one(self, account, mine, token):
+    def open_one(self, body, mine, token):
+        account = body.get("account")
         if len(mine) >= self.CAP:
             each = "; ".join("%ds old, idle %ds" % self.times(s) for s in mine.values())
             return 409, {
@@ -194,7 +214,8 @@ class FakeSessions:
             }
         if account and any(s["account"] == account for s in mine.values()):
             return 409, {"error": f"account {account} is open in another session", "limits": self.LIMITS}
-        return 200, {**STATE, "id": self.start(token, account), "limits": self.LIMITS}
+        sid = self.start(token, account, opening=body.get("opening"))
+        return 200, {**STATE, "id": sid, "limits": self.LIMITS}
 
     def act(self, path, sid, mine):
         if sid not in mine:
@@ -212,7 +233,7 @@ class FakeAPI:
     handler, keyed by (method, path without its query), answers with what it returns for the
     body and the query."""
 
-    def __init__(self):
+    def __init__(self, tls: tuple[str, str] | None = None):
         self.routes: dict[tuple[str, str], Any] = {}
         self.handlers: dict[tuple[str, str], Callable[[Any, dict[str, list[str]]], tuple[int, Any]]] = {}
         self.delay: dict[tuple[str, str], float] = {}
@@ -263,7 +284,11 @@ class FakeAPI:
                 pass
 
         self.httpd = QuietServer(("127.0.0.1", 0), Handler)
-        self.url = f"http://127.0.0.1:{self.httpd.server_address[1]}"
+        self.url = f"http{'s' if tls else ''}://127.0.0.1:{self.httpd.server_address[1]}"
+        if tls:  # the certificate's file and its key's
+            ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            ctx.load_cert_chain(*tls)
+            self.httpd.socket = ctx.wrap_socket(self.httpd.socket, server_side=True)
         threading.Thread(target=self.httpd.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True).start()
 
     def close(self):
@@ -671,6 +696,13 @@ class BodyShaping(Base):
         self.assertIn("No results", text)
         self.assertEqual(self.fake.seen[0][2], {"query": "x", "limit": 3, "origin": client.settings.ORIGIN})
 
+    def test_an_empty_search_passes_on_what_the_service_said(self):
+        reply = {"success": True, "data": {"web": []}, "warning": "two engines did not answer."}
+        self.fake.routes[("POST", "/v2/search")] = (200, reply)
+        text, err = self.call("search", {"query": "x"})
+        self.assertFalse(err)
+        self.assertTrue(text.endswith("was refused. The service says: two engines did not answer."), text)
+
     def test_search_shows_injection_flags(self):
         self.fake.routes[("POST", "/v2/search")] = (
             200,
@@ -816,7 +848,7 @@ class BodyShaping(Base):
                 "status": "completed",
                 "total": 2,
                 "completed": 2,
-                "creditsUsed": 2,
+                "creditsUsed": 4,
                 "warning": "a crawl here loads at most 10 pages",
                 "data": [
                     {
@@ -832,7 +864,8 @@ class BodyShaping(Base):
         )
         text, err = self.call("crawl", {"url": PUBLIC, "includePaths": "^/docs/"})
         self.assertFalse(err)
-        self.assertIn("2 pages loaded", text)
+        # Two loads gave no page, such as an archive and a link to a page already loaded.
+        self.assertTrue(text.startswith(f"Crawl of {PUBLIC}: 2 pages.\nIt spent 4 page loads"), text)
         self.assertIn("first page text", text)
         self.assertIn("second page text", text)
         self.assertIn("at most 10 pages", text)
@@ -981,12 +1014,10 @@ class ServiceLimits(Base):
         self.assertEqual([k for k in self.fake.seen if k[0] == "GET"], [("GET", "/", None)])
         self.assertEqual(got["/v2/crawl"], client.service_api.wait_s(900))
         self.assertEqual(got["/v2/map"], client.service_api.wait_s(400))
-        self.assertEqual(got["/v2/scrape"], client.service_api.wait_s(10 + (2 * 40000 + 2000) / 1000 + 20))
+        self.assertEqual(got["/v2/scrape"], client.service_api.wait_s(40))  # its own timeout
         self.assertEqual(self.fake.seen[-2][2]["limit"], 9000)
 
-    def test_a_screenshot_adds_its_time_to_the_wait(self):
-        limits = {"queueS": 10, "loadS": 20, "shotS": 7}
-        self.fake.routes[("GET", "/")] = (200, {"status": "healthy", "limits": limits})
+    def test_a_screenshot_adds_nothing_to_the_wait(self):
         self.fake.routes[("POST", "/v2/scrape")] = (
             200,
             {"success": True, "data": {"screenshot": "", "metadata": {"url": PUBLIC, "statusCode": 200}}},
@@ -996,7 +1027,7 @@ class ServiceLimits(Base):
             self.assertFalse(
                 client.tools.call_tool("scrape", {"url": PUBLIC, "formats": ["screenshot"]})["isError"]
             )
-        self.assertEqual(got["/v2/scrape"], client.service_api.wait_s(10 + 2 * 30000 / 1000 + 20 + 7))
+        self.assertEqual(got["/v2/scrape"], client.service_api.wait_s(30))
 
     def test_defaults_until_the_service_says(self):
         self.fake.routes[("GET", "/")] = (503, {"status": "unhealthy"})
@@ -1087,6 +1118,20 @@ class Version(unittest.TestCase):
             releases[0], client.settings.VERSION, "the newest release in CHANGELOG.md is not VERSION"
         )
 
+    def test_the_quick_start_runs_this_version(self):
+        root = HERE.parent
+        for name, pattern in (
+            ("compose.yaml", r"packetpalantir/rynocrawl:([0-9.]+)"),
+            (
+                "README.md",
+                r"--branch v(\S+)|packetpalantir/rynocrawl:([0-9.]+)|refs/tags/v(\S+)|rynocrawl@v(\S+?)#",
+            ),
+            ("docs/configuration.md", r"packetpalantir/rynocrawl:([0-9.]+)"),
+        ):
+            found = re.findall(pattern, (root / name).read_text(encoding="utf-8"))
+            named = {v for match in found for v in ([match] if isinstance(match, str) else match) if v}
+            self.assertEqual(named, {client.settings.VERSION}, "%s runs another version" % name)
+
 
 class Errors(Base):
     def test_unrecognised_key(self):
@@ -1171,6 +1216,15 @@ class Errors(Base):
         self.assertTrue(err)
         self.assertIn("cooldown", text)
         self.assertIn("Do not retry", text)
+
+    def test_page_429_passes_on_what_the_service_said(self):
+        """How long the site rests, and that a session could still load it, are in the warning."""
+        why = "the page is still a bot wall; the service leaves example.com alone for 15 minutes"
+        doc = {"markdown": "x", "warning": why, "metadata": {"url": PUBLIC, "statusCode": 429}}
+        self.fake.routes[("POST", "/v2/scrape")] = (200, {"success": True, "data": doc})
+        text, err = self.call("scrape", {"url": PUBLIC})
+        self.assertTrue(err)
+        self.assertIn(f"Do not retry. The service says: {why}.", text)
 
     def test_page_504_is_unreachable(self):
         self.fake.routes[("POST", "/v2/scrape")] = (
@@ -1264,7 +1318,7 @@ class Errors(Base):
         )
         text, err = self.call("crawl", {"url": PUBLIC, "maxChars": 5000})
         self.assertFalse(err)
-        self.assertIn("2 pages loaded", text)
+        self.assertIn(": 2 pages.", text)
         self.assertIn("## 1. https://a.example/1", text)
         self.assertIn("## 2. https://a.example/2", text)
         self.assertLess(len(text), 5200)
@@ -1285,7 +1339,7 @@ class Errors(Base):
         )
         text, err = self.call("crawl", {"url": PUBLIC, "maxChars": 2400})
         self.assertFalse(err)
-        self.assertIn("3 pages loaded", text)
+        self.assertIn(": 3 pages.", text)
         self.assertIn("## 1. https://a.example/0", text)
         self.assertIn("2 more pages did not fit in maxChars:\nhttps://a.example/1\nhttps://a.example/2", text)
 
@@ -1603,7 +1657,11 @@ class Browser(Base):
     def test_open_checks_the_url_and_keeps_the_id(self):
         text, err = self.open(account="shop")
         self.assertFalse(err, text)
-        self.assertEqual(self.fake.seen[0][2], {"url": "https://example.com/", "account": "shop"})
+        sent = self.fake.seen[0][2]
+        self.assertEqual(
+            {k: v for k, v in sent.items() if k != "opening"},
+            {"url": "https://example.com/", "account": "shop"},
+        )
         self.assertEqual(self.fake.auth[0], "Bearer t0ken")
         self.assertEqual(client.state._browser["id"], "sid-1")
         self.assertIn("[ref=e5]", text)
@@ -1867,63 +1925,93 @@ class Browser(Base):
         text, err = self.call("browser_close", {"force": True})
         self.assertFalse(err, text)
         self.assertIn("Session sid-1 closed", text)
-        self.assertEqual(
-            self.fake.seen[-2:], [("GET", "/session", None), ("POST", "/session/close", {"id": "sid-1"})]
-        )
+        # Closed by the name its open gave it, which is all this process has of it.
+        [opened, closed] = [b for _, p, b in self.fake.seen if p in ("/session/open", "/session/close")]
+        self.assertEqual(closed, {"opening": opened["opening"]})
+        self.assertRegex(opened["opening"], r"\A[A-Za-z0-9_-]{16,64}\Z")
         self.assertEqual(self.fake.sessions.open, {})
         self.assertIsNone(client.state._browser["lost"])
 
-    def test_force_leaves_a_session_opened_outside_the_lost_open(self):
-        for age in (0, 200):  # opened after this conversation's open was given up, and before it was sent
-            with self.subTest(age=age):
-                now = time.monotonic()
-                client.state._browser["lost"] = (now - 100, now - 90)
-                sid = self.other(age=age)
+    def test_force_never_ends_another_conversations_session(self):
+        """Whatever its age, a handoff it had included, and with one or several open."""
+        for ages in ((0,), (95,), (200,), (95, 95)):
+            with self.subTest(ages=ages):
+                client.state._browser["lost"] = "the-name-of-a-lost-open"
+                others = [self.other(age=age) for age in ages]
+                self.fake.sessions.open[others[0]]["handoff"] = {"state": "completed", "view": "live"}
                 text, err = self.call("browser_close", {"force": True})
-                self.assertTrue(err)
-                self.assertIn("opened by another conversation", text)
-                self.assertIn(sid, self.fake.sessions.open)
-                self.assertNotIn(("POST", "/session/close", {"id": sid}), self.fake.seen)
+                self.assertFalse(err, text)
+                self.assertIn("it has closed, or never opened", text)
+                self.assertEqual(sorted(self.fake.sessions.open), sorted(others))
                 self.assertIsNone(client.state._browser["lost"])
-                del self.fake.sessions.open[sid]
+                self.fake.sessions.open.clear()
 
-    def test_force_leaves_a_session_that_had_a_handoff(self):
-        """A handoff moves a session's age on by its length, into any window. A lost open
-        never had one, so a session that did is another conversation's."""
-        now = time.monotonic()
-        client.state._browser["lost"] = (now - 100, now - 90)
-        sid = self.other(age=95)
-        self.fake.sessions.open[sid]["handoff"] = {"state": "completed", "view": "live", "left": 2}
+    def test_force_finds_the_lost_session_among_others(self):
+        self.other()
+        lost = self.fake.sessions.start(MY_TOKEN, opening="the-name-of-a-lost-open")
+        self.other()
+        client.state._browser["lost"] = "the-name-of-a-lost-open"
+        text, err = self.call("browser_close", {"force": True})
+        self.assertFalse(err, text)
+        self.assertIn(f"Session {lost} closed", text)
+        self.assertEqual(sorted(self.fake.sessions.open), ["sid-1", "sid-3"])
+
+    def test_each_open_has_a_name_of_its_own(self):
+        for _ in range(2):
+            self.open()
+            self.call("browser_close", {})
+        names = [b["opening"] for _, p, b in self.fake.seen if p == "/session/open"]
+        self.assertEqual(len(set(names)), 2)
+
+    def test_force_on_an_older_service_ends_none(self):
+        """A service from before 0.3.2 reads no name, and answers for the id it was not given."""
+        other = self.other()
+        client.state._browser["lost"] = "the-name-of-a-lost-open"
+        self.fake.routes["POST", "/session/close"] = (404, {"error": "no open session (no id given)"})
         text, err = self.call("browser_close", {"force": True})
         self.assertTrue(err)
-        self.assertIn("has had a handoff, so another conversation opened it", text)
-        self.assertIn(sid, self.fake.sessions.open)
-        self.assertNotIn(("POST", "/session/close", {"id": sid}), self.fake.seen)
-        self.assertIsNone(client.state._browser["lost"])
+        self.assertIn("older than its client", text)
+        self.assertIn("5 minutes", text)
+        self.assertIn(other, self.fake.sessions.open)
 
-    def test_force_with_several_open_ends_none(self):
-        now = time.monotonic()
-        client.state._browser["lost"] = (now - 1, now)
-        self.other()
-        self.other()
-        text, err = self.call("browser_close", {"force": True})
+    def test_a_failure_that_closed_the_session_forgets_its_id(self):
+        self.open()
+        why = "click did not finish in 30s and the page stopped answering; the session was closed"
+        self.fake.routes["POST", "/session/click"] = (504, {"error": why, "id": "sid-1", "closed": True})
+        text, err = self.call("browser_click", {"ref": "e1"})
         self.assertTrue(err)
-        self.assertIn("2 sessions are open; each client closes its own", text)
-        self.assertIn("ends none", text)
-        self.assertIn("5 idle minutes", text)
-        self.assertEqual(len(self.fake.sessions.open), 2)
-        self.assertIsNotNone(client.state._browser["lost"])
+        self.assertIn("the session was closed", text)
+        self.assertIn("browser_open", text)
+        self.assertIsNone(client.state._browser["id"])
         text, err = self.open()
         self.assertFalse(err, text)
-        self.assertEqual(client.state._browser["id"], "sid-3")
 
-    def test_force_with_none_open_says_the_lost_one_closed(self):
-        now = time.monotonic()
-        client.state._browser["lost"] = (now - 1, now)
-        text, err = self.call("browser_close", {"force": True})
-        self.assertFalse(err, text)
-        self.assertIn("has closed", text)
-        self.assertIsNone(client.state._browser["lost"])
+    def test_a_timeout_that_left_the_session_open_keeps_its_id(self):
+        self.open()
+        why = "click did not finish in 30s and was stopped; the session is still open"
+        self.fake.routes["POST", "/session/click"] = (504, {**STATE, "error": why, "id": "sid-1"})
+        text, err = self.call("browser_click", {"ref": "e1"})
+        self.assertTrue(err)
+        self.assertEqual(client.state._browser["id"], "sid-1")
+
+    def test_a_refused_secret_is_not_worded_as_this_host_refused(self):
+        self.open()
+        why = "the page is at login.other.example, not one of the item's hosts; nothing was typed"
+        self.route("type", 403, {"error": why})
+        text, err = self.call("browser_type", {"ref": "e1", "text": "x"})
+        self.assertTrue(err)
+        self.assertIn(why, text)
+        self.assertNotIn("SESSION_SOURCES", text)
+        self.assertNotIn("this host", text)
+
+    def test_an_account_still_being_saved_says_to_try_again(self):
+        why = "account shop is still being saved by a session of claude-code's that is closing"
+        self.fake.routes["POST", "/session/open"] = (409, {"error": why, "code": "ACCOUNT_SAVING"})
+        text, err = self.call("browser_open", {"account": "shop"})
+        self.assertTrue(err)
+        self.assertIn("still being saved", text)
+        self.assertIn("again after a few seconds", text)
+        self.assertNotIn("belong to other conversations", text)
 
     def test_an_open_answered_without_an_id_is_lost(self):
         self.route("open", 200, {**STATE, "id": None})
@@ -1945,12 +2033,11 @@ class Browser(Base):
         self.assertIsNone(client.state._browser["lost"])
 
     def test_the_conflict_points_at_force_only_after_a_lost_open(self):
-        now = time.monotonic()
-        client.state._browser["lost"] = (now - 1, now)
+        client.state._browser["lost"] = "the-name-of-a-lost-open"
         self.other(account="shop")
         text, err = self.open(account="shop")
         self.assertTrue(err)
-        self.assertIn("browser_close force=true ends it while it is the only one open", text)
+        self.assertIn("browser_close force=true ends it.", text)
 
     def test_the_front_door_on_the_session_port(self):
         self.route("open", 403, {"code": "HOST_REFUSED", "error": "Host rynocrawl.example is not served"})
@@ -1967,10 +2054,10 @@ class Browser(Base):
         self.open()
         self.call("browser_snapshot", {})
         self.call("browser_close", {})
-        client.state._browser["lost"] = (time.monotonic() - 1, time.monotonic())
+        client.state._browser["lost"] = "the-name-of-a-lost-open"
         self.call("browser_close", {"force": True})
         methods = [m for m, _, _ in self.fake.seen]
-        self.assertEqual(methods, ["POST", "POST", "POST", "GET"])
+        self.assertEqual(methods, ["POST", "POST", "POST", "POST"])
         for headers in self.fake.headers:
             self.assertEqual(headers["Content-Type"], "application/json")
             self.assertNotIn("Origin", headers)
@@ -2324,6 +2411,31 @@ class Secrets(Browser):
         self.assertIn("26 lowercase letters and digits, not its title", text)
         self.assertIn("Example vault", text)
         self.assertEqual(self.ops, [])
+
+    def test_a_session_changed_while_1password_was_read(self):
+        self.open()
+        self.route("type_secret")
+        state = client.state._browser
+
+        def slow(item):
+            state["id"], state["secrets"] = "another-session", []
+            return self.item
+
+        with patch_client("vault_item", slow):
+            text, err = self.type()
+        self.assertTrue(err)
+        self.assertIn("nothing was typed", text)
+        self.assertEqual([k for k in self.fake.seen if k[1].endswith("/type_secret")], [])
+        self.assertEqual(state["secrets"], [])
+
+    def test_an_item_with_an_apps_address_and_a_broken_one(self):
+        urls: list[Any] = [{"href": "android-app://com.shop.app"}, {"href": "https://[bad"}]
+        self.assertEqual(
+            client.vault.item_sites({"urls": [*urls, *ITEM["urls"]]}),
+            ["www.shop.example", "accounts.shop.example"],
+        )
+        with self.assertRaises(client.errors.ToolError):
+            client.vault.item_sites({"urls": urls})
 
     def test_an_item_with_no_website_or_no_such_field(self):
         self.open()
@@ -2704,6 +2816,34 @@ class Handoff(Browser):
         self.assertNotIn("failed", text)
         self.assertIn("/session/snapshot", [seen[1] for seen in self.fake.seen])
 
+    def test_a_handoff_whose_session_was_closed_during_the_wait(self):
+        """The answer is for the session that was handed over. One this conversation opened
+        since is not read for it, whether or not the answer carried the page."""
+        for late in (True, False):
+            with self.subTest(late=late):
+                self.start()
+                first = client.state._browser["id"]
+                self.handoff.page_late = late
+                self.handoff.page = STATE
+                self.handoff.to("completed")
+                before = len(self.fake.seen)
+                real = client.handoff.poll_handoff
+
+                def changed(sid, real=real):
+                    out = real(sid)
+                    self.call("browser_close", {})
+                    self.open()
+                    return out
+
+                with mock.patch.object(client.handoff, "poll_handoff", changed):
+                    text, err = self.call("browser_handoff_wait", {})
+                self.assertNotEqual(client.state._browser["id"], first)
+                self.assertEqual(err, late, text)
+                self.assertIn("has closed", text)
+                self.assertNotIn("takes your actions again", text)
+                self.assertNotIn("/session/snapshot", [p for _, p, _ in self.fake.seen[before:]])
+                self.call("browser_close", {})
+
     def test_a_completed_handoff_whose_page_cannot_be_read(self):
         self.start()
         self.route("snapshot", 404, {"error": "session sid-1 has closed: it reached the limit of 30 minutes"})
@@ -2982,6 +3122,90 @@ class Pinning(unittest.TestCase):
         self.assertEqual(client.pinning.spki_pin(self.der), self.pin)
         self.assertEqual(client.pinning.spki_pin(b"\x30\x03\x02"), "(a certificate that does not parse)")
 
+    @staticmethod
+    def tlv(tag, body):
+        n = len(body)
+        size = bytes([n]) if n < 0x80 else b"\x82" + n.to_bytes(2, "big")
+        return bytes([tag]) + size + body
+
+    def lookalike(self, algorithm):
+        """(certificate, key file) for a new key. algorithm(the pinned SubjectPublicKeyInfo)
+        supplies the certificate's signature algorithm field. The signature is not valid:
+        the client does not verify it."""
+        key, pub = self.dir / "other.pem", self.dir / "other.der"
+        run = functools.partial(subprocess.run, check=True, capture_output=True)
+        run(["openssl", "genpkey", "-algorithm", "RSA", "-pkeyopt", "rsa_keygen_bits:2048", "-out", str(key)])
+        run(["openssl", "pkey", "-in", str(key), "-pubout", "-outform", "DER", "-out", str(pub)])
+        pem = run(["openssl", "x509", "-in", str(self.dir / "cert.pem"), "-pubkey", "-noout"]).stdout
+        pinned = run(["openssl", "pkey", "-pubin", "-outform", "DER"], input=pem).stdout
+        name = self.tlv(0x30, b"")
+        validity = self.tlv(0x30, self.tlv(0x17, b"260101000000Z") + self.tlv(0x17, b"351230000000Z"))
+        inner = self.tlv(0x02, b"\x01") + algorithm(pinned) + name + validity + name + pub.read_bytes()
+        outer = self.tlv(0x30, self.OID + b"\x05\x00")
+        cert = self.tlv(0x30, self.tlv(0x30, inner) + outer + self.tlv(0x03, b"\x00" + b"\x01" * 256))
+        return cert, key
+
+    OID = bytes.fromhex("06092a864886f70d01010b")  # sha256WithRSAEncryption
+
+    def test_a_certificate_openssl_reads_another_way_is_refused(self):
+        """The impostor's certificate uses BER indefinite-length encoding in its signature
+        algorithm, with the pinned key's SubjectPublicKeyInfo inside. OpenSSL accepts it and
+        uses the impostor's key. A parser that reads 0x80 as a length finds the pinned key."""
+
+        def indefinite(pinned):
+            inner = b"\x30\x80" + b"\x05\x00" + pinned + b"\x00\x00"
+            return b"\x30\x80" + self.OID + inner + b"\x00\x00"
+
+        cert, key = self.lookalike(indefinite)
+        self.assertNotEqual(client.pinning.spki_pin(cert), self.pin)
+        pem = self.dir / "lookalike.pem"
+        pem.write_text(ssl.DER_cert_to_PEM_cert(cert))
+        heard = []
+
+        class Impostor(BaseHTTPRequestHandler):
+            def do_GET(self):
+                heard.append(self.headers.get("Authorization"))
+                self.send_response(200)
+                self.send_header("Content-Length", "2")
+                self.end_headers()
+                self.wfile.write(b"{}")
+
+            def log_message(self, *a):
+                pass
+
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        ctx.load_cert_chain(str(pem), str(key))  # OpenSSL takes the certificate, and for this key
+        httpd = QuietServer(("127.0.0.1", 0), Impostor)
+        httpd.socket = ctx.wrap_socket(httpd.socket, server_side=True)
+        threading.Thread(target=httpd.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True).start()
+        try:
+            url = f"https://127.0.0.1:{httpd.server_address[1]}"
+            with mock.patch.object(type(self), "url", url), self.assertRaises(client.errors.ToolError):
+                self.get(self.pin)
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
+        self.assertEqual(heard, [], "the token went to a server that does not hold the pinned key")
+
+    def test_only_der_is_read(self):
+        """BER encodings that are not DER are rejected, and so is a truncated certificate."""
+        good = self.der
+        start = 4  # tbsCertificate, after the outer SEQUENCE's tag and three bytes of length
+        self.assertEqual(good[:2], b"\x30\x82")
+        cases = {
+            "trailing bytes": good + b"\x00",
+            "truncated": good[:-1],
+            "an indefinite outer length": b"\x30\x80" + good[4:] + b"\x00\x00",
+            "a non-minimal length": b"\x30\x83\x00" + good[2:],
+            "another tag for the certificate": b"\x31" + good[1:],
+            "another tag inside it": good[:start] + b"\x31" + good[start + 1 :],
+            "nothing": b"",
+        }
+        for what, cert in cases.items():
+            with self.subTest(what):
+                self.assertEqual(client.pinning.spki_pin(cert), "(a certificate that does not parse)")
+        self.assertEqual(client.pinning.spki_pin(None), "(a certificate that does not parse)")
+
     def test_the_pinned_key_is_spoken_to(self):
         self.seen.clear()
         self.assertEqual(self.get(self.pin), (200, {"ok": True}))
@@ -3152,7 +3376,7 @@ class BrowserOnly(unittest.TestCase):
         self.assertEqual(
             self.fake.seen,
             [
-                ("POST", "/session/open", {"url": PUBLIC}),
+                ("POST", "/session/open", {"url": PUBLIC, "opening": mock.ANY}),
                 ("GET", "/session/handoff?id=sid-1&wait=0", None),
                 ("POST", "/session/close", {"id": "sid-1"}),
             ],
@@ -3291,7 +3515,7 @@ class BrowserOnly(unittest.TestCase):
         self.assertEqual(
             self.fake.seen,
             [
-                ("POST", "/session/open", {"url": "https://unresolvable.invalid/"}),
+                ("POST", "/session/open", {"url": "https://unresolvable.invalid/", "opening": mock.ANY}),
                 ("GET", "/session/handoff?id=sid-1&wait=0", None),
                 ("POST", "/session/close", {"id": "sid-1"}),
             ],
@@ -3399,9 +3623,9 @@ class Settings(unittest.TestCase):
         err = io.StringIO()
         with (
             patch_each(**{**self.UNSET, **values}),
-            mock.patch.object(server.sys, "stderr", err),
+            mock.patch.object(sys, "stderr", err),
         ):
-            status = server.main(["server.py", *args])
+            status = client.main.main(["server.py", *args])
         return status, err.getvalue()
 
     def test_each_mode_names_every_setting_it_lacks(self):
@@ -3560,6 +3784,236 @@ class Settings(unittest.TestCase):
                 with mock.patch.dict(os.environ, env_with(), clear=True):
                     fresh_loader.exec_module(fresh)
                 self.assertEqual(getattr(fresh, name), "")
+
+
+class Connect(unittest.TestCase):
+    """The connection string, connect, and a start from the connection it saved."""
+
+    TOKEN = "ab" * 32
+
+    def setUp(self):
+        work = tempfile.TemporaryDirectory()
+        self.addCleanup(work.cleanup)
+        self.home = Path(work.name)
+        key, cert = str(self.home / "key.pem"), str(self.home / "cert.pem")
+        subprocess.run(
+            ["openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes"]
+            + ["-days", "1", "-subj", "/CN=test", "-keyout", key, "-out", cert],
+            check=True,
+            capture_output=True,
+        )
+        self.fake = FakeAPI((cert, key))
+        self.addCleanup(self.fake.close)
+        self.pin = client.pinning.spki_pin(ssl.PEM_cert_to_DER_cert(Path(cert).read_text()))
+        self.fake.routes[("GET", "/")] = (200, {"service": "rynocrawl", "limits": {}, "search": False})
+        self.fake.routes[("GET", "/session/handoff/authority")] = (
+            200,
+            {"certificate": "a certificate\n", "fingerprint": "AA:BB"},
+        )
+        self.saved = self.home / ".config" / "rynocrawl"
+
+    def there(self, **changed):
+        port = int(self.fake.url.rpartition(":")[2])
+        return client.connection.Connection("127.0.0.1", port, self.pin, self.TOKEN)._replace(**changed)
+
+    def run_client(self, *args, said="", **env):
+        p = subprocess.run(
+            [sys.executable, "-I", str(HERE / "server.py"), *args],
+            input=said,
+            capture_output=True,
+            text=True,
+            env={"HOME": str(self.home), **env},
+            timeout=30,
+            check=False,
+        )
+        return p.returncode, p.stdout, p.stderr
+
+    def test_a_string_carries_the_connection(self):
+        for pin in (self.pin, "sha256//" + "+/" * 21 + "8="):
+            there = self.there(pin=pin)
+            self.assertEqual(client.connection.parse(f"  {there.string()}\n"), there)
+            self.assertRegex(there.string(), r"^[a-zA-Z0-9:._-]+$")  # nothing a shell or a chat changes
+
+    def test_a_string_that_is_not_whole_is_refused(self):
+        whole = self.there().string()
+        for text in ("", "rynocrawl:", whole[:-1], whole + "0", whole.replace("127.0.0.1", "a b")):
+            with self.subTest(text=text):
+                self.assertIsNone(client.connection.parse(text))
+        self.assertIsNone(client.connection.parse(self.there(port=0).string()))
+        self.assertIsNone(client.connection.parse(self.there(port=70000).string()))
+
+    def test_connect_saves_and_a_start_uses_it(self):
+        self.saved.mkdir(parents=True)
+        (self.saved / "settings").write_text(
+            "RYNOCRAWL_SECRET_VAULT=Mine\nRYNOCRAWL_SESSION_URL=https://old:1\n"
+        )
+        rc, out, err = self.run_client("connect", said=self.there().string() + "\n")
+        self.assertEqual(rc, 0, out + err)
+        self.assertNotIn(self.TOKEN, out + err)
+        self.assertIn(f"python3 -I {HERE / 'server.py'}", out)
+        self.assertEqual((self.saved / "handoff-ca.pem").read_text(), "a certificate\n")
+        self.assertIn("AA:BB", out)
+        files = list(self.saved.iterdir())
+        self.assertEqual(len(files), 3, files)
+        for file in files:
+            self.assertEqual(file.stat().st_mode & 0o777, 0o600, file.name)
+        kept = (self.saved / "settings").read_text().splitlines()
+        self.assertIn("RYNOCRAWL_SECRET_VAULT=Mine", kept)
+        self.assertNotIn("RYNOCRAWL_SESSION_URL=https://old:1", kept)
+
+        self.fake.routes[("POST", "/v2/scrape")] = (403, {"error": "no", "code": "API_REFUSED"})
+        self.fake.auth.clear()
+        listing = {"jsonrpc": "2.0", "id": 1, "method": "tools/list"}
+        scrape = {"name": "scrape", "arguments": {"url": PUBLIC}}
+        call = {"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": scrape}
+        rc, out, err = self.run_client(said=json.dumps(listing) + "\n" + json.dumps(call) + "\n")
+        replies = {r["id"]: r["result"] for r in map(json.loads, out.splitlines())}
+        names = {t["name"] for t in replies[1]["tools"]}
+        self.assertLessEqual({"scrape", "browser_open", "browser_handoff", "browser_type_secret"}, names)
+        self.assertNotIn("search", names)  # as GET / on the session port said
+        self.assertIn("API_CALLERS", replies[2]["content"][0]["text"])
+        self.assertEqual(set(self.fake.auth), {f"Bearer {self.TOKEN}"})
+
+    def test_a_running_client_never_sends_another_services_token(self):
+        """A new token for the same service is used with no restart. Once connect saves another
+        service, a client still running sends its token nowhere and says to restart."""
+        key, cert = str(self.home / "key.pem"), str(self.home / "cert.pem")
+        other = FakeAPI((cert, key))
+        self.addCleanup(other.close)
+        other.routes[("GET", "/")] = self.fake.routes[("GET", "/")]
+        self.fake.routes[("POST", "/v2/scrape")] = (403, {"error": "no", "code": "API_REFUSED"})
+        self.run_client("connect", said=self.there().string() + "\n")
+        running: Any = subprocess.Popen(
+            [sys.executable, "-I", str(HERE / "server.py")],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            env={"HOME": str(self.home)},
+        )
+        self.addCleanup(running.wait, 30)
+        self.addCleanup(running.stdout.close)
+        self.addCleanup(running.stdin.close)
+
+        def scraped():
+            params = {"name": "scrape", "arguments": {"url": PUBLIC}}
+            call = {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": params}
+            self.fake.auth.clear()
+            running.stdin.write(json.dumps(call) + "\n")
+            running.stdin.flush()
+            said = json.loads(running.stdout.readline())["result"]["content"][0]["text"]
+            return said, set(self.fake.auth)
+
+        self.assertEqual(scraped()[1], {f"Bearer {self.TOKEN}"})
+        rotated, others = "cd" * 32, "ef" * 32
+        self.run_client("connect", said=self.there(token=rotated).string() + "\n")
+        self.assertEqual(scraped()[1], {f"Bearer {rotated}"})
+
+        port = int(other.url.rpartition(":")[2])
+        rc, out, _ = self.run_client("connect", said=self.there(port=port, token=others).string() + "\n")
+        self.assertEqual(rc, 0, out)
+        said, sent = scraped()
+        self.assertEqual(sent, set())
+        self.assertIn("restart", said)
+        for file in self.saved.iterdir():
+            self.assertNotIn(rotated, file.read_text(), "the first service's token was kept")
+
+        other.auth.clear()
+        self.run_client()
+        self.assertEqual(set(other.auth), {f"Bearer {others}"})
+
+    def test_a_service_in_the_environment_wins(self):
+        self.run_client("connect", said=self.there().string() + "\n")
+        self.fake.auth.clear()
+        for env in (
+            {"RYNOCRAWL_API_URL": "http://127.0.0.1:9"},
+            {"RYNOCRAWL_SESSION_URL": "https://127.0.0.1:9"},
+        ):
+            with self.subTest(env=env):
+                self.run_client(**env)
+                self.assertEqual(self.fake.auth, [])
+
+    def test_another_key_gets_nothing(self):
+        there = self.there(pin="sha256//" + "A" * 43 + "=")
+        rc, out, _ = self.run_client("connect", said=there.string() + "\n")
+        self.assertEqual(rc, 1)
+        self.assertIn("another key", out)
+        self.assertEqual(self.fake.seen, [])
+        self.assertFalse(self.saved.exists())
+
+    def test_a_refusal_saves_nothing_and_says_what_to_do(self):
+        for answer, words in (
+            ((401, {"error": "unknown token"}), "--new-token"),
+            ((403, {"error": "192.0.2.1 may not use sessions"}), "192.0.2.1"),
+            ((200, {"hello": "from something else"}), "not as rynocrawl"),
+        ):
+            with self.subTest(answer=answer):
+                self.fake.routes[("GET", "/")] = answer
+                rc, out, _ = self.run_client("connect", said=self.there().string() + "\n")
+                self.assertEqual(rc, 1, out)
+                self.assertIn(words, out)
+                self.assertFalse(self.saved.exists())
+
+    def test_the_command_that_starts_it_again(self):
+        source = {"url": "https://example.com/r", "subdirectory": "mcp"}
+        for info, want in (
+            (
+                {**source, "vcs_info": {"vcs": "git", "requested_revision": "v1", "commit_id": "c"}},
+                "git+https://example.com/r@v1#subdirectory=mcp",
+            ),
+            (
+                {**source, "vcs_info": {"vcs": "git", "commit_id": "c0ffee"}},
+                "git+https://example.com/r@c0ffee#subdirectory=mcp",
+            ),
+            ({"url": "file:///a%20b/mcp", "dir_info": {}}, "rynocrawl-mcp @ file:///a%20b/mcp"),
+            ({"url": "file:///r.whl", "archive_info": {}}, "rynocrawl-mcp @ file:///r.whl"),
+            ({**source, "archive_info": {}}, "rynocrawl-mcp @ https://example.com/r#subdirectory=mcp"),
+        ):
+            found = mock.Mock(read_text=lambda _, info=info: json.dumps(info))
+            with (
+                self.subTest(info=info),
+                mock.patch("importlib.metadata.distribution", return_value=found),
+            ):
+                self.assertEqual(client.connect.start_command(), ["uvx", "--from", want, "rynocrawl-mcp"])
+
+    def test_a_client_installed_by_name_saves_nothing(self):
+        """Its name alone would have uvx run whatever an index has under it."""
+        found = mock.Mock(read_text=lambda _: None)
+        with (
+            mock.patch("importlib.metadata.distribution", return_value=found),
+            mock.patch.object(sys, "stdin", io.StringIO(self.there().string() + "\n")),
+            mock.patch.object(client.connection, "save") as save,
+            contextlib.redirect_stdout(io.StringIO()) as said,
+        ):
+            self.assertEqual(client.connect.connect(), 1)
+        save.assert_not_called()
+        self.assertEqual(self.fake.seen, [])
+        self.assertIn("publishes to no package index", said.getvalue())
+
+    def test_it_is_added_to_claude_code_when_the_user_agrees(self):
+        command = ["uvx", "rynocrawl-mcp"]
+        want = ["claude", "mcp", "add", "--scope", "user", "rynocrawl", "--", *command]
+        for terminal, answer, status, added in (
+            (True, "", 0, True),
+            (True, "y", 1, False),
+            (True, "n", 0, None),
+            (False, "", 0, None),
+        ):
+            with (
+                self.subTest(terminal=terminal, answer=answer, status=status),
+                mock.patch("shutil.which", return_value="/bin/claude"),
+                mock.patch.object(sys, "stdin", mock.Mock(isatty=lambda terminal=terminal: terminal)),
+                mock.patch("builtins.input", return_value=answer),
+                mock.patch("subprocess.run", return_value=mock.Mock(returncode=status)) as ran,
+                contextlib.redirect_stdout(io.StringIO()) as said,
+            ):
+                self.assertEqual(client.connect.add_to_claude(command), bool(added))
+                self.assertEqual([c.args[0] for c in ran.call_args_list], [] if added is None else [want])
+                self.assertEqual("claude mcp remove" in said.getvalue(), added is False)
+
+    def test_the_package_has_the_clients_version(self):
+        project = tomllib.loads((HERE / "pyproject.toml").read_text(encoding="utf-8"))["project"]
+        self.assertEqual(project["version"], client.settings.VERSION)
 
 
 if __name__ == "__main__":

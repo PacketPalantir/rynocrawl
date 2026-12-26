@@ -15,7 +15,6 @@ them, and tests/run.sh runs this file:
 import asyncio
 import base64
 import contextlib
-import hashlib
 import json
 import os
 import re
@@ -27,11 +26,7 @@ from typing import Any
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import harness
-from harness import Fail, Fixture, expect, site
-
-
-def sha(text):
-    return hashlib.sha256(text.encode()).hexdigest()
+from harness import Fail, Fixture, call, expect, sha, site, until
 
 
 harness.load_service(
@@ -215,10 +210,12 @@ class Door:
         ws = web.WebSocketResponse(max_msg_size=live.Live.msg_max)
         await ws.prepare(request)
         await self.view.serve(ws)
+        # As the handoff does (Handoff.serve): it ends, and once it has, the view tells
+        # the page how, over the socket it kept for that.
         if self.view.handed_back and self.view.ended is None:
-            # As the handoff does (Handoff.serve): it ends, and the view's close()
-            # tells the page how, over the socket it kept for that.
             await self.view.close("completed")
+        if self.view.ended is not None:
+            await self.view.tell(self.view.ended)
         return ws
 
 
@@ -295,20 +292,6 @@ class Sweep:
         self.seen.append([got["downs"], got["enters"], got["spaces"]])
 
 
-async def until(check, seconds, what):
-    """Wait for check(), an async or plain callable, to be true."""
-    deadline = time.monotonic() + seconds
-    while True:
-        got = check()
-        if asyncio.iscoroutine(got):
-            got = await got
-        if got:
-            return
-        if time.monotonic() > deadline:
-            raise Fail("in %ss, %s" % (seconds, what))
-        await asyncio.sleep(0.05)
-
-
 async def settled(view):
     """Wait until the view has relayed every input it was sent."""
     await asyncio.sleep(0.1)
@@ -318,12 +301,6 @@ async def settled(view):
 async def centre(page, selector):
     box = await page.locator(selector).bounding_box()
     return round(box["x"] + box["width"] / 2), round(box["y"] + box["height"] / 2)
-
-
-async def call(http, path, body=None, token="agent-token"):
-    headers = {"Authorization": "Bearer " + token}
-    async with http.post(harness.API + path, json=body, headers=headers) as r:
-        return r.status, await r.json()
 
 
 @contextlib.asynccontextmanager
@@ -1013,6 +990,35 @@ async def t_typed_shown(http, fx):
         expect(st != 200 and "screenshot" not in b, "a secret in the page's text was photographed: %s" % st)
 
 
+async def t_typed_short(http, fx):
+    """A code too short to mask by value, typed in one run or a box at a time, leaves the
+    session no value to look for. Its fields alone bar the agent's screenshot and its
+    copy, for as long as they hold anything."""
+    for code, each in (("804", False), ("804213", True)):
+        async with handed(http, "/split") as (s, view, person, _):
+            page = s.current
+            for i, digit in enumerate(code):
+                if each or i == 0:
+                    x, y = await centre(page, "#b%d" % i)
+                    await person.click(x, y)
+                    await settled(view)
+                await person.type(digit)
+            await settled(view)
+            await view.close("completed")
+            held, _ = await boxes(http, s)
+            expect(held == code, "the boxes hold %r" % held)
+            expect(not s.secrets, "a value is masked, so this test shows nothing: %d" % len(s.secrets))
+            st, b = await shot(http, s)
+            expect(st == 409 and "screenshot" not in b, "%s was photographed: %s %s" % (code, st, list(b)))
+            await page.evaluate("document.getElementById('b0').select()")
+            await pressed(http, s, "Control+c")
+            expect(s.clipboard == "", "the agent copied a digit: %r" % s.clipboard)
+            # Empty, the same fields bar nothing.
+            await page.evaluate("document.querySelectorAll('input').forEach(e => { e.value = ''; })")
+            st, b = await shot(http, s)
+            expect(st == 200 and b.get("screenshot"), "with the boxes empty: %s %s" % (st, list(b)))
+
+
 async def t_typed_copy(http, fx):
     """What the person typed is no bar to their own copy, which goes to their own
     clipboard, and what they paste is masked as what they type is. A password
@@ -1582,9 +1588,32 @@ async def t_hand_back(http, fx):
         expect(ends == ["completed"], "the page was told the end %s" % ends)
 
 
+async def t_hand_back_late(http, fx):
+    """Input the page never took before a hand-back is dropped, and the agent is told."""
+    was = live.DRAIN_S
+    live.DRAIN_S = 0  # what is on its way then has no time at all
+    try:
+        async with handed(http, "/keys") as (s, view, person, sweep):
+            real = view.sweep
+
+            async def slow():
+                await asyncio.sleep(1.5)
+                await real()
+
+            view.sweep = slow
+            x, y = await centre(s.current, "#field")
+            await person.click(x, y)
+            await person.key("Enter")
+            await person.send(t="hand-back")
+            await until(lambda: person.ws.closed, 15, "the socket stayed open after the hand-back")
+            expect(any("may not have reached the page" in n for n in s.notes), "no note: %s" % s.notes)
+    finally:
+        live.DRAIN_S = was
+
+
 async def t_close(http, fx):
-    """close() tells the person, closes the socket, stops the screenshots, and turns
-    away a later socket."""
+    """close() stops the input and the screenshots, and turns away a later socket. The
+    page is told by tell() alone, once, over the socket close() left open."""
     async with handed(http, "/keys") as (s, view, person, _):
         await until(lambda: person.frames, 5, "no frame came")
         last_input = view.last_input
@@ -1705,6 +1734,7 @@ async def main():
         ("a page that reloads itself between actions", t_typed_reloads),
         ("a copy that cuts into what was typed", t_typed_cut),
         ("what was typed, in a field and in the page's text", t_typed_shown),
+        ("a code too short to mask by value", t_typed_short),
         ("the person copies what they typed", t_typed_copy),
         ("typing past the cap is dropped", t_typed_full),
         ("copy and cut go to the person's own clipboard", t_clipboard),
@@ -1722,6 +1752,7 @@ async def main():
         ("an upload opens no chooser", t_upload),
         ("browse mode still applies", t_browse),
         ("hand back", t_hand_back),
+        ("input still on its way at a hand-back", t_hand_back_late),
         ("close", t_close),
         ("a second socket takes the view", t_second_socket),
     ]

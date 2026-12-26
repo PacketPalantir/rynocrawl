@@ -6,7 +6,7 @@ its whole environment, since a bad setting stops the service at import. Run
 inside the image, as every service test is:
 
     tests/run.sh . tests/handoff_test.py
-    IMAGE=rynocrawl-test:h0-vnc tests/run.sh . tests/handoff_test.py
+    IMAGE=rynocrawl-test:vnc tests/run.sh . tests/handoff_test.py
 
 HANDOFF_VNC=on starts in the -vnc image and stops in the default one, naming
 the variant. Each image proves its own half.

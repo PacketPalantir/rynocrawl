@@ -8,6 +8,7 @@ import contextlib
 import math
 import random
 import re
+import time
 from collections.abc import Awaitable, Callable
 from urllib.parse import urlsplit
 
@@ -63,8 +64,8 @@ KIND_RULES = {
 }
 
 
-# What a one-time code looks like. Anything else sent as one is refused, so a
-# password cannot be typed under a code's rule.
+# What a one-time code looks like. Anything else sent as one is refused. A password of
+# 4 to 10 digits passes, so the client has to take the kind from the vault's item.
 CODE = re.compile(r"[0-9]{4,10}")
 
 
@@ -317,7 +318,7 @@ async def went_back(s):
             s.note("there is no earlier page in this tab")
     except Exception as exc:
         if s.refused == before[5]:
-            s.note("back failed: %s" % first_line(exc))
+            s.note("back failed: %s" % first_line(s.scrub(str(exc))))
     if not await s.failed_since(before) and s.commits != before[1]:
         await s.after_load(page, before)
 
@@ -427,8 +428,21 @@ async def act_wait(s, body):
     if body.get("text") is not None:
         text = text_arg(body, "text", 200)
         ms = int_arg(body, "ms", 10000, 100, 30000)
+        until = time.monotonic() + ms / 1000
+        # The first visible match: an earlier element can hold the same text hidden.
+        found = page.get_by_text(text).locator("visible=true").first
         try:
-            await page.get_by_text(text).first.wait_for(state="visible", timeout=ms)
+            while True:
+                left = until - time.monotonic()
+                if left <= 0:
+                    raise TimeoutError
+                await found.wait_for(state="visible", timeout=max(1, left * 1000))
+                if not s.secrets and not s.fields:
+                    break
+                # A masked match waits out ms, so the timing does not reveal it either.
+                if await s.reads(page, text):
+                    break
+                await asyncio.sleep(min(0.25, max(0, until - time.monotonic())))
         except Exception:
             raise Failed("%r did not appear within %dms" % (text, ms)) from None
     else:

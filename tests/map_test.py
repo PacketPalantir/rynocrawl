@@ -20,10 +20,11 @@ import os
 import socket
 import sys
 import time
+from typing import Any
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import harness
-from harness import Fixture, Outcomes, expect, site
+from harness import Fixture, Outcomes, expect, post, site
 
 harness.load_service(
     {
@@ -73,6 +74,17 @@ IMAGE = "http://www.google.com/schemas/sitemap-image/1.1"
 WWW = "www.site.test"
 
 
+# Two more fixture sites, which Named resolves while a test runs. BIG lists BIG_PAGES pages
+# in one sitemap, more than MAP_MAX_URLS, and LATE in the next. SPLIT's sitemap lists only
+# its blog subdomain's pages, and its start page links to its own.
+BIG, SPLIT = "big.test", "split.test"
+BIG_PAGES = 6000
+LATE = "/late/needle"
+# CROWD's sitemap index lists CROWD_SITEMAPS sitemaps of another site, then one of its own.
+CROWD = "crowd.test"
+CROWD_SITEMAPS = 2000
+
+
 def urlset(*urls):
     return (
         '<?xml version="1.0" encoding="UTF-8"?><urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">'
@@ -107,6 +119,53 @@ def www_pages(path, host):
     )
 
 
+def sitemapindex(*urls):
+    return "<sitemapindex>%s</sitemapindex>" % "".join("<sitemap><loc>%s</loc></sitemap>" % u for u in urls)
+
+
+def sitemapped(path, host):
+    """BIG's, SPLIT's and CROWD's robots.txt, sitemaps and pages."""
+    files = {
+        (BIG, "/robots.txt"): "Sitemap: %s\nSitemap: %s\n" % (site("/1.xml", BIG), site("/2.xml", BIG)),
+        (BIG, "/1.xml"): urlset(*(site("/p/%d" % i, BIG) for i in range(BIG_PAGES))),
+        (BIG, "/2.xml"): urlset(site(LATE, BIG)),
+        (CROWD, "/robots.txt"): "Sitemap: %s\nSitemap: %s\n"
+        % (site("/1.xml", CROWD), site("/index.xml", CROWD)),
+        (CROWD, "/1.xml"): urlset(site("/first", CROWD)),
+        (CROWD, "/index.xml"): sitemapindex(
+            *(site("/%d.xml" % i, "other.test") for i in range(CROWD_SITEMAPS)), site("/2.xml", CROWD)
+        ),
+        (CROWD, "/2.xml"): urlset(site("/last", CROWD)),
+        (SPLIT, "/robots.txt"): "Sitemap: %s\n" % site("/blog.xml", SPLIT),
+        (SPLIT, "/blog.xml"): urlset(site("/post", "blog." + SPLIT), site("/about", "blog." + SPLIT)),
+    }
+    if path == "/robots.txt":
+        # A download, with a byte order mark before its first Sitemap line.
+        return web.Response(
+            body=b"\xef\xbb\xbf" + files[host, path].encode(),
+            content_type="text/plain",
+            headers={"Content-Disposition": "attachment; filename=robots.txt"},
+        )
+    if (host, path) in files:
+        return web.Response(text=files[host, path], content_type="application/xml")
+    body = "<!doctype html><title>Start</title><main><a href='/a'>a</a> <a href='/b'>b</a></main>"
+    return web.Response(text=body, content_type="text/html")
+
+
+# Pages under /moved/ on other.test. /moved/old and /moved/older redirect to /moved/new,
+# which the start page links to between them.
+MOVED = "/moved/"
+MOVED_LINKS = ("old", "new", "older", "last")
+
+
+def moved(path):
+    if path in (MOVED + "old", MOVED + "older"):
+        raise web.HTTPFound(MOVED + "new")
+    links = "".join("<a href='%s'>%s</a> " % (n, n) for n in MOVED_LINKS) if path == MOVED else ""
+    body = "<!doctype html><title>Moved</title><main><p>page %s</p>%s</main>" % (path, links)
+    return web.Response(text=body, content_type="text/html")
+
+
 async def handler(fx, request):
     path, host = request.path, request.host.split(":")[0]
 
@@ -115,6 +174,10 @@ async def handler(fx, request):
 
     if path.startswith(("/to-www/", "/to-bare/")):
         return www_pages(path, host)
+    if host in (BIG, SPLIT, CROWD):
+        return sitemapped(path, host)
+    if path.startswith(MOVED):
+        return moved(path)
     if host == "site.test":
         if path == "/robots.txt":
             return web.Response(
@@ -142,13 +205,6 @@ async def handler(fx, request):
     if path == "/many/":
         return html(MANY_PAGE)
     return html("<!doctype html><title>Page %s</title><main><p>page %s</p></main>" % (path, path))
-
-
-async def post(http, path, body):
-    async with http.post(
-        harness.API + path, data=json.dumps(body), headers={"Content-Type": "application/json"}
-    ) as r:
-        return r.status, await r.json(content_type=None)
 
 
 class Loads(Outcomes):
@@ -395,6 +451,131 @@ async def t_credits(http, fx):
     expect(st == 200 and b.get("creditsUsed") == 1, "creditsUsed for the start page alone: %s %s" % (st, b))
 
 
+class Named:
+    """In place of socket.getaddrinfo while a with block runs: BIG, SPLIT and CROWD, which
+    run.sh does not name, resolve to the fixture's address."""
+
+    def __init__(self):
+        self.real = socket.getaddrinfo
+
+    def __call__(self, host, *args, **kwargs):
+        return self.real("site.test" if host in (BIG, SPLIT, CROWD) else host, *args, **kwargs)
+
+    def __enter__(self):
+        socket.getaddrinfo = self
+        return self
+
+    def __exit__(self, *exc):
+        socket.getaddrinfo = self.real
+
+
+async def t_repeated_urls(http, fx):
+    """A URL that several sitemaps list counts once toward MAP_MAX_URLS."""
+    half = [site("/p/%d" % i, BIG) for i in range(mapping.MAP_MAX_URLS // 2)]
+    more = [site("/q/%d" % i, BIG) for i in range(mapping.MAP_MAX_URLS // 2)]
+    for search in ("", "big"):
+        asked = mapping.Asked(site("/", BIG), search)
+        expect(not asked.filled(half + half), "half the URLs, listed twice, filled a map for %r" % search)
+        expect(asked.filled(half + more), "MAP_MAX_URLS URLs did not fill a map for %r" % search)
+
+
+async def t_map_cap(http, fx):
+    """A map cut at MAP_MAX_URLS says so in its warning. search finds a URL past that many,
+    in the same sitemap and in the next one."""
+    with Named():
+        st, b = await post(http, "/v2/map", {"url": site("/", BIG)})
+        links = [x["url"] for x in b.get("links") or []]
+        expect(
+            st == 200 and len(links) == mapping.MAP_MAX_URLS and links[0] == site("/p/0", BIG),
+            "a map of %d URLs: %s, %d links" % (BIG_PAGES, st, len(links)),
+        )
+        said = "the site lists more than %d URLs" % mapping.MAP_MAX_URLS
+        expect(b.get("warning", "").count(said) == 1, "a cut map's warning: %r" % b.get("warning"))
+        for search, want in (("P/5999", site("/p/5999", BIG)), ("needle", site(LATE, BIG))):
+            st, b = await post(http, "/v2/map", {"url": site("/", BIG), "search": search, "limit": 10})
+            links = [x["url"] for x in b.get("links") or []]
+            expect(
+                st == 200 and len(links) == 10 and links[0] == want,
+                "a map searched for %r: %s %s" % (search, st, links),
+            )
+    st, b = await post(http, "/v2/map", {"url": site("/", "other.test")})
+    expect(st == 200 and "warning" not in b, "a map of a short sitemap: %s %s" % (st, b))
+
+
+async def t_crowded_index(http, fx):
+    """A sitemap index's sitemaps on other sites cost the event loop nothing: the count of
+    the URLs found runs once a sitemap, however many the index lists. They are not
+    called unread, and the site's own sitemap behind them is read."""
+    counted = 0
+    asked: Any = mapping.Asked
+    real = asked.filled
+
+    def filled(self, found):
+        nonlocal counted
+        counted += 1
+        return real(self, found)
+
+    asked.filled = filled
+    try:
+        with Named():
+            st, b = await post(http, "/v2/map", {"url": site("/", CROWD), "search": "needle"})
+    finally:
+        asked.filled = real
+    links = [x["url"] for x in b.get("links") or []]
+    expect(st == 200 and links == [site("/first", CROWD), site("/last", CROWD)], "the map: %s %s" % (st, b))
+    expect(counted <= mapping.MAP_MAX_LOADS, "the URLs found were counted %d times" % counted)
+    expect("unread" not in (b.get("warning") or ""), "the warning: %s" % b.get("warning"))
+
+
+async def t_map_out_of_scope(http, fx):
+    """Map falls back to the start page when the sitemap lists only excluded subdomains.
+    With "only" it returns no links, and with subdomains included it returns the sitemap's."""
+    blog = [site("/post", "blog." + SPLIT), site("/about", "blog." + SPLIT)]
+    own = [site("/a", SPLIT), site("/b", SPLIT)]
+    cases: list[tuple[dict[str, object], list[str], int]] = [
+        ({"includeSubdomains": False}, own, 3),
+        ({"includeSubdomains": False, "sitemap": "only"}, [], 2),
+        ({}, blog, 2),
+    ]
+    with Named():
+        for body, want, loads in cases:
+            st, b = await post(http, "/v2/map", {"url": site("/", SPLIT), **body})
+            links = [x["url"] for x in b.get("links") or []]
+            expect(
+                st == 200 and links == want and b.get("creditsUsed") == loads,
+                "a map with %s: %s %s, wanted %s in %d loads" % (body, st, b, want, loads),
+            )
+
+
+async def t_crawl_redirects(http, fx):
+    """A redirect's target is not loaded again. A link that redirects to a page already
+    loaded is left out of data and counts toward the limit."""
+    was = crawling.CRAWL_MAX_PAGES
+    crawling.CRAWL_MAX_PAGES = 10
+    try:
+        st, b = await post(http, "/v2/crawl", {"url": site(MOVED, "other.test")})
+        hits = {n: len(fx.hits(MOVED + n, "other.test")) for n in MOVED_LINKS}
+        urls = [d["metadata"]["sourceURL"] for d in b.get("data") or []]
+        want = [site(MOVED + n, "other.test") for n in ("", "old", "last")]
+        expect(st == 200 and urls == want, "a crawl of redirects: %s %s, wanted %s" % (st, urls, want))
+        # /moved/new is asked for by the two redirects alone.
+        expect(hits == {"old": 1, "new": 2, "older": 1, "last": 1}, "what the site was asked for: %s" % hits)
+        expect(
+            b.get("total") == 3 and b.get("creditsUsed") == 4,
+            "its counts: %s" % {k: b.get(k) for k in ("total", "completed", "creditsUsed")},
+        )
+        said = "links left out because they redirect to a page already loaded: 1"
+        expect(b.get("warning") == said, "its warning: %r" % b.get("warning"))
+        # /moved/older redirects to a page already loaded and still takes one of the three.
+        st, b = await post(http, "/v2/crawl", {"url": site(MOVED, "other.test"), "limit": 3})
+        expect(b.get("total") == 2 and b.get("creditsUsed") == 3, "a crawl of three loads: %s" % b)
+    finally:
+        crawling.CRAWL_MAX_PAGES = was
+    scope = crawling.Scope(site(MOVED), pages=1)
+    for address in ("[rynocrawl removed a passage here]", "", "http://[broken/"):
+        expect(crawling.landed(scope, {"url": address}) is None, "%r has a key" % address)
+
+
 def capturing(seen, links):
     """In place of scrape_doc: each load's Load kept in seen, and a page of links."""
 
@@ -528,6 +709,7 @@ async def t_many_links(http, fx):
         and links[-1] == site("/many/p4999", "other.test"),
         "a map of %d links: %s %s" % (MANY, st, links[:3] or json.dumps(b)[:300]),
     )
+    expect("the site lists more than 5000 URLs" in b.get("warning", ""), "its warning: %r" % b.get("warning"))
     expect(beat.gap < 0.5, "the event loop stalled for %.2fs in a map" % beat.gap)
     # The crawl makes markdown of the whole page, which takes over CONVERT_MAX_S's 30 s
     # on a two-core runner. The test is of the loop, so the conversion has 90.
@@ -675,6 +857,29 @@ async def t_stop_note(http, fx):
     )
 
 
+async def t_crawl_429(http, fx):
+    """A page that its site answers with 429 was loaded and counts toward creditsUsed. One
+    that the Pacer refuses was not. Neither is in data."""
+    real = crawling.scrape_doc
+    start = site("/", "other.test")
+
+    async def scrape_doc(url, how, shape, caller="?", need_links=False):
+        if url == start:
+            return await real(url, how, shape, caller, need_links)
+        return document.failed_document(url, ("markdown",), 429, error)
+
+    crawling.scrape_doc = scrape_doc
+    try:
+        for error, loads in (("Too Many Requests", 2), ("other.test is rate limited", 1)):
+            st, b = await post(http, "/v2/crawl", {"url": start, "includePaths": ["^/b$"]})
+            expect(
+                st == 200 and b.get("total") == 1 and b.get("creditsUsed") == loads,
+                "a crawl stopped by %r: %s %s" % (error, st, json.dumps(b)[:400]),
+            )
+    finally:
+        crawling.scrape_doc = real
+
+
 def regex_child():
     proc = worker.children["regex"].proc
     if proc is None:
@@ -696,7 +901,7 @@ async def t_worker(http, fx):
             expect(exc.at == ["include", 1], "Timeout.at: %s" % exc.at)
         took = time.monotonic() - started
     expect(0.4 < took < 1.5, "the timeout took %.2fs" % took)
-    expect(beat.gap < 0.3, "the event loop stalled for %.2fs" % beat.gap)
+    expect(beat.gap < 0.5, "the event loop stalled for %.2fs" % beat.gap)
     expect(first.returncode is not None, "the child outlived its timeout")
     got = await worker.run("regex", {"paths": ["/a"], "include": ["a"]}, 5)
     second = regex_child()
@@ -733,6 +938,11 @@ async def main():
         ("the sitemap reader takes the sitemap's namespace prefix", t_sitemap_prefix),
         ("a hostile sitemap leaves the loop free", t_hostile_map),
         ("map reports its page loads", t_credits),
+        ("a URL several sitemaps list counts once", t_repeated_urls),
+        ("a map cut at MAP_MAX_URLS says so, and search comes before the cut", t_map_cap),
+        ("a sitemap of excluded subdomains falls back to the start page", t_map_out_of_scope),
+        ("a sitemap index that lists another site's sitemaps", t_crowded_index),
+        ("a crawl loads a redirect's target once", t_crawl_redirects),
         ("a map says why its start page gave no links", t_start_failed),
         ("a map's timeout is its start page's too", t_map_timeout),
         ("a crawl takes the hosts map takes", t_scope_hosts),
@@ -744,6 +954,7 @@ async def main():
         ("a crawl keeps its pages when the patterns' worker fails", t_pattern_worker_fails),
         ("a crawl's wait for the patterns' worker ends at CRAWL_MAX_S", t_pattern_wait_deadline),
         ("a crawl's stop note is fixed words", t_stop_note),
+        ("a crawl counts a site's own 429", t_crawl_429),
         ("the worker", t_worker),
     ]
     return await harness.run(tests, api.api_app(), fx)

@@ -1,0 +1,3 @@
+#!/bin/sh
+# docker, for setup_server_test.py, which puts this directory on PATH.
+exec python3 -I "$(dirname "$0")/../compose_stand_in.py" "$@"

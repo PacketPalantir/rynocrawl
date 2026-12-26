@@ -49,7 +49,16 @@ for (const kind of ["keydown", "pointerdown", "pointermove", "wheel"]) {
 
 function connect() {
   const scheme = location.protocol === "https:" ? "wss:" : "ws:";
-  rfb = new RFB(screen, scheme + "//" + location.host + page.base + "/ws", { shared: true });
+  const socket = new WebSocket(scheme + "//" + location.host + page.base + "/ws");
+  // A text message is a note for the person. The binary ones are RFB, and noVNC reads
+  // every message its own listener is given. This listener is added first, so it runs
+  // first and keeps the text ones from it.
+  socket.addEventListener("message", (e) => {
+    if (typeof e.data !== "string") return;
+    e.stopImmediatePropagation();
+    page.note(JSON.parse(e.data).text);
+  });
+  rfb = new RFB(screen, socket, { shared: true });
   rfb.scaleViewport = true;
   rfb.resizeSession = false;
   rfb.focusOnClick = true;

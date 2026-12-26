@@ -39,7 +39,7 @@ from typing import Any
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import harness
-from harness import Fixture, expect, site
+from harness import Fixture, Said, expect, site
 
 ZONE = "Pacific/Auckland"
 
@@ -64,11 +64,13 @@ from camoufox.fingerprints import load_presets
 from rynocrawl import api, browser
 
 # The page reads itself and sends the reading to /report, where the fixture
-# keeps it. The fill is one colour, so every pixel read back is known. The
-# text is hashed from getImageData: toDataURL's PNG carries a chunk of the
-# browser's own that differs from one context to the next, around the same
-# pixels.
+# keeps it. Its image is answered once the reading has arrived, so the page has
+# not loaded before then, and the service cannot close it first. The fill is one
+# colour, so every pixel read back is known. The text is hashed from
+# getImageData: toDataURL's PNG carries a chunk of the browser's own that
+# differs from one context to the next, around the same pixels.
 PAGE = """<!doctype html><html><head><title>Reading</title></head><body><main><p id="state">reading</p>
+<img src="/held" alt="">
 <script>
 function hash(d) {
   let h = 2166136261;
@@ -105,7 +107,7 @@ function nan() {
   f[0] = Infinity; f[0] = f[0] - f[0];
   return u[3];
 }
-addEventListener('load', () => {
+addEventListener('DOMContentLoaded', () => {
   const reading = {canvas: canvas(), webgl: webgl('webgl'), webgl2: webgl('webgl2'),
     zone: Intl.DateTimeFormat().resolvedOptions().timeZone,
     january: new Date(2026, 0, 1).getTimezoneOffset(),
@@ -139,6 +141,10 @@ async def handler(fx, request):
         return web.Response(text=PAGE, content_type="text/html")
     if request.path == "/report":
         return web.Response(text="kept", content_type="text/plain")
+    if request.path == "/held":
+        with contextlib.suppress(harness.Fail):  # read() says that no reading came
+            await harness.until(lambda: any(q.path == "/report" for q in fx.requests), 8, "")
+        return web.Response(status=404)
     return web.Response(
         text="<!doctype html><title>Page</title><main><p>page</p></main>", content_type="text/html"
     )
@@ -303,13 +309,6 @@ async def t_default_identity(http, fx):
     expect("OrbStack" in why and "macOS" in why, "the reason for OrbStack's kernel is %r" % why)
     _, why = browser.chosen_identity(None, linuxkit, apple)
     expect("Apple" in why and "macOS" in why, "the reason for an Apple CPU is %r" % why)
-
-
-class Said(harness.Outcomes):
-    """Every line the service logs while a with block runs, as its text."""
-
-    def emit(self, record):
-        self.lines.append(record.getMessage())
 
 
 def vendor(preset):

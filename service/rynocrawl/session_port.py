@@ -14,6 +14,7 @@ import time
 from aiohttp import web
 
 from . import handoff, session_scan, tls
+from .api import API_BODY_MAX, root_reply, v2_app
 from .callers import unattended
 from .base import (
     ApiError,
@@ -30,6 +31,7 @@ from .base import (
 from .body import url_shape
 from .browser import holder, sessions
 from .gate import note
+from .handoff_settings import caller_names
 from .loading import CHALLENGE_STATUS, finishable
 from .outcomes import token
 from .pacing import named, pacer
@@ -59,7 +61,7 @@ SESSION_MAX_S = whole("SESSION_MAX_S", 1800, 60, 30 * 86400)
 
 
 # How many sessions one token may have open at once. Each client holds the id of
-# its own; one a client lost idles out.
+# its own. One whose id a client lost can be closed by its opening name, or idles out.
 SESSION_MAX_PER_CALLER = whole("SESSION_MAX_PER_CALLER", 3, 1, 1000)
 
 
@@ -84,14 +86,14 @@ SETTLE_S = 0.6 + LOAD_S + NAV_TIMEOUT_MS / 1000
 STATE_S = 2 * STEP_S + 1
 
 
-LAUNCH_S = 60  # a browser launched for the first session after a restart
+LAUNCH_S = 60  # an open's wait for a browser that died, aged out or loads nothing to be relaunched
 
 
 MARGIN_S = 5
 
 
-# Where every action and every open is stopped at the latest. What is left of
-# SESSION_ACTION_MAX_S is for saying so.
+# Where every action and every open is stopped at the latest. The STOPPED_S left of
+# SESSION_ACTION_MAX_S are for the answer.
 LIMIT_S = SESSION_ACTION_MAX_S - STOPPED_S
 
 
@@ -99,7 +101,17 @@ LIMIT_S = SESSION_ACTION_MAX_S - STOPPED_S
 closing: set[asyncio.Task] = set()
 
 
+# (caller, account) of each session that is closing and has not saved its account yet.
+# One opened now would start from the cookies before the save, and write them over
+# it at its own close.
+saving: set[tuple[str, str]] = set()
+
+
 NAME = re.compile(r"[a-z0-9][a-z0-9-]{0,31}")
+
+
+# The name a client gives one open, to close the session by when the answer is lost.
+OPENING = re.compile(r"[A-Za-z0-9_-]{16,64}")
 
 
 def parse_callers(text):
@@ -107,9 +119,10 @@ def parse_callers(text):
 
     A malformed entry is logged and left out rather than stopping the service,
     because scrapes share this process: a bad entry shuts out only its caller.
+    The log names it by its place, since any part of it may be a pasted token.
     """
     callers = {}
-    for item in text.split():
+    for number, item in enumerate(text.split(), 1):
         name, _, rest = item.partition(":")
         mode, _, digest = rest.partition(":")
         if (
@@ -117,7 +130,7 @@ def parse_callers(text):
             or mode not in ("act", "browse")
             or not re.fullmatch(r"[0-9a-f]{64}", digest)
         ):
-            log.warning("SESSION_CALLERS: %r is not name:act|browse:<sha256 hex>; left out", name)
+            log.warning("SESSION_CALLERS: entry %d is not name:act|browse:<sha256 hex>; left out", number)
             continue
         callers[name] = (mode, digest)
     return callers
@@ -127,6 +140,16 @@ SESSION_CALLERS = parse_callers(os.environ.get("SESSION_CALLERS", ""))
 
 
 SESSION_SOURCES = network_list("SESSION_SOURCES")
+
+
+# The tokens that may also use the /v2 API, on this port and over its TLS, by name. It is
+# a grant of its own: the API searches, calls the json format's model and loads pages with
+# the cookies that scrapes share, and a session does none of these.
+API_CALLERS = caller_names("API_CALLERS")
+
+
+# How often a /v2 call on this port checks that its caller is still there, in seconds.
+HUNG_UP_S = 1
 
 
 ENDED_KEPT = 200
@@ -153,10 +176,19 @@ def bound(name, body):
     return min(own + STATE_S + MARGIN_S, LIMIT_S)
 
 
+def unlist(s):
+    """Take s off the list of open sessions. The browser stays until close_session() is done.
+    Its account can be opened again once close_session() has saved it."""
+    if sessions.pop(s.id, None) is not None:
+        holder.session_leaving(s.id)
+        if s.account:
+            saving.add((s.caller, s.account))
+
+
 def close_after(s, why):
     """Close a session without making its caller wait: it is out of the list at once, and
     its context, which may no longer answer, is closed behind the reply."""
-    sessions.pop(s.id, None)
+    unlist(s)
     task = asyncio.ensure_future(close_session(s, why))
     closing.add(task)
     task.add_done_callback(closing.discard)
@@ -205,38 +237,52 @@ async def close_session(s, why):
     if s.closed:
         return False
     s.closed = True
-    sessions.pop(s.id, None)
+    unlist(s)
     ended[s.id] = (s.caller, why)
     while len(ended) > ENDED_KEPT:
         del ended[next(iter(ended))]
-    # Its handoff ends with it: the link, the cookie and the person's socket go
-    # before the context does.
     try:
-        await handoff.close_for(s)
-    except Exception as exc:
-        log.warning("session %s: its handoff did not end cleanly: %s", s.tag, log_line(exc))
-    saved = False
-    if s.context is not None:
-        if s.account and s.alive():
+        try:
+            # Its handoff ends with it: the link, the cookie and the person's socket go
+            # before the context does.
             try:
-                path = account_path(s.caller, s.account)
-                # Cookies that log a caller in: the directory is its owner's alone.
-                # makedirs' mode is cut by the umask and leaves a directory that
-                # exists as it is, so chmod sets it either way.
-                os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
-                os.chmod(os.path.dirname(path), stat.S_IRWXU)
-                write_json(path, await asyncio.wait_for(s.context.storage_state(), STEP_S))
-                saved = True
+                await handoff.close_for(s)
             except Exception as exc:
-                log.warning("session %s: could not save account %s: %s", s.tag, s.account, log_line(exc))
-        # A context whose browser died is already gone, and one that hangs is left to it.
-        with contextlib.suppress(Exception):
-            await asyncio.wait_for(s.context.close(), STEP_S)
-    await s.guard.close()
-    log.info("session %s closed after %ds: %s", s.tag, time.monotonic() - s.opened, why)
-    # Its loads aged the browser, which could not be relaunched while it was open.
-    holder.session_closed()
+                log.warning("session %s: its handoff did not end cleanly: %s", s.tag, log_line(exc))
+            saved = await save_account(s)
+        finally:
+            # The account is free from here on, whether or not the save went through. This is
+            # the one place that frees it: by the time the context is closed, another session
+            # may have opened the account and be saving it.
+            saving.discard((s.caller, s.account))
+        if s.context is not None:
+            # A context whose browser died is already gone, and one that hangs is left to it.
+            with contextlib.suppress(Exception):
+                await asyncio.wait_for(s.context.close(), STEP_S)
+        await s.guard.close()
+        log.info("session %s closed after %ds: %s", s.tag, time.monotonic() - s.opened, why)
+    finally:
+        # Its loads aged the browser, which could not be relaunched while it was open.
+        holder.session_closed(s.id)
     return saved
+
+
+async def save_account(s):
+    """Keep a closing session's cookies for its named account. Whether they were kept."""
+    if s.context is None or not s.account or not s.alive():
+        return False
+    try:
+        path = account_path(s.caller, s.account)
+        # Cookies that log a caller in: the directory is its owner's alone.
+        # makedirs' mode is cut by the umask and leaves a directory that
+        # exists as it is, so chmod sets it either way.
+        os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
+        os.chmod(os.path.dirname(path), stat.S_IRWXU)
+        write_json(path, await asyncio.wait_for(s.context.storage_state(), STEP_S))
+    except Exception as exc:
+        log.warning("session %s: could not save account %s: %s", s.tag, s.account, log_line(exc))
+        return False
+    return True
 
 
 def authorize(request):
@@ -252,6 +298,42 @@ def authorize(request):
         if hmac.compare_digest(digest, want):
             return name, mode
     raise ApiError(401, "unknown token")
+
+
+def authorize_api(request):
+    """authorize(), for a token API_CALLERS names."""
+    caller, _ = authorize(request)
+    if caller not in API_CALLERS:
+        raise ApiError(
+            403, "%s may not use the API here; API_CALLERS says who may" % caller, code="API_REFUSED"
+        )
+
+
+@web.middleware
+async def api_door(request, handler):
+    """Lets a token API_CALLERS names through to /v2, and stops the call when the caller hangs up.
+
+    On the API's own port aiohttp stops a handler whose caller is gone. On this one it does
+    not, because a session's action runs to its end (main.on_startup), and a crawl would go
+    on loading pages for nobody."""
+    authorize_api(request)
+    work = asyncio.ensure_future(handler(request.clone(client_max_size=API_BODY_MAX)))
+    try:
+        while not work.done():
+            await asyncio.wait({work}, timeout=HUNG_UP_S)
+            if request.transport is None:
+                work.cancel()
+    finally:
+        work.cancel()
+    # Nobody reads the answer to a call that was stopped.
+    return web.Response(status=499) if work.cancelled() else work.result()
+
+
+async def service_root(request):
+    """GET / as the API answers it, for a client that reaches the service on this port alone.
+    The token is the caller's key here, so API_KEYS is not asked."""
+    authorize_api(request)
+    return await root_reply(True)
 
 
 async def read_body(request):
@@ -279,16 +361,24 @@ def find(caller, sid):
     raise ApiError(404, "no open session %s" % sid[:40])
 
 
+def find_opening(caller, opening):
+    """The caller's open session that was opened with this name. A client whose open got no
+    answer has no id to close it by, and the token's other sessions are not its own."""
+    for s in open_for(caller):
+        if s.opening is not None and s.opening == opening:
+            return s
+    raise ApiError(404, "no open session was opened with that name", code="NO_SUCH_OPENING")
+
+
 @web.middleware
 async def api_errors(request, handler):
     try:
         return await handler(request)
     except ApiError as exc:
         if exc.status in (401, 403):
-            # Who was refused: a missing or unknown token, a source outside
-            # SESSION_SOURCES, a browse token asked to type a secret. The rest are
-            # answers an agent reads and acts on. One line a minute for each
-            # refusal and caller, so "unknown token" is never held behind "no token".
+            # Every 401 and 403 is logged, and no other refusal: the rest are answers an
+            # agent reads and acts on. One line a minute for each message and address,
+            # so "unknown token" is never held behind "no token".
             note(request, exc, key=(str(exc), request.remote), face="session API")
         return web.json_response(exc.body, status=exc.status)
     except web.HTTPException:
@@ -301,11 +391,13 @@ async def api_errors(request, handler):
 async def session_open(request):
     caller, mode = authorize(request)
     body = await read_body(request)
-    url, account = body.get("url"), body.get("account")
+    url, account, opening = body.get("url"), body.get("account"), body.get("opening")
     if url is not None and not url_shape(url):
         raise ApiError(400, "`url` must be an http or https URL to a dotted host name or an IP address")
     if account is not None and (not isinstance(account, str) or not NAME.fullmatch(account)):
         raise ApiError(400, "`account` is a short lowercase name: letters, digits and hyphens")
+    if opening is not None and (not isinstance(opening, str) or not OPENING.fullmatch(opening)):
+        raise ApiError(400, "`opening` is 16 to 64 letters, digits, hyphens and underscores")
     mine = open_for(caller)
     same = [s for s in mine if account and s.account == account]
     if same:
@@ -314,6 +406,14 @@ async def session_open(request):
             "account %s is already open in a session of %s's, %s; two would overwrite "
             "each other's cookies" % (account, caller, listed(same)[4:]),
             sessions=[ages(s) for s in same],
+            limits=limits(),
+        )
+    if (caller, account) in saving:
+        raise ApiError(
+            409,
+            "account %s is still being saved by a session of %s's that is closing; try again in "
+            "a few seconds" % (account, caller),
+            code="ACCOUNT_SAVING",
             limits=limits(),
         )
     if len(mine) >= SESSION_MAX_PER_CALLER:
@@ -326,6 +426,7 @@ async def session_open(request):
             limits=limits(),
         )
     s = Session(caller, mode, account)
+    s.opening = opening
     # Listed before its browser is asked for, and with no await between: the
     # browser is not recycled while a session is listed, so one that is still
     # starting cannot lose it. close_session takes it out again if start fails.
@@ -355,7 +456,10 @@ async def first_page(s, url, cut):
 async def session_close(request):
     caller, _ = authorize(request)
     body = await read_body(request)
-    s = find(caller, body.get("id"))
+    if body.get("id") is None and body.get("opening") is not None:
+        s = find_opening(caller, body["opening"])
+    else:
+        s = find(caller, body.get("id"))
     saved = await close_session(s, "closed by %s" % caller)
     return web.json_response({"closed": s.id, "saved": saved})
 
@@ -382,6 +486,8 @@ async def session_get(request):
         # masked what they typed. After an end whose sweep failed, the page may
         # hold it unmasked.
         return web.json_response({"id": s.id, **ages(s), **told, "limits": limits()})
+    if not s.alive() and not s.lock.locked():
+        await gone(s)
     # The session's lock is not taken, so that a session in the middle of an
     # action still answers. What this caller is shown is this call's own.
     cut = unattended(request)
@@ -394,7 +500,7 @@ async def session_get(request):
 
 async def session_list(request):
     """How many sessions the token has open and how old and idle each is. No ids: a
-    client that lost its own waits for it to idle out."""
+    client that lost its own closes it by its opening name."""
     caller, _ = authorize(request)
     return web.json_response(
         {"sessions": [ages(s) for s in open_for(caller)], "max": SESSION_MAX_PER_CALLER, "limits": limits()}
@@ -473,8 +579,9 @@ async def swept_or_refused(s):
     """Run the sweep on a session that needs it, and refuse to go on when it fails.
 
     A session whose last handoff ended with its fields unread (Session.unswept)
-    may hold what the person typed unmasked. Each request tries the sweep
-    again, and the first that succeeds lets the session go on.
+    may hold what the person typed unmasked. Each action tries the sweep
+    again, and the first that succeeds lets the session go on. GET /session
+    runs no sweep, and returns nothing of the page of such a session.
 
     On a session a person has typed into (handoff.typed_into), a document that
     came since the last sweep may hold a field the browser filled again with
@@ -489,19 +596,20 @@ async def swept_or_refused(s):
     try:
         await handoff.sweep(s)
     except Exception:
-        s.unswept = True
-        raise ApiError(
-            409,
-            "%s. %s" % (handoff.UNSWEPT.capitalize(), way_on(s)),
-            code="UNSWEPT",
-            id=s.id,
-            **ages(s),
-        ) from None
+        raise unread(s) from None
+
+
+def unread(s):
+    """Withhold s's pages until a sweep succeeds, and return the 409 that says so."""
+    s.unswept = True
+    said = "%s. %s" % (handoff.UNSWEPT.capitalize(), way_on(s))
+    return ApiError(409, said, code="UNSWEPT", id=s.id, **ages(s))
 
 
 def handed_off(s):
-    """Refuse an action on a session a person holds through a handoff. Its status and the
-    handoff's own two calls are all the agent has until the person is done."""
+    """Refuse an action on a session a person holds through a handoff. Until the person is
+    done, the agent can read its status, make the handoff's own two calls, or close
+    the session, which cancels the handoff."""
     h = s.handoff()
     if h is not None:
         raise ApiError(
@@ -566,25 +674,37 @@ async def stopped(s, name, limit, cut):
     Stopping the action stops only this side of it: the browser goes on with a
     load the action started. So the session's tabs are told to stop loading
     before the session's lock is let go, or the page would move under the next
-    action, or under no action at all."""
+    action, or under no action at all.
+
+    Everything here shares STOPPED_S, so that the answer comes within
+    SESSION_ACTION_MAX_S, which clients wait for. A sweep that does not fit is a 409
+    UNSWEPT, as one that fails is. A state that does not fit is left out. The session
+    stays in both cases: its page answered the halt."""
     log.warning("session %s: %s was stopped after %ds", s.tag, name, limit)
     closed = ApiError(
         504,
         "%s did not finish in %ds and the page stopped answering; the session was closed" % (name, limit),
+        id=s.id,
+        closed=True,
     )
+    until = asyncio.get_running_loop().time() + STOPPED_S
     try:
-        async with asyncio.timeout(STOPPED_S):
+        async with asyncio.timeout_at(until):
             await s.halt()
     except Exception:
         close_after(s, "its page stopped answering")
         raise closed from None
-    # The sweep has SWEEP_S of its own, which is longer than STOPPED_S. One that fails
-    # or runs out is the 409 UNSWEPT any reply gives, and the session stays: its
-    # page answered the halt.
-    await swept_or_refused(s)
     try:
-        async with asyncio.timeout(STOPPED_S):
+        async with asyncio.timeout_at(until):
+            await swept_or_refused(s)
+    except TimeoutError:
+        raise unread(s) from None
+    state = {"id": s.id, **ages(s)}
+    try:
+        async with asyncio.timeout_at(until):
             state = await s.state(snapshot=False, cut=cut)
+    except TimeoutError:
+        pass
     except Exception:
         close_after(s, "its page stopped answering")
         raise closed from None
@@ -593,10 +713,15 @@ async def stopped(s, name, limit, cut):
     )
 
 
+# Seconds between the reaper's looks at the open sessions.
+REAP_S = 10
+
+
 async def reap():
-    """Close sessions left idle for SESSION_IDLE_S, and any older than SESSION_MAX_S."""
+    """Close sessions left idle for SESSION_IDLE_S, any older than SESSION_MAX_S, and any
+    whose browser is gone."""
     while True:
-        await asyncio.sleep(10)
+        await asyncio.sleep(REAP_S)
         now = time.monotonic()
         for s in list(sessions.values()):
             try:
@@ -604,7 +729,10 @@ async def reap():
                     # The person's time is not the session's: the handoff has its
                     # own limits, and gives the time back when it ends.
                     continue
-                if now - s.opened > SESSION_MAX_S:
+                if not s.alive() and not s.lock.locked():
+                    # It holds one of its caller's sessions, and its account.
+                    await close_session(s, "the browser restarted under it")
+                elif now - s.opened > SESSION_MAX_S:
                     await close_session(s, "it reached the limit of %s" % span(SESSION_MAX_S))
                 elif now - s.used > SESSION_IDLE_S and not s.lock.locked():
                     await close_session(s, "it was idle for %s" % span(SESSION_IDLE_S))
@@ -639,9 +767,22 @@ def handoff_caller(request):
     return caller
 
 
+async def session_handoff_authority(request):
+    """The certificate each device must trust to open a handoff link, for the MCP client to save.
+    The client has checked this port's key against its pin, so nothing on the path can have
+    changed it. null when the deployment has a certificate of its own."""
+    handoff_caller(request)
+    fingerprint = tls.authority_fingerprint()
+    if fingerprint is None:
+        return web.json_response({"certificate": None, "fingerprint": None})
+    with open(tls.handoff_ca_file(), encoding="ascii") as f:
+        return web.json_response({"certificate": f.read(), "fingerprint": fingerprint})
+
+
 async def session_handoff(request):
     """POST /session/handoff {id, view, reason}: make a link a person opens to take the
-    session, and answer with it, its expiry and the port's certificate fingerprint.
+    session, and answer with it, its expiry and the fingerprint of the authority the
+    service made, or null when it made none (tls.authority_fingerprint).
     {id, cancel: true} ends the session's handoff."""
     caller = handoff_caller(request)
     body = await read_body(request)
@@ -693,14 +834,17 @@ async def session_handoff_state(request):
     async with s.lock:
         if s.closed:
             find(caller, s.id)
-        try:
-            await swept_or_refused(s)
-        except ApiError:
-            # How it ended is still the agent's to know. The page is not.
+        # A new link ends the old one and takes its place under this lock, so the
+        # handoff read before the lock may be the one replaced.
+        h = handoff.latest(s) or h
+        if h.live:
             return web.json_response({"id": s.id, **h.described()})
         limit = min(STATE_S + MARGIN_S, LIMIT_S)
         try:
             reply = await within(s, handed_back(s, h.state == "completed", cut), limit)
+        except ApiError:  # its sweep failed
+            # How it ended is still the agent's to know. The page is not.
+            return web.json_response({"id": s.id, **h.described()})
         except TimeoutError:
             raise ApiError(
                 504, "the session's page did not answer in time", id=s.id, handoff=h.described()
@@ -717,11 +861,14 @@ async def handed_back(s, snapshot, cut):
 
 def session_app():
     app = web.Application(client_max_size=64 * 1024, middlewares=[api_errors])
+    app.router.add_get("/", service_root)
+    app.add_subapp("/v2", v2_app(api_door))
     app.router.add_get("/session", session_get)
     app.router.add_get("/sessions", session_list)
     app.router.add_post("/session/open", session_open)
     app.router.add_post("/session/close", session_close)
     app.router.add_post("/session/handoff", session_handoff)
     app.router.add_get("/session/handoff", session_handoff_state)
+    app.router.add_get("/session/handoff/authority", session_handoff_authority)
     app.router.add_post("/session/{action}", session_action)
     return app

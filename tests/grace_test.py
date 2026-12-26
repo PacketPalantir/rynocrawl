@@ -12,8 +12,6 @@ moves, so no case depends on how fast the machine runs.
 
 import asyncio
 import contextlib
-import hashlib
-import json
 import logging
 import os
 import re
@@ -21,14 +19,11 @@ import sys
 import time
 import types
 from typing import Any
+from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import harness
-from harness import Fail, Fixture, Outcomes, expect, expect_outcomes, site
-
-
-def sha(text):
-    return hashlib.sha256(text.encode()).hexdigest()
+from harness import Fail, Fixture, Outcomes, act, call, expect, expect_outcomes, opened, sha, site
 
 
 # agent's token may open a handoff, and other's may not. Both act.
@@ -48,7 +43,17 @@ harness.load_service(
     }
 )
 
-from rynocrawl import browser, document, fetch, handoff, loading, outcomes, pacing, session, session_port
+from rynocrawl import (
+    browser,
+    document,
+    fetch,
+    handoff,
+    loading,
+    outcomes,
+    pacing,
+    session,
+    session_port,
+)
 
 from aiohttp import web
 
@@ -82,7 +87,7 @@ def loki_pattern(pattern):
     return re.compile("^%s$" % regex)
 
 
-class Lines(logging.Handler):
+class Lines(harness.Outcomes):
     """The service's outcome and handoff lines while a with block runs, each as the
     journal holds it."""
 
@@ -95,19 +100,8 @@ class Lines(logging.Handler):
         if record.getMessage().startswith(("outcome ", "handoff ")):
             self.lines.append(self.format(record))
 
-    def __enter__(self):
-        log = harness.service_log()
-        self.was = log.level, log.propagate
-        log.addHandler(self)
-        log.setLevel(logging.INFO)
-        log.propagate = False
-        return self
 
-    def __exit__(self, *exc):
-        log = harness.service_log()
-        log.removeHandler(self)
-        log.setLevel(self.was[0])
-        log.propagate = self.was[1]
+held_open = types.SimpleNamespace(state="open")  # a handoff a person has open
 
 
 class Clock:
@@ -403,6 +397,59 @@ async def t_claim(http, fx):
         expect(not pacer.claimable("k.test"), "a second claim in the window")
 
 
+async def t_blocked_while_waiting(http, fx):
+    """The Pacer checks a site's cooldown and gap again after each wait. A load whose site was
+    blocked or reserved meanwhile is refused and counts against no limit. One whose site
+    got a new gap waits for that."""
+
+    def block(pacer, clock):
+        pacer.block("k.test")
+
+    def reserve(pacer, clock):
+        expect(pacer.grace("k.test", "another session"), "the site was not reserved")
+
+    def new_gap(pacer, clock):
+        pacer.site_next["k.test"] = clock.now + 5
+
+    async def load(for_what, change):
+        """Load k.test after one wait, for its gap or for a slot, during which change runs once.
+        Returns the Pacer and when the load went out, or None when it was refused."""
+        with moved_by_hand() as (pacer, clock):
+            if for_what == "gap":
+                pacer.site_next["k.test"] = clock.now + 3
+            else:
+                pacer.recent.extend([clock.now - 57] * pacing.GLOBAL_PER_MINUTE)
+            changes = [change]
+
+            async def waited(seconds):
+                clock.now += seconds
+                if changes:
+                    changes.pop()(pacer, clock)
+
+            with mock.patch.object(pacing.asyncio, "sleep", waited):
+                try:
+                    async with pacer.hold("k.test", clock.now + 60):
+                        went = clock.now
+                except pacing.Cooling:
+                    went = None
+            expect(not changes, "%s: the load did not wait" % for_what)
+            return pacer, went
+
+    for for_what in ("gap", "slot"):
+        for change in (block, reserve):
+            pacer, went = await load(for_what, change)
+            what = "%s, %s" % (for_what, change.__name__)
+            expect(went is None, "%s: the load went out" % what)
+            expect(not pacer.recent and not pacer.hour, "%s: the refused load is counted" % what)
+        pacer, went = await load(for_what, new_gap)
+        expect(
+            went is not None and went >= 1003 + 5, "%s: it went out at %s, in the new gap" % (for_what, went)
+        )
+        expect(
+            len(pacer.recent) == len(pacer.hour) == 1, "%s: counted %d times" % (for_what, len(pacer.recent))
+        )
+
+
 async def t_claim_unused(http, fx):
     """A claim whose load failed or was never sent, and a site that has none to give."""
     with moved_by_hand() as (pacer, clock):
@@ -601,9 +648,58 @@ async def t_session_not_finishable(http, fx):
         expect(pacing.pacer.cooling_left("other.test") > COOLDOWN - 60, "%s: no rest" % path)
         way = session_port.way_on(s)
         expect(("ask for a handoff" in way) == offered, "%s: %s" % (path, way))
+        # A handoff asked for all the same finds no wall, so it holds nothing for one.
+        where = await handoff.walled_site(s)
+        expect(where == ("other.test", "other.test" if offered else None), "%s: %s" % (path, where))
         await session_port.close_session(s, "the test's next case")
         for entries in (pacing.pacer.held, pacing.pacer.cooling, pacing.pacer.site_next, pacing.pacer.graced):
             entries.pop("other.test", None)
+
+
+async def t_notes_name_no_instruction(http, fx):
+    """The notes on a blocked and a cleared page name the site as a refusal does, so a site whose
+    name reads as an instruction is "the site"."""
+    with mock.patch.object(session, "named", lambda where: "the site"):
+        for path in ("/slow-down", "/forbidden"):
+            a = await opened(http, {"url": site(path, "other.test")})
+            said = [n for n in a["notes"] if "still reads as blocked" in n]
+            expect(said and said[0].startswith("the site still reads"), "%s: %s" % (path, a["notes"]))
+            if path == "/forbidden":
+                b = await act(http, "navigate", a["id"], url=site("/", "other.test"))
+                freed = [n for n in b["notes"] if "loaded with no wall" in n]
+                expect(freed and freed[0].startswith("the site loaded"), "cleared: %s" % b["notes"])
+            await call(http, "/session/close", {"id": a["id"]})
+            for entries in (
+                pacing.pacer.held,
+                pacing.pacer.cooling,
+                pacing.pacer.site_next,
+                pacing.pacer.graced,
+            ):
+                entries.pop("other.test", None)
+
+
+async def t_bare_status(http, fx):
+    """A 429 with no body is a rate limit like any other, to a scrape and to a session: its
+    status is told, and the site gets its rest."""
+
+    def forget():
+        for entries in (pacing.pacer.held, pacing.pacer.cooling, pacing.pacer.site_next, pacing.pacer.graced):
+            entries.pop("other.test", None)
+
+    url = site("/bare-429", "other.test")
+    doc = await fetch.scrape_doc(url, loading.Load(), document.Shape(formats=("markdown",)), "scraper")
+    expect(doc["metadata"]["statusCode"] == 429, "the scrape: %s" % doc["metadata"])
+    expect("still reads as blocked (status 429)" in (doc.get("warning") or ""), "the scrape: %s" % doc)
+    expect(pacing.pacer.cooling_left("other.test") > COOLDOWN - 60, "the scrape started no rest")
+    forget()
+    a = await opened(http, {"url": url})
+    try:
+        expect(a["status"] == 429, "the session: %s" % a)
+        expect(any("still reads as blocked (status 429)" in n for n in a["notes"]), a["notes"])
+        expect(pacing.pacer.cooling_left("other.test") > COOLDOWN - 60, "the session started no rest")
+    finally:
+        await call(http, "/session/close", {"id": a["id"]})
+        forget()
 
 
 async def t_session_claim_not_taken(http, fx):
@@ -613,7 +709,7 @@ async def t_session_claim_not_taken(http, fx):
     a = await opened(http, {})
     s: Any = browser.sessions[a["id"]]
     real = s.handoff
-    s.handoff = lambda: True
+    s.handoff = lambda: held_open
     try:
         await s.turn(site("/", "other.test"))
         raise Fail("a person's load of a cooling site was let through")
@@ -641,7 +737,7 @@ async def t_session_last_handoff(http, fx):
     past: Any = types.SimpleNamespace(live=False, claimed=None)
     handoff.history[sid] = [past] * handoff.HANDOFFS_PER_SESSION
     s: Any = browser.sessions[sid]
-    s.notes, s.handoff = [], lambda: True  # as the VNC view loads the page for the person
+    s.notes, s.handoff = [], lambda: held_open  # as the VNC view loads the page for the person
     try:
         await s.goto(s.current, site("/wall", "other.test"))
     finally:
@@ -819,6 +915,8 @@ async def site_handler(fx, request):
         "/slow-down": (429, {}),
         "/down": (503, {"cf-ray": "1"}),
     }
+    if request.path == "/bare-429":
+        return web.Response(status=429)  # no body, as many a rate limiter answers
     if request.path == "/away":
         raise web.HTTPFound(site("/"))
     if request.path in blocked:
@@ -836,24 +934,6 @@ async def site_handler(fx, request):
     return web.Response(
         text="<!doctype html><html><body>%s</body></html>" % body, status=status, content_type="text/html"
     )
-
-
-async def call(http, path, body=None, token="agent-token"):
-    headers = {"Authorization": "Bearer " + token}
-    async with http.post(harness.API + path, json=body, headers=headers) as r:
-        return r.status, await r.json()
-
-
-async def opened(http, body=None, token="agent-token"):
-    st, b = await call(http, "/session/open", body or {}, token)
-    expect(st == 200, "open answered %s: %s" % (st, b))
-    return b
-
-
-async def act(http, name, sid, token="agent-token", **body):
-    st, b = await call(http, "/session/" + name, {"id": sid, **body}, token)
-    expect(st == 200, "%s answered %s: %s" % (name, st, json.dumps(b)[:600]))
-    return b
 
 
 async def t_session_grace(http, fx):
@@ -988,6 +1068,7 @@ async def main():
         ("the owner's own loads in its grace", t_session_owner),
         ("a clean load between two walls skips no rest", t_session_loop),
         ("a claim on a cooling site", t_claim),
+        ("a site blocked while a load waits", t_blocked_while_waiting),
         ("a claim nothing came of", t_claim_unused),
         ("a handoff caller's one load of a cooling site", t_session_claim),
         ("a claimed load with no wall frees the site", t_session_claim_clean),
@@ -997,6 +1078,8 @@ async def main():
         ("a claim left by a page's own load", t_session_claim_left),
         ("a claim in another tab", t_session_claim_two_tabs),
         ("what a person cannot finish", t_session_not_finishable),
+        ("the site's name in a session's notes", t_notes_name_no_instruction),
+        ("an error status with no body", t_bare_status),
         ("what takes no claim", t_session_claim_not_taken),
         ("a wall in a session's last handoff", t_session_last_handoff),
         ("a handoff asked for late", t_hold_late),

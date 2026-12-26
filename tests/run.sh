@@ -28,8 +28,10 @@
 #   IMAGE=rynocrawl-test:vnc MEMORY=3g tests/run.sh . tests/vnc_test.py
 #
 # The image's own copy of the code does not run. SERVICE_FILE points the test
-# at /src/service/service.py and the package beside it, so only a change to
-# service/install.sh, requirements.txt or the Dockerfile needs a rebuild.
+# at /src/service/service.py and the package beside it. Rebuild the image after a
+# change to a file it uses from its own copy: install.sh, requirements.txt,
+# browser.lock, the Dockerfile, entrypoint.sh or rynocrawl/egress.py, and for the
+# -vnc image novnc.lock or vnc-policies.json.
 #
 # At most MAX_RUNNING (3) containers named rc-test-* run at once, from any
 # checkout; past that, this waits for one to finish. The container is named
@@ -95,6 +97,7 @@ drop_lock() {
 }
 
 started=0
+# shellcheck disable=SC2329  # the trap below runs it
 cleanup() {
   if [ "$started" = 1 ]; then docker rm -f "$name" > /dev/null 2>&1 || true; fi
   drop_lock

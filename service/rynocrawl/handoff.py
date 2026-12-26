@@ -58,7 +58,7 @@ from aiohttp import web
 
 from .base import ApiError, log, log_line, registrable_domain
 from .browser import jar_path
-from .loading import challenged, title_of
+from .loading import challenged, finishable, title_of
 from .outcomes import (
     HandoffLine,
     handoff_result,
@@ -91,7 +91,8 @@ from .handoff_jar import merge_jar, wall_cookies
 # The names the rest of the service reads as handoff.<name> and this module does
 # not use itself. Each is defined in one of the modules imported above. A test
 # that changes one for the readers of handoff.<name> changes it here. The module
-# that defines it reads its own.
+# that defines it reads its own. HANDOFF_VNC is read here by a test alone:
+# handoff_view.py imports it from handoff_settings.
 __all__ = [
     "HANDOFF_PORT",
     "HANDOFF_SOURCES",
@@ -276,6 +277,13 @@ class Handoff:
             and hmac.compare_digest(digest(link_token), self.token)
         )
 
+    def typed_before(self):
+        """Whether a person may have typed in this session before this handoff: one typed on
+        a page of it, or held it in an earlier handoff and its fields are still unread."""
+        s = self.session
+        held = any(h is not self and h.claimed is not None for h in history.get(s.id, ()))
+        return bool(s.typed_urls) or (held and s.unswept)
+
     def asked_from(self, address):
         """Whether address is the one the agent asked for this handoff from."""
         return self.asker is not None and hmac.compare_digest(str(address), str(self.asker))
@@ -327,10 +335,19 @@ class Handoff:
                 # before the person can switch one to show what they type. The
                 # person has typed nothing yet, so a page that cannot be read
                 # now costs nothing: each click's sweep, and the end's, follow.
-                with contextlib.suppress(Exception):
+                # What was typed in an earlier handoff is another matter, when
+                # the claim may be the agent's: it must be read to be withheld.
+                # A view with a browser of its own loads the page again there and
+                # looks at every frame itself, a challenge's included.
+                read = True
+                try:
                     await sweep(s)
+                except Exception:
+                    read = False
                 try:
                     if self.asked_from(address):
+                        if not read and not self.view_type.chrome and self.typed_before():
+                            raise ApiError(409, UNSWEPT)
                         # The agent's own address: what a person typed before
                         # now, as the sweep has it.
                         self.view.earlier = await Earlier.at_claim(s)
@@ -358,15 +375,14 @@ class Handoff:
 
     async def serve(self, ws):
         """Give the view one WebSocket of the claimed page. A second one, from a reload,
-        closes the first and waits for the view to let go of it. A socket the person
-        handed the page back over stays open until the handoff has ended, so the
-        view's close() can tell the page how it ended: a closing sweep that fails
-        ends it as failed."""
+        closes the first and waits for the view to let go of it. A socket the handoff
+        ends over stays open until its end is known, so the view can tell the page
+        how it ended: a closing sweep that fails ends it as failed."""
         old, self.socket = self.socket, ws
         if old is not None:
             with contextlib.suppress(Exception):
                 await asyncio.wait_for(old.close(code=4001, message=b"opened again"), SOCKET_CLOSE_S)
-        handed = False
+        handed = ending = False
         async with self.serving:
             try:
                 if (
@@ -380,10 +396,14 @@ class Handoff:
                 log.warning("handoff of session %s: the view stopped: %s", self.session.tag, log_line(exc))
             finally:
                 handed = self.view is not None and self.view.handed_back and self.live
-                if not handed:
+                ending = self.ending is not None and self.socket is ws
+                if not handed and not ending:
                     await self._let_go(ws)
         if handed:
             await self.end("completed")
+        elif self.ending is not None:
+            await asyncio.shield(self.ending)
+        if handed or ending:
             await self._let_go(ws)
 
     async def _let_go(self, ws):
@@ -481,12 +501,13 @@ class Handoff:
                         if not await self._swept():
                             early, end = True, "failed"
                         cleared = await self._keep_clearance()
-                    # The view tells the person's page how it ended, then lets go of the socket.
+                    # Nothing the person does reaches the page from here on.
                     try:
                         await asyncio.wait_for(view.close(end), VIEW_CLOSE_S)
                     except Exception as exc:
                         log.warning("handoff of session %s: the view did not close: %s", s.tag, log_line(exc))
-            await self._hang_up()
+                        # Its socket may still carry input, which the last sweep must follow.
+                        await self._hang_up()
             if view is not None and not s.closed and s.alive():
                 # Again, for a key that arrived between the sweep and the close.
                 unswept = not await self._swept()
@@ -505,7 +526,10 @@ class Handoff:
                 s.mode, self.own_mode = self.own_mode, None
             # However it ended: what the person copied is not the agent's to paste.
             s.clipboard = ""
-            self._settle(end, cleared)
+            try:
+                await self._tell(end)
+            finally:
+                self._settle(end, cleared)
 
     async def _swept(self):
         """Run a closing sweep. False when it failed, which sweep() has logged."""
@@ -514,6 +538,14 @@ class Handoff:
         except Exception:
             return False
         return True
+
+    async def _tell(self, end):
+        """Have the view tell the person's page how it ended, once no sweep can change
+        that, then close the page's socket."""
+        if self.view is not None:
+            with contextlib.suppress(Exception):
+                await asyncio.wait_for(self.view.tell(end), SOCKET_CLOSE_S)
+        await self._hang_up()
 
     async def _hang_up(self):
         """Close the person's socket and wait for the view to let go of it."""
@@ -628,9 +660,9 @@ def handoffs_left(session):
 
 
 def typed_into(session):
-    """Whether a person has typed into session through a handoff, or a handoff's sweep
-    has watched a field of it. From then on the sweep runs before each action
-    of the agent's and before each reply to it."""
+    """Whether a person has opened a handoff of session, or a sweep watches a field of it.
+    From then on the sweep runs before each of the agent's actions and before
+    each action's reply."""
     held = session.swept_fields or session.typed_urls
     claimed = any(h.claimed is not None for h in history.get(session.id, ()))
     return bool(held or swept.get(session.id) or claimed)
@@ -663,14 +695,9 @@ def cleaned_reason(reason):
     return CONTROL.sub(" ", reason).strip() or None
 
 
-async def begin(session, view, reason, asker=None, unattended=False):
-    """Start a handoff of session with view, a View's class, asked for from the address
-    asker, which nobody watches when unattended. Returns (the handoff, its link).
-
-    Called holding the session's lock, so no action is in hand and no second
-    handoff starts beside it. The link is returned here and kept nowhere."""
-    if HANDOFF_URL is None or listener is None:
-        raise ApiError(501, "the handoff is off: this service has no HANDOFF_PORT", code="HANDOFF_OFF")
+def unclaimed(session):
+    """The session's live handoff, which a new link may replace, or None. One whose link a
+    person has opened is theirs: a 409."""
     current = live_for(session)
     if current is not None and current.state == "open":
         raise ApiError(
@@ -679,6 +706,37 @@ async def begin(session, view, reason, asker=None, unattended=False):
             code="HANDOFF_LIVE",
             handoff=current.described(),
         )
+    return current
+
+
+async def port_up(port, session, h):
+    """Open port, the handoff's Listener, for h, a handoff of session just listed. Raises
+    when it cannot open, and when h has ended meanwhile."""
+    try:
+        await port.up()
+    except Exception as exc:
+        handoffs.pop(h.id, None)
+        if h in history.get(session.id, ()):  # a close meanwhile forgot them all
+            history[session.id].remove(h)
+        log.warning("the handoff port could not open: %s", log_line(exc))
+        raise ApiError(503, "the handoff port could not open; the service's log says why") from None
+    # A close or a cancel takes no lock, so either can have ended it while the port
+    # opened. A hold taken now would outlast it, with no end left to release it.
+    if session.closed:
+        raise ApiError(410, "the session was closed; open another")
+    if not h.live:
+        raise ApiError(409, "the handoff was cancelled while it started; ask for another")
+
+
+async def begin(session, view, reason, asker=None, unattended=False):
+    """Start a handoff of session with view, a View's class, asked for from the address
+    asker, which nobody watches when unattended. Returns (the handoff, its link).
+
+    Called holding the session's lock, so no action is in hand and no second
+    handoff starts beside it. The link is returned here and kept nowhere."""
+    if HANDOFF_URL is None or listener is None:
+        raise ApiError(501, "the handoff is off: this service has no HANDOFF_PORT", code="HANDOFF_OFF")
+    unclaimed(session)
     if not handoffs_left(session):
         raise ApiError(
             429,
@@ -693,6 +751,9 @@ async def begin(session, view, reason, asker=None, unattended=False):
             409, SHOWN_REFUSAL + "; leave the page, or clear the field, first", code="SECRET_SHOWN"
         )
     on, site = await walled_site(session)
+    # Asked again after those awaits, which the session's lock does not cover: the
+    # person may have opened the old link meanwhile, and it is theirs now.
+    current = unclaimed(session)
     if current is not None:
         # The old link dies with its handoff. Its site's hold goes on to the new
         # one when that is for the same walled site. Otherwise the old one's end
@@ -700,6 +761,9 @@ async def begin(session, view, reason, asker=None, unattended=False):
         current.replaced = current.site is not None and current.site == site
         await current.end("cancelled")
     try:
+        if session.closed:
+            # Its close has forgotten its handoffs, and would never end this one.
+            raise ApiError(410, "the session was closed; open another")
         h = Handoff(session, view, reason, asker, unattended)
         # What the agent copied is not the person's to paste. The agent is out from here on.
         session.clipboard = ""
@@ -715,13 +779,7 @@ async def begin(session, view, reason, asker=None, unattended=False):
             raise ApiError(409, why, code="VIEW_REFUSED")
         history.setdefault(session.id, []).append(h)
         handoffs[h.id] = h
-        try:
-            await listener.up()
-        except Exception as exc:
-            handoffs.pop(h.id, None)
-            history[session.id].remove(h)
-            log.warning("the handoff port could not open: %s", log_line(exc))
-            raise ApiError(503, "the handoff port could not open; the service's log says why") from None
+        await port_up(listener, session, h)
     except BaseException:
         if current is not None and current.replaced:
             # No handoff takes the hold over. It ends as the old one's end would have.
@@ -741,13 +799,15 @@ async def begin(session, view, reason, asker=None, unattended=False):
 
 async def walled_site(session):
     """(the site of the session's page, or "-"; that site again when the page reads as a
-    bot wall's, else None)."""
+    bot wall's, else None). A rate limit, or a site that is down, is no wall: a person
+    cannot get past it, so a handoff holds nothing for it."""
     page = session.current
     if page is None or page.is_closed() or not page.url.startswith("http"):
         return "-", None
     try:
         site = registrable_domain(page.url) or "-"
-        if challenged(session.docs.get(page), await asyncio.wait_for(title_of(page), SOCKET_CLOSE_S)):
+        doc, title = session.docs.get(page), await asyncio.wait_for(title_of(page), SOCKET_CLOSE_S)
+        if challenged(doc, title) and finishable(doc, title):
             return site, site
     except Exception:  # a page that cannot be read is no wall anyone can name
         return "-", None

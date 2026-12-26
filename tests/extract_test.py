@@ -17,7 +17,7 @@ import time
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import harness
-from harness import FakeModel, Fixture, chat, expect, site
+from harness import FakeModel, Fixture, chat, expect, post, site
 
 KEY = "sk-test-" + "4b" * 12
 # A directory of the test's own, for its data and the model's key.
@@ -105,13 +105,6 @@ async def site_handler(fx, request):
 
 async def inside_handler(fx, request):
     return web.Response(text="secret")
-
-
-async def post(http, path, body):
-    async with http.post(
-        harness.API + path, data=json.dumps(body), headers={"Content-Type": "application/json"}
-    ) as r:
-        return r.status, await r.json(content_type=None)
 
 
 async def scrape(http, url, want=200, **body):
@@ -879,7 +872,38 @@ async def t_ref(http, fx, model):
         b = await scrape(http, site("/plain"), 400, formats=[json_format(schema=lost)])
         issues = b.get("details") or []
         expect(issues and "points at nothing" in issues[0]["message"], "beside %s: %s" % (data, b))
+    # An $id beside it, or under another part, turns the check off for nothing else. Each
+    # is read against the $id above it, as the validator reads it.
+    label = {"$id": "urn:example:label", "type": "string"}
+    inner = {"$id": "https://a.test/in", "$defs": {"y": {}}, "items": {"$ref": "#/$defs/x"}}
+    for broken in (
+        {"properties": {"amount": {"$ref": "#/$defs/gone"}, "label": label}},
+        {"$defs": {"x": {}}, "properties": {"a": inner}},
+        # A step into a list by name, or into a number.
+        {"allOf": [{}], "properties": {"a": {"$ref": "#/allOf/first"}}},
+        {"minimum": 1, "properties": {"a": {"$ref": "#/minimum/x"}}},
+        # Followed on from where another points.
+        {"default": {"items": {"$ref": "#/gone"}}, "properties": {"a": {"$ref": "#/default"}}},
+    ):
+        why = replies.schema_problem(broken) or ""
+        expect("points at nothing" in why, "%s: %r" % (broken, why))
+    # Something is there, and a validator could not read it as a schema.
+    for misled in (
+        {"title": "Price", "properties": {"a": {"$ref": "#/title"}}},
+        {"required": ["a"], "properties": {"a": {"$ref": "#/required"}}},
+        {"default": {"type": "no such type"}, "properties": {"a": {"$ref": "#/default"}}},
+    ):
+        why = replies.schema_problem(misled) or ""
+        expect("is no schema" in why, "%s: %r" % (misled, why))
+    # Nine hundred of them take no longer than the check has.
+    many = {"d%d" % i: {"$anchor": "a%d" % i} for i in range(900)}
+    began = time.monotonic()
+    why = replies.schema_problem({"$defs": many, "anyOf": [{"$ref": "#a%d" % i} for i in range(900)]})
+    took = time.monotonic() - began
+    expect(why is None and took < extract.SCHEMA_CHECK_S / 2, "900 anchors: %r in %.1fs" % (why, took))
     for good in (
+        {"$defs": {"x": {}}, "properties": {"amount": {"$ref": "#/$defs/x"}, "label": label}},
+        {"properties": {"child": {"$ref": "#"}, "label": label}},
         # A $ref in example data, which no validator follows.
         {"type": "object", "examples": [{"a": {"$ref": "#/components/schemas/Pet"}}]},
         {"properties": {"a": {"enum": [{"$ref": "#/gone"}], "default": {"$ref": "#gone"}}}},

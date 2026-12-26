@@ -1,0 +1,21 @@
+# The MCP client as a package, so that uvx can run it from this repository:
+#   uvx --from "git+https://github.com/PacketPalantir/rynocrawl@<tag>#subdirectory=mcp" rynocrawl-mcp
+[project]
+name = "rynocrawl-mcp"
+# test_server.py fails when this is not the version in rynocrawl_mcp/settings.py.
+version = "0.3.2"
+description = "MCP client for rynocrawl, a self-hosted browser for AI agents"
+license = "MIT"
+requires-python = ">=3.11"
+dependencies = []
+
+[project.scripts]
+rynocrawl-mcp = "rynocrawl_mcp.launch:run"
+
+[build-system]
+requires = ["uv_build>=0.13,<0.15"]
+build-backend = "uv_build"
+
+[tool.uv.build-backend]
+module-name = "rynocrawl_mcp"
+module-root = ""

@@ -3,6 +3,181 @@
 Each release is tagged `v<version>` on the commit that sets its version.
 [Releases](docs/development.md#releases) describes how a release is cut.
 
+## 0.3.2 - 2026-12-26
+
+**Update the MCP client.** In every earlier release, its check of the session
+port's certificate could be bypassed. Someone on the network path between the
+client and the service could have received the session token and the secrets an
+agent typed.
+
+**Update the service if you use the handoff.** After a handoff, an agent could
+take a screenshot of a short code the person had typed.
+
+This release also fixes bugs in sessions, handoffs and rate limiting. A default
+scrape keeps more of a documentation page, and writes code, tables and
+superscripts correctly.
+
+An agent on another machine is now set up with two commands and one string.
+
+### Security
+
+- The client parses the session port's certificate as strict DER. OpenSSL also
+  accepts other encodings, so a server without the pinned key could send a
+  certificate that the client's check read as the pinned one.
+- The service refuses the agent's screenshot and copy while a code shorter than
+  four characters, or one typed a digit per field, shows in a form field after a
+  handoff. It checked those fields only when the session also held a longer
+  value.
+- The live view does not open from the agent's own address when the service cannot
+  check the page for what a person typed in an earlier handoff.
+- `wait` matches a page's text after masking. Matching the unmasked text let an
+  agent recover a masked secret one character at a time.
+- A browser error is masked before it is shortened. The cut could leave part of
+  a secret in a note.
+- The log names a malformed `SESSION_CALLERS` entry by its position. It quoted
+  the entry's first part, which is the token when only a token was pasted.
+- A 403 `TARGET_REFUSED` and the log name the refused host without the address
+  it resolved to.
+- The injection scan reads the URLs of search results, and decodes the URLs in a
+  page's metadata.
+- A caller's `Cookie` for an https URL is never sent over http, and an error
+  from the browser about it is logged without the cookie.
+- A load that is redirected to another site no longer saves that site's cookies
+  in the first site's jar.
+- The fingerprint model's files in the image belong to root.
+- An API load cancels every download the page starts by itself. A page that
+  started many could fill `/tmp` and crash the browser. Their files are deleted.
+- A page can start three main-frame navigations between two session actions.
+  A page that reloaded on a timer could use up `GLOBAL_PER_HOUR` for every
+  caller.
+- A session refuses a form on an https page that would send to an http address,
+  and a load from https to http whose address contains a masked secret. The page
+  stays as it was, and a note says so. Before, Firefox's own warning stopped the
+  page: actions timed out, and a VNC handoff ended as `failed`.
+
+### Connecting an agent
+
+- `python3 -I setup_server.py`, beside `compose.yaml`, turns on browser sessions
+  and the handoff, and prints one string. `rynocrawl-mcp connect` takes it on
+  the agent's machine, which can be another one.
+- `uvx` can run the MCP client from a release's tag, so the agent's machine
+  needs no copy of it and no Python of its own.
+- The session port can answer the `/v2` API over TLS, for the session tokens
+  that the new setting `API_CALLERS` names. It is unset by default, and a
+  session token then has no more access than before. The client uses that port
+  for searches, scrapes, maps and crawls when `RYNOCRAWL_API_URL` is unset.
+- `connect` also saves the certificate a browser must trust to open handoff
+  links.
+- A client configured with environment variables works as before.
+
+### Scrape
+
+- The default scrape keeps documentation sections whose id or class contains a
+  word such as "comments", "menu" or "author", and keeps the headings of GitHub
+  and Starlight pages.
+- A privacy policy's sections on cookies and consent are kept. Consent banners
+  are still dropped.
+- Notes, cautions and footnotes written as `aside` inside the text are kept.
+- A discussion page keeps its posts, with each author and date.
+- Code blocks no longer have a backslash at the end of each line, and keep their
+  indentation when each line is its own element. Code that opens a list item or
+  a quote keeps its spaces and blank lines.
+- A column of line numbers beside a code block is dropped.
+- Table cells escape `|` and keep the lines of code in them. Layout tables
+  become ordinary text.
+- Superscripts and subscripts keep their tags: `10<sup>6</sup>`, where it was
+  `106`.
+- Every format includes the text and links of open shadow roots.
+- RSS, Atom, JSON:API, JSON-LD and other `+json` and `+xml` responses come back
+  as text. They were a 422. `text/markdown` and `text/json` come back without a
+  code fence, and a byte order mark is dropped. A charset of `windows-31j` or
+  `ms932` is read as Shift_JIS.
+- Lazy-loaded images keep their address and alt text. Spaces in addresses are
+  written `%20`. A video's address is absolute. A `<base>` inside a `<noscript>`
+  is ignored.
+- An injection rule no longer matches across a line break. For an unattended
+  caller, two paragraphs that read as an instruction only together no longer
+  remove the whole article.
+- An error status with no body keeps its status. It was a 502.
+- A 204 or 205 returns empty content.
+- Each `$ref` in a `json` format's schema is checked as the validator will read
+  it.
+- Host names that never resolve no longer pile up threads in the service. All
+  loads together hold at most 64 lookups, and one load at most two.
+
+### Map and crawl
+
+- Map warns when a site lists more URLs than it returns, and finds `search`
+  matches past that limit. With `search` it may read more sitemaps, up to
+  `MAP_MAX_LOADS`.
+- Map falls back to the start page when the sitemap lists only pages outside its
+  scope.
+- A URL that several sitemaps list counts once toward `MAP_MAX_URLS`.
+- A byte order mark no longer hides the first `Sitemap` line of a `robots.txt`.
+- Crawl counts a page that it loaded and could not read, such as an archive,
+  toward `limit` and `creditsUsed`. A later page that the site answers with 429
+  counts toward `creditsUsed`.
+- Crawl does not load a redirect's target twice, or the front page twice when it
+  starts at a bare host. `creditsUsed` counts loads and can be higher than
+  `total`.
+
+### Rate limits
+
+- A bare 429 starts the site's cooldown.
+- A load that waited for its gap or its slot checks the site's cooldown and gap
+  again before it goes.
+- With a status other than 403, 429 or 503, a page counts as a bot wall's
+  challenge only when its complete title is one. An article whose title
+  contained such a phrase started its site's cooldown.
+- A load cancelled before it begins gives back its place in the minute and the
+  hour.
+
+### Sessions and the handoff
+
+- A named account stays reserved until the closing session has saved it, so a
+  session opened meanwhile cannot write old cookies over the new ones.
+- The live view tells the person how the handoff ended once the last check of
+  the page is done. Until then it says "Handing back…". It could say that a
+  handoff had succeeded when the agent was told it had failed.
+- A poll on a handoff whose link is replaced answers for the new link.
+- A hand-back waits for the input in progress, and a note tells the agent when
+  some was dropped.
+- The VNC view tells the person when a click or another input was dropped
+  because the page's fields could not be checked first.
+- A plain 429 or 503 is never reserved for a handoff.
+- An action that is stopped answers within `SESSION_ACTION_MAX_S`.
+- A session whose browser is gone closes within seconds. It kept its place and
+  its account until it was idle for `SESSION_IDLE_S`.
+- A handoff that is cancelled while it starts no longer reserves the walled site.
+- `GET /session` leaves a pending warning for the next action's reply.
+- `GET /` on the session port answers in full when `API_KEYS` is set.
+
+### The client
+
+- A crawl's reply gives the pages it returned and the loads it spent. It called
+  the first number pages loaded.
+- `browser_close` with `force` ends the session that this client opened. It
+  guessed by age, and could end another conversation's session.
+- The client forgets a session that a 504 closed.
+- It passes on the service's warning with a 429 and with an empty search.
+- It no longer reports a refused action as a refused address.
+- It waits for a scrape's `timeout` and 30 seconds more. It waited about five
+  minutes on a service that had stopped answering.
+- `browser_type_secret` types nothing when the session changed while 1Password
+  was read, and skips an item's app addresses and any that do not parse.
+
+### Setup and docs
+
+- `setup_server.py` asks for the devices that open handoff links separately from
+  the machines that agents run on.
+- `compose.yaml` runs the published image, and the quick start is
+  `docker compose up -d --wait`. It uses the same data volume as the earlier
+  `docker run` command, which is now in `docs/configuration.md`.
+- README, SECURITY.md, `docs/` and the client's README are rewritten to name the
+  actor, the action and the consequence. CONTRIBUTING.md has the rules.
+- The docs said that upstream's `firecrawl-mcp` does not work. It can search,
+  scrape, map and crawl from its version 3.43.1, and the docs now say what fails.
+
 ## 0.3.1 - 2026-12-24
 
 A person can clear a bot wall's checkbox challenge in the VNC view. An agent
@@ -274,8 +449,9 @@ GHCR.
 
 ### Upgrading from 0.2.0
 
-No setting is renamed or removed, and no default changes. Every new setting is
-optional. Some behaviour a 0.2.0 deployment relies on does change:
+No setting is renamed or removed, and every new one is optional. One default
+changes, `CAMOUFOX_IDENTITY` on a Mac. Some behaviour a 0.2.0 deployment relies
+on changes too:
 
 - Copy the client's whole `mcp/` directory. Edits to `ALLOW` or `SELF_TEST`
   move to `rynocrawl_mcp/settings.py`.

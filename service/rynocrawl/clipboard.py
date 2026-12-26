@@ -8,8 +8,9 @@ So the chords that copy, cut and paste never reach the browser as keys, from an
 agent's press action or from the live view:
 
 - Copy reads the selected text where the focus is, in whichever frame holds it:
-  a field's own selection, or the document's. The text is kept on the Session,
-  in memory, and goes with it.
+  a field's own selection, or the document's. The press action and the VNC view
+  keep the text on the Session, in memory, and it goes with the session. The live
+  view sends it to the person's page, for their device's clipboard (own_copy).
 - Cut does the same, and then presses Delete when the selection is in something
   that can be edited.
 - Paste types the session's own text with insert_text.
@@ -19,8 +20,8 @@ or v, so a page that handles those itself does nothing. What a page puts on the
 browser's clipboard itself, with a copy button, still lands there, and no
 session's paste reads it.
 
-The copied text is never sent to anyone. run() answers with a sentence of the
-service's own, which names a count and no text.
+run() answers with a sentence of the service's own, which names a count and no
+text, so what an agent copies is never in a reply.
 """
 
 import contextlib
@@ -277,8 +278,8 @@ async def paste(s, page):
     if not text:
         return "this session's clipboard is empty, so nothing was pasted"
     if s.scrub(text, False) != text:
-        # Copied before the value was typed as a secret, or before the live
-        # view's sweep learned it.
+        # Copied before the value was typed as a secret, or before a later sweep read
+        # it from a secret's field.
         s.clipboard = ""
         log.info("session %s: a paste was refused: the clipboard held a secret", s.tag)
         return (

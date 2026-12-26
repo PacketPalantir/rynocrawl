@@ -51,7 +51,11 @@ the person's browser sends is read message by message (Stream):
 - The encodings the page asks for are cut to the ones this view carries, which
   leaves the X server sending and expecting nothing else. A message of any
   other kind ends the socket.
-- The core's secret sweep runs before each click, Enter and space.
+- The core's secret sweep runs before each click, Enter, space, copy, cut and paste.
+  One that fails drops what it guards, and the person is told.
+- What the person is told (say) goes to their page as a text message on the same
+  socket. RFB has no message for it. static/vnc.js takes the text messages before
+  noVNC, which reads the binary ones.
 - No pixels that show a secret the agent typed. What the X server sends is the
   screen, as the live view's frames are. While the session holds a typed
   secret, each piece read from the X server goes to the person only after a
@@ -71,6 +75,7 @@ whichever window it is in (browser.headed_options).
 
 import asyncio
 import contextlib
+import json
 import math
 import os
 import re
@@ -88,7 +93,7 @@ from . import clipboard, handoff
 from .base import ApiError, log, log_line
 from .browser import HEADED_CLOSE_S, KILLED_S, holder, launch_headed, taken
 from .handoff_settings import NOVNC_DIR
-from .handoff_view import View
+from .handoff_view import UNCHECKED, View
 
 
 # The person's page and the files it loads.
@@ -453,8 +458,9 @@ def keyed(keysym, shift=False, control=False, alt=False, meta=False):
     session's own clipboard, or None for a key that is dropped. The allowlist,
     and the only way a key reaches the page.
 
-    Meta is taken as Control: the browser, on Linux, does nothing for Meta, and
-    it is what a Mac's Command arrives as."""
+    Meta is taken as Control, since the browser, on Linux, does nothing for Meta.
+    On a Mac the page sends Command as Control itself (static/vnc.js), so Meta
+    comes from another keyboard's Windows key."""
     if alt:
         return None
     main = control or meta
@@ -689,7 +695,8 @@ class Vnc(View):
         self.headed: Any = None  # the headed browser, a browser.Headed
         self.loading: asyncio.Task | None = None  # the page's one load in the headed browser
         self.top = SCREEN[1] - 1  # the first row below the browser's toolbar, once open() has read it
-        self.carrying: tuple[asyncio.Task, ...] = ()  # the two tasks carrying the person's socket
+        self.carrying: tuple[asyncio.Task, ...] = ()  # the tasks carrying the person's socket
+        self.said = asyncio.Event()  # set when notes has something to send
         self.idle = asyncio.Event()  # set while no socket is served
         self.idle.set()
         self.closing: asyncio.Task | None = None  # the teardown, once close() has started it
@@ -757,15 +764,16 @@ class Vnc(View):
             reader, writer = await asyncio.open_unix_connection(x.socket)
             out = asyncio.ensure_future(self.to_person(reader, ws))
             back = asyncio.ensure_future(self.from_person(ws, writer))
-            self.carrying = (out, back)
+            notes = asyncio.ensure_future(self.tell_person(ws))
+            self.carrying = (out, back, notes)
             try:
                 if self.ended is None:
-                    await asyncio.wait({out, back}, return_when=asyncio.FIRST_COMPLETED)
+                    await asyncio.wait(self.carrying, return_when=asyncio.FIRST_COMPLETED)
             finally:
-                for task in (out, back):
+                for task in (out, back, notes):
                     task.cancel()
                 tag = self.session.tag
-                for result in await asyncio.gather(out, back, return_exceptions=True):
+                for result in await asyncio.gather(out, back, notes, return_exceptions=True):
                     if isinstance(result, Malformed):
                         log.warning("session %s: the VNC view's socket was closed: %s", tag, result)
                     elif isinstance(result, Exception) and not isinstance(result, ConnectionError):
@@ -852,7 +860,8 @@ class Vnc(View):
         tab shows a secret the agent typed, and, for a view claimed from the
         agent's own address, none shows what a person typed before the claim
         where the agent's own screenshot is refused for it (handoff.withheld).
-        With no secret in the session this asks the page nothing.
+        With no secret in the session, and nothing recorded at the claim, this asks
+        the page nothing.
 
         The look begins after the piece was read, so after the screen it holds
         was drawn. One that finds a secret ends the handoff as failed, as the
@@ -878,6 +887,19 @@ class Vnc(View):
                 return False
             await asyncio.sleep(RELOOK_S)
         return False
+
+    def say(self, text):
+        super().say(text)
+        self.said.set()
+
+    async def tell_person(self, ws):
+        """Send the person's page what say() was given, as it comes, and first what an earlier
+        socket left unsent."""
+        while True:
+            self.said.clear()
+            while self.notes:
+                await ws.send_str(json.dumps({"t": "note", "text": self.notes.popleft()}))
+            await self.said.wait()
 
     async def from_person(self, ws, writer):
         """What the person's page sends, read and filtered, to the X server or the page."""
@@ -941,7 +963,7 @@ class Vnc(View):
         the sweep that guards it failed, and it was dropped."""
         if how == "type":
             # A space presses a focused button as a click does.
-            if key == " " and not await self.swept():
+            if key == " " and not await self.swept("space"):
                 return False
             await self.watch(page)
             self.typed.insert(key)
@@ -952,7 +974,7 @@ class Vnc(View):
         if how == "clip":
             return await self.clip(page, key)
         # Enter sends a form.
-        if key.endswith("Enter") and not await self.swept():
+        if key.endswith("Enter") and not await self.swept("Enter"):
             return False
         await page.keyboard.press(key)
         return True
@@ -974,9 +996,8 @@ class Vnc(View):
     async def clip(self, page, op):
         """Copy, cut or paste on the session's own clipboard. The sweep runs first, so a
         password the person typed is known before it could be copied or pasted to
-        where the agent reads it. RFB has no way to tell the person what was
-        done, as the live view does: they see it on the screen."""
-        if not await self.swept():
+        where the agent reads it. What was done shows on the screen."""
+        if not await self.swept(op):
             return False
         pasting = self.session.clipboard if op == "paste" else ""
         if pasting:
@@ -996,20 +1017,22 @@ class Vnc(View):
         if allowed & LEFT and not self.held & LEFT:
             # A click may move to another field, or the caret in this one.
             self.typed.end()
-            if not await self.swept():
+            if not await self.swept("click"):
                 allowed &= ~LEFT
         writer.write(pointer_event(allowed, x, y))
         self.held, self.at = allowed, (x, y)
         self.pointers += 1
 
-    async def swept(self):
-        """Run the core's secret sweep before a click or a key that can send a form. False
-        when it failed, and what it guards is dropped: nothing is sent on unread."""
+    async def swept(self, what):
+        """Run the core's secret sweep before what: a click, Enter, space, copy, cut or paste.
+        False, with the person told, when it failed, and what it guards is dropped: nothing
+        is sent on unread."""
         try:
             await self.sweep()
         except Exception as exc:
             self.dropped += 1
             log.warning("session %s: an input was dropped, unswept: %s", self.session.tag, log_line(exc))
+            self.say(UNCHECKED % what)
             return False
         return True
 

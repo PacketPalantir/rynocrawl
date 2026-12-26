@@ -20,7 +20,7 @@ from urllib.parse import urlsplit
 # rynocrawl's version, as service/rynocrawl/__init__.py sets it. The client is
 # copied alone onto other hosts, so it carries the number itself, and
 # test_server.py fails when the two differ.
-VERSION = "0.3.1"
+VERSION = "0.3.2"
 # Every setting that names a deployment, from the environment. main() checks the
 # ones its mode needs before anything runs (NEEDS); an unset one is empty here.
 API = os.environ.get("RYNOCRAWL_API_URL", "").rstrip("/")
@@ -81,7 +81,7 @@ HOST_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]
 NAT64 = ipaddress.ip_network("64:ff9b::/96")
 
 # The service's browser session API. Its token is read from the vault once by
-# --login and kept in the keychain, so no tool call runs op.
+# --login and kept in the keychain, so no tool call runs op to get it.
 SESSION_API = os.environ.get("RYNOCRAWL_SESSION_URL", "").rstrip("/")
 KEYCHAIN_SERVICE = os.environ.get("RYNOCRAWL_KEYCHAIN_SERVICE", "rynocrawl-session")
 KEYCHAIN_ACCOUNT = "claude-code"
@@ -202,6 +202,8 @@ def setting_errors(mode):
     }
     errors = []
     needed = list(NEEDS[mode])
+    if mode in ("server", "server-file") and SESSION_API and not API:
+        needed.remove("RYNOCRAWL_API_URL")  # /v2 calls go to the session API (service_api.v2_port)
     if mode in ("server", "server-file") and (SESSION_API or SESSION_PIN):
         needed += SESSION_PAIR
     # Optional: the modes that call /v2 check it when it is set.

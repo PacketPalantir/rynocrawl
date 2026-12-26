@@ -12,7 +12,7 @@ import threading
 from urllib.parse import urlsplit
 
 from .base import log
-from .injection import CUT_MARK, injection_rules, spelled
+from .injection import CUT_MARK, injection_rules, spelled, text_rules
 
 
 # One snapshot line: its indent and dash, then the rest.
@@ -32,8 +32,8 @@ KEY = re.compile(r'^(/?[a-z]+)(?:\s++"((?:[^"\\]|\\.)*+)")?((?:\s*+\[[^\]]*+\])*
 REF = re.compile(r"\[ref=[A-Za-z0-9_-]{1,24}\]")
 
 
-# The longest run of text one rule can match is under 200 characters, so a
-# phrase split across lines lies inside a window of this many.
+# Every phrase rule matches under 200 characters, so a phrase split across lines lies
+# inside a window of this many. The tool-markup rule matches a tag of any length.
 WINDOW = 400
 
 
@@ -268,7 +268,7 @@ def scan(out, cut):
             found["snapshot"] = rules
             out["snapshot"] = text
             removed += n
-    rules = rules_of(out.get("title") or "")
+    rules = sorted(text_rules(out.get("title") or ""))
     if rules:
         found["title"] = set(rules)
         if cut:
@@ -282,7 +282,8 @@ def scan(out, cut):
             removed += 1
     notes = []
     for note in out.get("notes") or []:
-        rules = rules_of(note)
+        # A note repeats a dialog's text, which can have line breaks.
+        rules = sorted(text_rules(note))
         if rules:
             found.setdefault("notes", set()).update(rules)
         if rules and cut:
@@ -327,7 +328,8 @@ def scan_tabs(out, cut):
 
 
 def log_injection(tag, url, report):
-    """One log line per finding, for a log store: the session, the host, the rules, never the text."""
+    """One log line for a reply's report: the session, the host, the rules, never the text.
+    What scan_tabs() finds in a tab list is in the reply alone."""
     try:
         host = urlsplit(url or "").hostname or "?"
     except ValueError:

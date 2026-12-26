@@ -12,7 +12,9 @@ caller gets, whoever asked:
   - It goes in a block opened and closed by a marker drawn per call with
     secrets, so a page cannot close the block. A fixed system message says
     the block is data.
-  - No tool is offered. Nothing of a reply is read but its content.
+  - No tool is offered. The service reads a reply's content, refusal and
+    finish_reason. It quotes the first line of a provider's error to the caller,
+    unless the line trips an injection rule.
   - The reply must be JSON and match the schema. Every string and key in it is
     scanned with the page's rules, and cut for an unattended caller. That runs
     in a worker process (replies.py).
@@ -342,8 +344,8 @@ def asked_for(fmt, ask):
             "that matches it:\n%s" % shown
         )
     # Not strict. A provider that enforces strict mode refuses a schema that leaves
-    # out additionalProperties: false, or any property from required, as most
-    # Firecrawl callers' schemas do. The reply is checked against the schema here
+    # out additionalProperties: false, or any property from required, and callers'
+    # schemas often do. The reply is checked against the schema here
     # (replies.checked_reply), so strict adds nothing the check does not.
     return Call(
         instruction,
@@ -406,8 +408,8 @@ async def read_capped(r):
 
 
 def content_of(body):
-    """The text a chat completion holds, or ApiError 502. Tool calls and everything else
-    in the message are ignored."""
+    """The text a chat completion holds, or ApiError 502, also when the model refused or was
+    cut off. Tool calls are ignored."""
     try:
         reply = json.loads(body)
         choice = reply["choices"][0]

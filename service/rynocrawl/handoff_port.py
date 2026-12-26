@@ -22,8 +22,7 @@ Every request is checked before anything is served, an unknown path included:
 its source is in HANDOFF_SOURCES, its Host is HANDOFF_URL's, and its Origin,
 which a POST and a WebSocket must carry, is HANDOFF_URL's too. A link opened
 from another site's page reaches GET /h/<id> alone (right_origin). Past the
-claim, every request for a handoff needs its cookie, from the address that
-claimed.
+claim, info, ws and done need the claim's cookie, from the address that claimed.
 Each check is a function of its own, so a test can break one and prove the
 refusal was that check's.
 
@@ -328,7 +327,7 @@ async def fenced(request, handler):
     except web.HTTPException:
         raise
     except Exception as exc:
-        # The caller holds no token yet, so the reason is the log's alone.
+        # The caller may be anyone in HANDOFF_SOURCES, so the reason is the log's alone.
         log.warning("handoff port %s failed: %s", token(request.path), log_line(exc))
         return web.json_response({"error": FAILED}, status=500)
 

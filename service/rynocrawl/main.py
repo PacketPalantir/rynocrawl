@@ -20,11 +20,11 @@ import pypdf
 from aiohttp import web
 from camoufox.async_api import AsyncCamoufox
 
-from . import __version__, egress, extract, guard, handoff, handoff_port, watchdog
+from . import __version__, egress, extract, guard, handoff, handoff_port, playwright_private, watchdog
 from .base import DATA_DIR, SEARXNG_URL, first_line, log, private_jars
 from .outcomes import token
 from .browser import IDENTITY, IDENTITY_WHY, holder, launch_options, sessions
-from .session_port import SESSION_CALLERS, SESSION_PORT, close_session, reap, session_app
+from .session_port import API_CALLERS, SESSION_CALLERS, SESSION_PORT, close_session, reap, session_app
 from .tls import handoff_ca_file, handoff_context, handoff_fingerprint, tls_context, tls_pin
 from .injection import CUT_MARK, INJ_PATTERNS, injection_rules
 from .document import Shape, pdf_text
@@ -58,6 +58,7 @@ async def on_startup():
             tls_pin(),
             ", ".join("%s (%s)" % (n, m) for n, (m, _) in SESSION_CALLERS.items()) or "nobody",
         )
+        warn_strangers("API_CALLERS", API_CALLERS, "use the API")
     if handoff.HANDOFF_PORT:
         # Nothing listens yet. The certificate is made, or read, now, so a bad
         # one stops the service here and a person can trust it before the first link.
@@ -101,6 +102,18 @@ async def on_startup():
             log.info("json and summary formats are off: EXTRACT_URL is not set")
 
 
+def warn_strangers(setting, names, what):
+    """Warn of each name a grant gives that SESSION_CALLERS does not. It grants nothing."""
+    strangers = [n for n in names if n not in SESSION_CALLERS]
+    if strangers:
+        log.warning(
+            "%s names %s, which SESSION_CALLERS does not: no such caller can %s",
+            setting,
+            ", ".join(strangers),
+            what,
+        )
+
+
 async def ready_handoff():
     """Make or check the handoff's certificate and say how the handoff is set. Exits,
     naming the settings, when the certificate and key cannot be served. This is
@@ -114,12 +127,7 @@ async def ready_handoff():
             % (first_line(exc), os.path.join(DATA_DIR, "handoff-tls"))
         )
     origin = handoff.HANDOFF_URL.origin if handoff.HANDOFF_URL else "-"
-    strangers = [n for n in handoff.HANDOFF_CALLERS if n not in SESSION_CALLERS]
-    if strangers:
-        log.warning(
-            "HANDOFF_CALLERS names %s, which SESSION_CALLERS does not: no such token can ask for a handoff",
-            ", ".join(strangers),
-        )
+    warn_strangers("HANDOFF_CALLERS", handoff.HANDOFF_CALLERS, "ask for a handoff")
     if handoff.HANDOFF_TLS:
         log.info(
             "handoff at %s on :%d over TLS, %s fingerprint %s, for %s; the port opens with "
@@ -209,12 +217,19 @@ def expect(ok, what):
 
 
 async def smoke():
-    """Launch the browser, load a blank page, convert a page and read a PDF, so a missing
-    library fails the build."""
+    """Launch the browser, load a blank page, download a file, convert a page and read a
+    PDF, so a missing library, or a Playwright that moved what playwright_private.py
+    uses, fails the build."""
     os.makedirs(os.path.join(DATA_DIR, "sites"), exist_ok=True)
-    async with AsyncCamoufox(**launch_options()) as browser:
+    manager = AsyncCamoufox(**launch_options())
+    async with manager as browser:
         page = await browser.new_page()
         await page.goto("about:blank")
+        await page.set_content('<a download="smoke.txt" href="data:text/plain,smoke">smoke</a>')
+        async with page.expect_download() as started:
+            await page.click("a")
+        gone = playwright_private.missing(manager, browser, await started.value)
+        expect(not gone, "Playwright no longer has what playwright_private.py uses for %s" % "; ".join(gone))
     md = convert(
         "<html><body><nav>x</nav><main><h1>Smoke</h1></main></body></html>",
         "http://smoke.test/",

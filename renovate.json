@@ -5,7 +5,9 @@
   ],
   "rebaseWhen": "conflicted",
   "pip_requirements": {
-    "enabled": false
+    "managerFilePatterns": [
+      "/^service/requirements\\.in$/"
+    ]
   },
   "customManagers": [
     {
@@ -26,6 +28,58 @@
     }
   ],
   "packageRules": [
+    {
+      "description": "The lock that ci/relock.py writes. Renovate cannot read its one-line --hash form, and its hash rewrite would list wheels for every platform.",
+      "matchManagers": [
+        "pip_requirements"
+      ],
+      "matchFileNames": [
+        "service/requirements.txt"
+      ],
+      "enabled": false
+    },
+    {
+      "description": "The service's own packages, in one weekly PR that moves service/requirements.in alone. The gate's lock check fails on it by design until someone runs ci/relock.py on its branch.",
+      "matchManagers": [
+        "pip_requirements"
+      ],
+      "matchFileNames": [
+        "service/requirements.in"
+      ],
+      "groupName": "service packages",
+      "schedule": [
+        "before 6am on monday"
+      ],
+      "prBodyNotes": [
+        "This PR fails CI by design. Run `python3 ci/relock.py` on its branch and commit `service/requirements.txt`, as `docs/development.md` describes under Re-locking requirements.txt."
+      ]
+    },
+    {
+      "description": "orjson alone and at once, outside the weekly PR: osv-scanner.toml accepts four of its advisories until a release fixes them.",
+      "matchManagers": [
+        "pip_requirements"
+      ],
+      "matchPackageNames": [
+        "orjson"
+      ],
+      "groupName": null,
+      "schedule": [
+        "at any time"
+      ],
+      "prBodyNotes": [
+        "This PR fails CI by design. Check whether the release fixes the four advisories that `osv-scanner.toml` accepts. If it does, remove those entries, and orjson from `service/requirements.in`. Then run `python3 ci/relock.py --upgrade orjson` on this branch and commit `service/requirements.txt`."
+      ]
+    },
+    {
+      "description": "camoufox moves with the browser build it pins, whose own PR says how, and only after its publisher has been checked.",
+      "matchManagers": [
+        "pip_requirements"
+      ],
+      "matchPackageNames": [
+        "camoufox"
+      ],
+      "enabled": false
+    },
     {
       "description": "The base image takes digest refreshes only, in service/Dockerfile and in quality.yml's service and vnc jobs, which run on it. service/requirements.txt is locked to cp313 x86_64 and aarch64 wheels by hand, so a new CPython minor is a re-lock, not a PR.",
       "matchManagers": [
@@ -68,7 +122,7 @@
       "commitMessageTopic": "the Camoufox browser build",
       "commitMessageExtra": "to {{{newValue}}}",
       "prBodyNotes": [
-        "This PR fails CI by design. `install.sh` installs the build that the camoufox package pins, and checks it against `browser.lock`. To take the build, move camoufox in `service/requirements.txt` to the release that pins it, re-lock, build the image for amd64 and for arm64, and write the sha256 each `install.sh` prints into `browser.lock`, as `docs/development.md` describes under The browser build."
+        "This PR fails CI by design. `install.sh` installs the build that the camoufox package pins, and checks it against `browser.lock`. To take the build, move camoufox in `service/requirements.in` to the release that pins it, re-lock, build the image for amd64 and for arm64, and write the sha256 each `install.sh` prints into `browser.lock`, as `docs/development.md` describes under The browser build."
       ]
     }
   ]

@@ -1,0 +1,8 @@
+# Publishes the session and handoff ports of compose.yaml's service. setup_server.py
+# names this file in .env's COMPOSE_FILE, and sets RYNOCRAWL_ADDRESS there. Without that
+# setting, only this machine can reach the ports.
+services:
+  rynocrawl:
+    ports:
+      - "${RYNOCRAWL_ADDRESS:-127.0.0.1}:3010:3010"
+      - "${RYNOCRAWL_ADDRESS:-127.0.0.1}:3011:3011"

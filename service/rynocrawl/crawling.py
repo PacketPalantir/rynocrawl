@@ -13,9 +13,8 @@ from urllib.parse import urlsplit
 from aiohttp import web
 
 from .base import ApiError, log, whole
-from .loading import REASONS
 from .injection import safe_host
-from .document import crawl_skip
+from .document import CRAWL_LOADED, crawl_skip, was_loaded
 from .body import Body, COMMON_KEYS, MISSING, SCRAPE_ELSEWHERE, SCRAPE_KEYS, common, scrape_options
 from .fetch import scrape_doc
 from . import worker
@@ -29,8 +28,9 @@ CRAWL_MAX_PAGES = whole("CRAWL_MAX_PAGES", 10, 1)
 CRAWL_MAX_S = whole("CRAWL_MAX_S", 300, 1, 86400)
 
 
-# A crawl stops at this many pages in a row its site did not answer (502 or 504):
-# each is a full load's wait, spent on a site that is down.
+# A crawl stops when this many of its pages, one after another, have status 502 or 504,
+# the service's for a site that does not answer or the site's own. Each can be a full
+# load's wait. A page left out with a note does not reset the count.
 CRAWL_UNANSWERED = 2
 
 
@@ -69,12 +69,14 @@ class Scope:
         """What two links share when the crawl takes them as one page: the URL with
         its host lower-cased and any www. dropped, without its fragment, and without
         its query under no_query. A start that redirects to its www. form, or from
-        it, would otherwise load its page again from a link to itself."""
+        it, would otherwise load its page again from a link to itself. So would one
+        given as a bare host, whose own links to it end in the slash."""
         parts = urlsplit(link)
         user, at, host = parts.netloc.rpartition("@")
         host = host.lower().removeprefix("www.")
         query = "" if self.no_query else parts.query
-        return parts._replace(netloc=user + at + host, fragment="", query=query).geturl()
+        path = parts.path or "/"
+        return parts._replace(netloc=user + at + host, path=path, fragment="", query=query).geturl()
 
     def path_of(self, link):
         """link's path, cut to PATH_MAX_CHARS, when link is on the site and in reach of
@@ -166,50 +168,115 @@ def plain_host(link):
 
 def stop_note(link, meta):
     """Why a crawl stopped at a page answered 429, in fixed words: the error's own may name the site."""
-    if meta.get("error") == REASONS[429]:
+    if was_loaded(meta):
         why = "%s answered 429 Too Many Requests" % plain_host(link)
     else:
         why = "the rate limits refused the next load from %s" % plain_host(link)
     return "stopped: %s; the rest were not loaded" % why
 
 
-async def crawl(scope, how, shape, caller, notes):
-    """The pages scope covers, breadth first from scope.url, until scope.pages or CRAWL_MAX_S.
+def landed(scope, meta):
+    """scope.key() of a page's final URL. None when the metadata holds the injection marker
+    in its place (document.said_address), which every such page of a crawl would share."""
+    address = meta.get("url") or ""
+    if not address.startswith(("http://", "https://")):
+        return None
+    try:
+        return scope.key(address)
+    except ValueError:
+        return None
 
-    A failure or a refusal on the first page is the crawl's; after that it is a
-    note, and a refusal stops the crawl with the pages it has.
+
+class Pages:
+    """A crawl's pages and its queue of links.
+
+    Pages are deduplicated by final URL as well as by link. turn() passes over a link whose
+    page an earlier redirect loaded. That a link redirects to a page already loaded is known
+    only after its load: take() drops the copy, and the load counts toward scope.pages.
+    So does the load of a page the crawl cannot read, or that the site answers with 429
+    (unread). Otherwise a site that redirects every link to one page, or links to nothing
+    but archives, would keep the crawl loading until CRAWL_MAX_S.
+    """
+
+    def __init__(self, scope):
+        self.scope = scope
+        self.queue = collections.deque([(scope.url, 0)])
+        self.seen = {scope.key(scope.url)}
+        self.have: set[str] = set()
+        self.docs: list[dict] = []
+        self.repeats = 0
+        self.unread = 0
+
+    @property
+    def loaded(self):
+        return len(self.docs) + self.repeats + self.unread
+
+    @property
+    def full(self):
+        return self.loaded >= self.scope.pages
+
+    def turn(self):
+        """The next (link, depth) to load, or None."""
+        while self.queue and not self.full:
+            link, depth = self.queue.popleft()
+            if self.scope.key(link) not in self.have:
+                return link, depth
+        return None
+
+    def take(self, doc):
+        """Add doc to the pages. False when its final URL is one the crawl already has."""
+        at = landed(self.scope, doc["metadata"])
+        if at in self.have:
+            self.repeats += 1
+            return False
+        if at is not None:
+            self.have.add(at)
+            self.seen.add(at)
+        self.docs.append(doc)
+        return True
+
+
+async def crawl(scope, how, shape, caller, notes):
+    """The Pages scope covers, breadth first from scope.url, until scope.pages or CRAWL_MAX_S.
+
+    An ApiError or a 429 before the crawl has a page is raised as its own answer. After
+    that, an ApiError leaves its page out with a note and the crawl goes on, and a 429 stops
+    the crawl with the pages it has. A page with status 502 or 504 is kept as a page.
     """
     deadline = time.monotonic() + CRAWL_MAX_S
     unanswered = 0
-    queue = collections.deque([(scope.url, 0)])
-    seen = {scope.key(scope.url)}
-    docs: list[dict] = []
-    while queue and len(docs) < scope.pages:
-        link, depth = queue.popleft()
+    pages = Pages(scope)
+    while (turn := pages.turn()) is not None:
+        link, depth = turn
         try:
             # Each page's load ends at the crawl's end when that comes before its own
             # timeout, so a load the crawl's limit stops is a timeout in the outcome log.
             page = replace(how, deadline=deadline)
             doc = await within(deadline, scrape_doc(link, page, shape, caller, need_links=True))
         except TimeoutError:
-            notes.append(over_time(len(docs)))
+            notes.append(over_time(len(pages.docs)))
             break
         except ApiError as exc:
-            if not docs:
+            if not pages.docs:
                 raise
-            notes.append(crawl_skip(link, exc.body.get("code")))
+            code = exc.body.get("code")
+            pages.unread += code in CRAWL_LOADED
+            note = crawl_skip(link, code)
+            if note not in notes:  # the same for every such page of a host
+                notes.append(note)
             continue
         meta = doc["metadata"]
         if meta.get("statusCode") == 429:
-            if not docs:
+            if not pages.docs:
                 # scrape_doc logged the Pacer's refusal.
                 raise ApiError(429, meta.get("error") or "rate limited", code="RATE_LIMITED", logged=True)
+            pages.unread += was_loaded(meta)
             notes.append(stop_note(link, meta))
             break
         found = doc.get("links") or []
         if "links" not in shape.formats:
             doc.pop("links", None)
-        docs.append(doc)
+        kept = pages.take(doc)
         unanswered = unanswered + 1 if meta.get("statusCode") in (502, 504) else 0
         if unanswered >= CRAWL_UNANSWERED:
             notes.append(
@@ -218,16 +285,30 @@ async def crawl(scope, how, shape, caller, notes):
             )
             break
         # A crawl that has all its pages needs no more links.
-        if depth < scope.depth and len(docs) < scope.pages:
-            try:
-                follows = await next_links(scope, found, seen, notes, deadline)
-            except worker.Late:
-                notes.append(over_time(len(docs)))
-                break
-            if follows is None:
-                break
-            await asyncio.to_thread(scope.enqueue, follows, seen, queue, depth + 1)
-    return docs
+        if (
+            kept
+            and depth < scope.depth
+            and not pages.full
+            and not await follow(pages, found, depth + 1, notes, deadline)
+        ):
+            break
+    if pages.repeats:
+        notes.append("links left out because they redirect to a page already loaded: %d" % pages.repeats)
+    return pages
+
+
+async def follow(pages, found, depth, notes, deadline):
+    """Queue the links of found that the crawl follows. False when the crawl has to stop."""
+    scope = pages.scope
+    try:
+        follows = await next_links(scope, found, pages.seen, notes, deadline)
+    except worker.Late:
+        notes.append(over_time(len(pages.docs)))
+        return False
+    if follows is None:
+        return False
+    await asyncio.to_thread(scope.enqueue, follows, pages.seen, pages.queue, depth)
+    return True
 
 
 def over_time(pages):
@@ -335,13 +416,14 @@ async def api_crawl(request):
         notes.append(
             "a crawl here loads at most %d pages; limit %d was cut to that" % (CRAWL_MAX_PAGES, limit)
         )
-    docs = await crawl(scope, how, replace(shape, cut=cut), caller, notes)
+    pages = await crawl(scope, how, replace(shape, cut=cut), caller, notes)
+    docs = pages.docs
     reply: dict[str, object] = {
         "success": True,
         "status": "completed",
         "total": len(docs),
         "completed": len(docs),
-        "creditsUsed": len(docs),
+        "creditsUsed": pages.loaded,
         "data": docs,
     }
     flagged = sum(1 for d in docs if d["metadata"].get("injection"))

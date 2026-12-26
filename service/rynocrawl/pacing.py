@@ -10,6 +10,7 @@ import time
 from typing import NamedTuple
 
 from .base import log, whole
+from .handoff_settings import HANDOFF_TTL_S
 from .injection import safe_host
 
 
@@ -44,25 +45,27 @@ MAX_QUEUE_MS = whole("MAX_QUEUE_MS", 60000, 0, 86_400_000)
 GRACE_S = whole("HANDOFF_GRACE_S", 90, 0, 600)
 
 
-# The longest a claimed load (Pacer.claim) may hold its site before it is judged:
-# a session's navigation, its challenge wait and its settle, with time to spare.
+# The longest a claimed load (Pacer.claim) may hold its site before it is judged, or
+# GRACE_S when that is longer: a session's navigation, its challenge wait and its
+# settle, with time to spare.
 CLAIM_S = 120
 
 
 # The longest a hold lasts from when hold_for() sets it, whatever its until
-# says. A handoff ends well before this. The bound keeps a hold whose
-# handoff never ends, or an until on the wrong clock, from shutting a site away
-# for good.
-HOLD_MAX_S = 3600
+# says. A handoff ends before this. The bound keeps a hold whose handoff never
+# ends, or an until on the wrong clock, from shutting a site away for good.
+HOLD_MAX_S = max(3600, HANDOFF_TTL_S)
 
 
 def site_gap():
-    """Seconds to leave a site alone after a load, random within the configured range."""
+    """Seconds to wait between two loads of a site. Random within the configured range,
+    because a fixed interval identifies an automated client."""
     return random.uniform(SITE_GAP_MIN_MS, max(SITE_GAP_MIN_MS, SITE_GAP_MAX_MS)) / 1000
 
 
 # The refusal kinds, each also the result word of its outcome line: the site's
-# own gap, the global caps, a site lock held past the wait, and a block's cooldown.
+# own gap, the global caps, a site lock or every page slot taken for the whole wait, and
+# a block's cooldown.
 KINDS = ("gap", "minute", "hour", "busy", "cooling")
 
 
@@ -72,7 +75,9 @@ def named(site):
 
 
 class Refused(Exception):
-    """Not loaded, to protect the shared address. Answered 429 with the reason.
+    """Not loaded, to protect the shared address. A scrape reports it as a 429 in
+    metadata.statusCode, a session as a note, and map and crawl as an HTTP 429 when
+    their first load is refused.
 
     kind is one of KINDS, and is what the outcome log calls the refusal."""
 
@@ -268,8 +273,8 @@ class Pacer:
         for a handoff, whose turn has come. The load is let through so a person can
         be handed the wall it is expected to meet.
 
-        The hold lasts until the load is judged, CLAIM_S at most, and the rest goes
-        on under it: it ends when it was to end, or with the hold when that is
+        The hold lasts until the load is judged, CLAIM_S or GRACE_S at most, whichever
+        is longer, and the rest goes on under it: it ends when it was to end, or with the hold when that is
         later. A wall starts it again, after a grace (grace()). No wall frees the
         site (clear_grace()), and a load that ends any other way ends the claim
         (spend()). True when owner may load site: it claimed it, holds it
@@ -468,9 +473,10 @@ class Pacer:
         """Take one load from the global caps, waiting for it until deadline. Returns
         the time the load is counted at.
 
-        No lock is held across the sleep, so a waiter with time to spare never
-        keeps one without it from its refusal. The check and the append have no
-        await between them, so two waiters cannot take the same slot.
+        The caller holds its site's lock while this sleeps, so another load of that
+        site waits until its own deadline. Loads of other sites are not held up. The
+        check and the append have no await between them, so two waiters cannot take
+        the same slot.
         """
         while True:
             now = time.monotonic()
@@ -503,6 +509,12 @@ class Pacer:
                 raise Refused(why, kind)
             await asyncio.sleep(wait)
 
+    def uncount(self, counted):
+        """Give back a global slot, counted being the time _global_slot() gave for it."""
+        for slots in (self.recent, self.hour):
+            with contextlib.suppress(ValueError):  # it has left the minute or the hour
+                slots.remove(counted)
+
     def refund(self, turn):
         """Give back what a load that was never made took for its turn: its place in
         the minute and in the hour, the gap it set for its site, and its claim on a
@@ -513,9 +525,7 @@ class Pacer:
         it had run out, or the turn would not have come.
         """
         if turn.counted is not None:
-            for counted in (self.recent, self.hour):
-                with contextlib.suppress(ValueError):  # it has left the minute or the hour
-                    counted.remove(turn.counted)
+            self.uncount(turn.counted)
             turn.counted = None
         if turn.gap is not None and self.site_next.get(turn.site) == turn.gap:
             del self.site_next[turn.site]
@@ -532,15 +542,31 @@ class Pacer:
 
         The gap is slept under the site's lock, which only another load of the
         same site wants, and that load waits for it no longer than its own deadline.
+
+        A session lets go of the site's lock before its page loads. So while this
+        load waits for its gap or its slot, that page can turn out to be a wall's,
+        which rests or holds the site, and its end moves the gap on. Both are read
+        again after each wait, and a slot taken for a load that may not go is given
+        back.
         """
-        self.check_cooling(site, owner, may_claim)
-        gap = self.site_next.get(site, 0) - time.monotonic()
-        if gap > 0:
-            if time.monotonic() + gap > deadline:
-                why = "%s is rate limited; next load allowed in %dms" % (named(site), gap * 1000)
-                raise Refused(why, "gap")
-            await asyncio.sleep(gap)
-        counted = await self._global_slot(deadline)
+        while True:
+            self.check_cooling(site, owner, may_claim)
+            gap = self.site_next.get(site, 0) - time.monotonic()
+            if gap > 0:
+                if time.monotonic() + gap > deadline:
+                    why = "%s is rate limited; next load allowed in %dms" % (named(site), gap * 1000)
+                    raise Refused(why, "gap")
+                await asyncio.sleep(gap)
+                continue
+            counted = await self._global_slot(deadline)
+            try:
+                self.check_cooling(site, owner, may_claim)
+            except Refused:
+                self.uncount(counted)
+                raise
+            if self.site_next.get(site, 0) <= time.monotonic():
+                break
+            self.uncount(counted)
         gap = self.site_next[site] = time.monotonic() + site_gap()
         if turn is not None:
             turn.counted, turn.gap = counted, gap

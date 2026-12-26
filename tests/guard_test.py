@@ -18,6 +18,7 @@ runs this file.
 """
 
 import asyncio
+import concurrent.futures
 import contextlib
 import ipaddress
 import logging
@@ -52,7 +53,7 @@ harness.load_service(
     }
 )
 
-from rynocrawl import api, fetch
+from rynocrawl import api, base, fetch
 
 # Public addresses to deny and allow. None is ever connected to: see Wired.
 FIRST, SECOND, THIRD = "93.184.216.34", "93.184.216.35", "93.184.216.36"
@@ -171,29 +172,11 @@ async def reaches(g, host):
         writer.close()
 
 
-class Lines(logging.Handler):
+class Lines(harness.Outcomes):
     """The service's log lines while a with block runs, as (level, text)."""
-
-    def __init__(self):
-        super().__init__()
-        self.lines = []
 
     def emit(self, record):
         self.lines.append((record.levelno, record.getMessage()))
-
-    def __enter__(self):
-        log = harness.service_log()
-        self.was = log.level, log.propagate
-        log.addHandler(self)
-        log.setLevel(logging.INFO)
-        log.propagate = False
-        return self
-
-    def __exit__(self, *exc):
-        log = harness.service_log()
-        log.removeHandler(self)
-        log.setLevel(self.was[0])
-        log.propagate = self.was[1]
 
     def holding(self, text, level=None):
         return [line for lv, line in self.lines if text in line and level in (None, lv)]
@@ -283,6 +266,20 @@ async def t_deny_file(http, fx):
             "the change was not logged as counts: %s" % lines.lines,
         )
         no_address(lines)
+
+
+async def t_deny_lifted(http, fx):
+    """A scrape of an address the deny file no longer holds is let by, with no other load between."""
+    with own_check(), deny_file(FIRST + "\n") as deny:
+        try:
+            await fetch.check_target("http://%s/" % FIRST)
+        except base.ApiError as exc:
+            expect(exc.status == 403, "a denied address answered %s" % exc.status)
+        else:
+            raise harness.Fail("a denied address was let by")
+        replace_file(deny.path, SECOND + "\n")
+        await next_look()
+        await fetch.check_target("http://%s/" % FIRST)
 
 
 async def t_deny_bad(http, fx):
@@ -448,7 +445,8 @@ async def t_resolver(http, fx):
         # More slow names than the loop's default pool has threads. The pool
         # must stay free for the work that belongs on it.
         with Resolver(wait=0.4) as names:
-            lookups = [asyncio.create_task(guard.vet("slow%d.test" % i, 80)) for i in range(60)]
+            turns = asyncio.Semaphore(guard.GUARD_LOOKUPS)
+            lookups = [asyncio.create_task(guard.vet("slow%d.test" % i, 80, turns=turns)) for i in range(60)]
             await asyncio.sleep(0.1)
             started = time.monotonic()
             await asyncio.to_thread(sum, [1])
@@ -466,7 +464,7 @@ async def t_resolver(http, fx):
             await asyncio.sleep(0.5)  # the two under way end by themselves
 
         # One Guard's slow names do not hold up another Guard's.
-        with Resolver(wait=1.5):
+        with Resolver(wait=1.5) as names:
             async with running(Wired) as (clogged, _), running(Wired) as (other, _):
                 held = [asyncio.create_task(socks(clogged, "slow%d.test" % i)) for i in range(6)]
                 await asyncio.sleep(0.1)
@@ -477,6 +475,7 @@ async def t_resolver(http, fx):
                     task.cancel()
                 await asyncio.gather(*held, return_exceptions=True)
                 expect(waited < 1.0, "one Guard's lookup waited %.2fs behind another's" % waited)
+                expect(names.most <= 3, "%d lookups ran at once, wanted 2 and the quick one" % names.most)
 
         # Resolved once, and connected to the address that was checked: a name
         # that answers with a private address the second time gets nowhere.
@@ -490,6 +489,34 @@ async def t_resolver(http, fx):
                 # Every answer is checked: one private address among them refuses the name.
                 expect(not await reaches(g, "mixed.test"), "a name with a private address among its answers")
                 expect(g.dialled == [FIRST] and len(refused) == 1, "connected to %s" % g.dialled)
+
+
+async def t_guards_capped(http, fx):
+    """Loads whose names never answer hold at most RESOLVER_THREADS lookup threads between
+    them, after their Guards have closed too, and a name waiting then is resolved
+    once one of them ends."""
+    was = guard.RESOLVER
+    guard.RESOLVER = concurrent.futures.ThreadPoolExecutor(3, thread_name_prefix="guard-dns")
+    try:
+        with own_check(), Resolver(wait=2.0) as names:
+            for load in range(4):
+                async with running(Wired) as (g, _):
+                    asks = [asyncio.create_task(socks(g, "slow%d-%d.test" % (load, i))) for i in range(3)]
+                    until = time.monotonic() + 1
+                    while names.running < min(2 * load + 2, 3) and time.monotonic() < until:
+                        await asyncio.sleep(0.01)
+                    for task in asks:
+                        task.cancel()
+                    await asyncio.gather(*asks, return_exceptions=True)
+            expect(names.running == 3, "%d lookups outlive their Guards, wanted 3" % names.running)
+            async with running(Wired) as (g, _):
+                expect(await reaches(g, "quick.test"), "a name was not resolved once a thread was free")
+            expect(names.most == 3, "%d lookups ran at once, wanted 3 at most" % names.most)
+            # The closed Guards' queued names were dropped, never asked for.
+            expect(len(names.asked) == 4, "names asked for: %s" % sorted(names.asked))
+    finally:
+        guard.RESOLVER.shutdown(wait=False)
+        guard.RESOLVER = was
 
 
 async def t_check_capped(http, fx):
@@ -666,9 +693,11 @@ async def main():
     harness.SITE_PORT = fx.port
     tests = [
         ("the deny file, replaced while the Guard runs", t_deny_file),
+        ("an address taken out of the deny file", t_deny_lifted),
         ("a bad line, a missing file, and a read during a replace", t_deny_bad),
         ("a deny file that is missing or bad at start", t_deny_start),
-        ("names resolve on the Guard's own threads, once", t_resolver),
+        ("names resolve on threads kept for lookups, once", t_resolver),
+        ("loads whose names never answer hold a few threads at most", t_guards_capped),
         ("a check's slow name holds up no other check", t_check_alone),
         ("names that never answer hold a few threads at most", t_check_capped),
         ("an endless body is cut at the budget", t_endless),

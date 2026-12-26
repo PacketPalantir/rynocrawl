@@ -2,7 +2,8 @@
 compressed: it is read from the document the browser made of it, with no second
 request, inside FILE_MAX_BYTES, and a response the browser holds no exact copy of
 is a 422 that says so. A compressed XML response is measured unpacked by the
-browser's count before it is read. Text is decoded by the charset it names.
+browser's count before it is read. Text is decoded by its byte order mark or the
+charset it names. Text that the browser downloads, such as a feed, is read too.
 
 Never against a real site: tests/harness.py says how the tests are kept off
 real sites, and tests/run.sh runs this file.
@@ -39,7 +40,7 @@ harness.load_service(
     }
 )
 
-from rynocrawl import api, browser, loading, reading
+from rynocrawl import api, browser, document, loading, reading
 
 from aiohttp import web
 
@@ -93,9 +94,12 @@ SENT: dict[str, tuple[str, bytes, str]] = {
     # A charset named, as a reader's browser reads it: latin-1 as windows-1252.
     "/latin1.txt": ("text/plain; charset=ISO-8859-1", HIGH, ""),
     "/latin1-over.txt": ("text/plain; charset=iso-8859-1", fill(HIGH, KEPT + 1), ""),
+    "/ms932.txt": ("text/plain; charset=Windows-31J", "日本語① ms932-marker\n".encode("cp932"), ""),
     "/sjis-small.txt": ("text/plain; charset=shift_jis", "日本語 sjis-marker\n".encode("shift_jis"), ""),
     # A codec Python holds that is no web encoding, with a decoder that is slow on a large body.
     "/punycode.txt": ("text/plain; charset=punycode", ACCENTS, ""),
+    # Firefox shows Markdown as it shows plain text, in a <pre>.
+    "/over.md": ("text/markdown", fill(b"# text-marker md\n", KEPT + 1), ""),
     "/over.xml": (
         "application/xml",
         b'<?xml version="1.0"?>\n<r>' + (b"<i>" + b"x" * 104857 + b"</i>\n") * 101 + b"</r>",
@@ -109,6 +113,34 @@ SENT: dict[str, tuple[str, bytes, str]] = {
         "",
     ),
 }
+FEED = b'<?xml version="1.0"?>\n<rss version="2.0"><channel><title>feed-marker</title></channel></rss>\n'
+RECORD = b'{"marker": "json-marker"}\n'
+# Types Firefox saves as a download, and the text each holds.
+SAVED = {
+    "/feed.rss": ("application/rss+xml", FEED, FEED.decode()),
+    "/feed.atom": (
+        "application/atom+xml; charset=iso-8859-1",
+        FEED + HIGH,
+        (FEED + HIGH).decode("cp1252", "replace"),
+    ),
+    "/api.json": ("application/vnd.api+json", RECORD, RECORD.decode()),
+    "/ld.json": ("application/ld+json", b"\xef\xbb\xbf" + RECORD, RECORD.decode()),
+}
+# Text whose byte order mark is not part of it, and overrides the charset named.
+MARKED = {
+    "/marked.json": ("application/json", b"\xef\xbb\xbf" + RECORD, RECORD.decode()),
+    "/marked.txt": ("text/plain; charset=iso-8859-1", b"\xef\xbb\xbf" + ACCENTS, ACCENTS.decode()),
+    "/marked16.txt": ("text/plain", b"\xff\xfe" + ACCENTS.decode().encode("utf-16-le"), ACCENTS.decode()),
+}
+# Text types besides plain text and JSON.
+OTHER = {
+    "/doc.md": ("text/markdown; charset=utf-8", b"# Title\n\nSome *text*.\n", "# Title\n\nSome *text*.\n"),
+    "/old.json": ("text/json", RECORD, RECORD.decode()),
+}
+for _path, (_ctype, _body, _) in {**SAVED, **MARKED, **OTHER}.items():
+    SENT[_path] = (_ctype, _body, "")
+SENT["/packed.rss"] = ("application/rss+xml", gzip.compress(FEED), "gzip")
+
 PLAIN = {
     # Small as sent, and 12 MB unpacked: Juggler keeps it.
     "/packed-kept.json": ("application/json", rows(12 * MB)),
@@ -288,7 +320,25 @@ async def t_charsets(http, fx):
     await read(http, fx, "/latin1-over.txt", unpacked("/latin1-over.txt").decode("cp1252", "replace"), "é")
     expect("é" in latin and "€" in latin, "the latin-1 fixture read wrong: %r" % latin)
     await read(http, fx, "/sjis-small.txt", "日本語 sjis-marker\n", "日本語")
+    await read(http, fx, "/ms932.txt", "日本語① ms932-marker\n", "日本語①")
     await read(http, fx, "/punycode.txt", decoded("/punycode.txt"), "text-marker")
+
+
+async def t_text_types(http, fx):
+    """A text response is returned as its own text, without a code fence or a byte order
+    mark, whether Firefox shows it or downloads it."""
+    for path, (ctype, _, want) in {**SAVED, **MARKED, **OTHER}.items():
+        d = await scrape(http, site(path), formats=["markdown", "html", "rawHtml", "links"])
+        for form in ("markdown", "html", "rawHtml"):
+            expect(d[form] == want, "%s (%s) as %s: %r" % (path, ctype, form, d[form][:200]))
+        expect(d["links"] == [] and d["metadata"]["contentType"] == ctype, "%s: %s" % (path, d))
+        expect(len(fx.hits(path)) == 1, "%s was asked for %d times" % (path, len(fx.hits(path))))
+    d = await scrape(http, site("/packed.rss"))
+    expect(d["markdown"] == FEED.decode(), "a compressed feed: %r" % d["markdown"][:200])
+    await read(http, fx, "/over.md", decoded("/over.md"), "text-marker")
+    # The bytes decide what a download is: gzip under a feed's type is no text.
+    packed = {"body": gzip.compress(FEED), "content": "", "contentType": "application/rss+xml"}
+    expect(document.as_text(packed) is packed, "a gzipped download was read as text")
 
 
 async def t_raised(http, fx):
@@ -378,6 +428,7 @@ async def main():
         ("text and JSON over what the browser keeps", t_over),
         ("text in three encodings over what the browser keeps", t_encodings),
         ("text in the charset its Content-Type names", t_charsets),
+        ("feeds, JSON types and Markdown as their own text", t_text_types),
         ("what the browser's copy changes", t_differs),
         ("JSON over the default limit, with the limit raised", t_raised),
         ("compressed text and JSON over what the browser keeps", t_packed),

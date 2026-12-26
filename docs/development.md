@@ -6,15 +6,18 @@ To run the service, see the [README](../README.md).
 
 | Path | Contents |
 |---|---|
-| `service/` | `service.py` (the entry point), `worker_main.py` (the worker process), `entrypoint.sh` (the image's entrypoint), `Dockerfile`, `install.sh`, `requirements.txt` and `browser.lock` |
-| `service/rynocrawl/` | The service code, one module per job, and `trafilatura-LICENSE.txt`, the licence of what `boilerplate.py` takes from Trafilatura |
-| `tests/` | The service tests, `harness.py`, which they share, `run.sh`, which runs one in the image, and `image-check.sh`, which checks a built image as CI's image job does |
-| `mcp/` | The MCP client: `server.py` (the entry point), the `rynocrawl_mcp/` package it loads, its tests and its [README](../mcp/README.md) |
+| `service/` | `service.py` (the entry point), `worker_main.py` (the worker process), `entrypoint.sh` (the image's entrypoint), `Dockerfile`, `install.sh`, `requirements.in` and the `requirements.txt` made from it, and `browser.lock`. For the `-vnc` image, `novnc.lock` and `vnc-policies.json` |
+| `service/rynocrawl/` | The service code, one module per job, and `trafilatura-LICENSE.txt`, the licence for the parts of `boilerplate.py` taken from Trafilatura |
+| `tests/` | The service tests and `harness.py`, which they share. `run.sh` runs one test file in the image, `image-check.sh` checks a built image as CI's image job does, `parts.py` splits the test files between CI jobs, `doc_pages.py` holds the documentation pages `content_test.py` converts, and `bench.py` is the [bench](#bench) |
+| `setup_server.py` | The command that lets agents on this machine or another one use the service `compose.yaml` runs. `compose.agent.yaml` publishes the ports they need |
+| `mcp/` | The MCP client: `server.py` (the entry point in a checkout), `pyproject.toml` (which lets `uvx` install it), the `rynocrawl_mcp/` package, its tests and its [README](../mcp/README.md) |
 | `docs/` | Configuration, API and browser session guides, and this page |
 | `CHANGELOG.md` | Each release's notes, newest first |
+| `ci/` | The checks that the workflows run, one script for each step, `tools.env`, which pins the tools they download, and `relock.py`, which writes `service/requirements.txt` |
 | `.github/workflow-diffs/` | How the two copies of each workflow differ, and `check.py`, which checks it |
 
-The docstring in `service/rynocrawl/__init__.py` describes the whole service.
+The docstring in `service/rynocrawl/__init__.py` names the two ports and the
+constraints that span modules.
 
 ## Tests
 
@@ -58,28 +61,31 @@ PLATFORM=linux/arm64 IMAGE=rynocrawl-test:arm64 tests/run.sh . tests/api_test.py
 | File | Tests |
 |---|---|
 | `tests/api_test.py` | The `/v2` API, with a stub SearXNG |
-| `tests/clipboard_test.py` | A session's own clipboard: copy, cut and paste by the service, and the copies it refuses |
-| `tests/content_test.py` | Hidden text, text too faint or too small to read, a phrase split across lines, the scan of links and attributes, the service's own words in errors, the pick of the main content and the furniture dropped from it, and a slow PDF |
+| `tests/clipboard_test.py` | A session's own clipboard: how the service copies, cuts and pastes, and the copies it refuses |
+| `tests/content_test.py` | Hidden text, text too faint or too small to read, a phrase split across lines, the scan of links and attributes, the service's own wording in errors, how the main content is chosen and page furniture such as navigation is removed, open shadow roots, how code, tables, superscripts and addresses are written as Markdown, and a slow PDF |
 | `tests/engines_test.py` | The refusal of search engines' results pages, in the API and in sessions |
-| `tests/extract_test.py` | The `json` and `summary` formats against a fake model API: the settings, the body's rules, what each call sends, the page's block, the output's scan, failures, the trim, the budget and a `$ref` that fetches nothing |
-| `tests/fingerprint_test.py` | The browser's fingerprint agrees with itself |
+| `tests/extract_test.py` | The `json` and `summary` formats against a fake model API: the settings, the request body's validation, what each call sends, the delimited block that holds the page's text, the scan of the model's output, failures, the cut at `EXTRACT_MAX_CHARS`, the limits on model calls, and that a `$ref` fetches nothing |
+| `tests/fingerprint_test.py` | The browser's fingerprint is internally consistent |
 | `tests/gate_test.py` | The API's gate and its keys, `GET /`, `--health`, the entry point and the watchdog |
-| `tests/grace_test.py` | The Pacer's holds for a handoff, and the handoff's log lines |
-| `tests/guard_test.py` | The Guard's deny file, its resolver threads and its byte budget |
+| `tests/grace_test.py` | The rate limiter (the Pacer): how it reserves a site after a block, giving one session exclusive access for `HANDOFF_GRACE_S` or a handoff. Also the handoff's log lines |
+| `tests/guard_test.py` | The service's SOCKS5 proxy (the Guard), which checks every address: its deny file, its resolver threads and its byte budget |
 | `tests/handoff_test.py` | The handoff's settings and its view interface |
-| `tests/handoff_door_test.py` | A handoff's life, its port, its certificate and the session API's two handoff calls |
+| `tests/handoff_door_test.py` | A handoff from start to end, its port, its certificate and the session API's two handoff calls |
 | `tests/headers_test.py` | A scrape's `headers`: the three it takes, the 400 for any other, and where `Cookie` and `Accept-Language` go |
-| `tests/limits_test.py` | Settings at their edge values, a crawl's and a map's deadlines, a load that gets no page slot, and what a site writes, kept from the log and from an unattended caller |
+| `tests/input_test.py` | Where in its target an agent's click lands, and the timing of typed keys |
+| `tests/limits_test.py` | Settings at their edge values, a crawl's and a map's deadlines, a load that gets no page slot, and the checks on text a site wrote before it reaches the log or an unattended caller |
 | `tests/live_test.py` | The handoff's live view |
-| `tests/load_test.py` | The request's deadline, the conversion queue, a caller that disconnects, the size limits and file bounds, the Pacer and its refund, a browser that will not launch or close, the browser's relaunch, and the load path's log lines |
+| `tests/load_test.py` | The request's deadline, the conversion queue, a caller that disconnects, the size limits and file bounds, the Pacer and what it gives back for a load that never started, a browser that will not launch or close, the browser's relaunch, and the load path's log lines |
 | `tests/logs_test.py` | No log line carries a URL's user name or password |
 | `tests/map_test.py` | Map, crawl, the worker process and the public suffix list |
-| `tests/pdf_test.py` | A PDF over the 10 MB the browser's automation keeps, or compressed: read from the viewer with no second request, refused over `FILE_MAX_BYTES` unpacked, and behind the Guard |
+| `tests/pdf_test.py` | A PDF that is compressed, or over the 10 MB the browser's automation keeps: read from the viewer with no second request, refused when it is over `FILE_MAX_BYTES` unpacked, and still behind the Guard |
+| `tests/recovery_test.py` | Recovery after the browser or Playwright's driver is killed, the 410 that a session open in it answers, and the check and relaunch of a browser that loads nothing |
 | `tests/session_test.py` | Browser sessions |
 | `tests/session_many_test.py` | Several sessions per token, and what a session's replies may carry |
-| `tests/text_test.py` | A text or JSON response over the 10 MB the browser's automation keeps, or compressed: read from the browser's document with no second request, refused over `FILE_MAX_BYTES` unpacked, compressed XML measured by the browser's count, a 422 where the browser holds no exact copy, and the charset a response names |
+| `tests/setup_server_test.py` | `setup_server.py` and the MCP client's `connect` against the real service. `tests/bin/docker` and `compose_stand_in.py` stand in for Docker, which the image does not have |
+| `tests/text_test.py` | A text or JSON response that is compressed, or over the 10 MB the browser's automation keeps: read from the browser's document with no second request, and refused when it is over `FILE_MAX_BYTES` unpacked. Compressed XML, whose unpacked size the browser reports, a 422 where the browser holds no exact copy, the charset a response names, a byte order mark, and feeds and other text types that the browser downloads |
 | `tests/urls_test.py` | A URL whose host the browser and Python read differently, in the API and in sessions |
-| `tests/vnc_test.py` | The handoff's VNC view, its headed browser and the session's move into it and back. In the default image, the parts that need no X server |
+| `tests/vnc_test.py` | The handoff's VNC view, its headed browser and the session's move into it and back. In the default image, only the tests that need no X server run |
 | `tests/egress_test.py` | The entrypoint, its egress rules and the drop to uid 10001 |
 
 `tests/run.sh <checkout> <test file> [NAME=value ...]` runs one test file in
@@ -87,36 +93,37 @@ the image:
 
 - It mounts the checkout read-only at `/src` and runs the test file there, as
   `python -I /src/tests/<name>_test.py`.
-- The container has no network, the `NET_ADMIN` capability, and the four
-  fixture names on 127.0.0.1.
+- The container runs with `--network none` and `NET_ADMIN`. `site.test`,
+  `other.test`, `inside.test` and `denied.test`, the four fixture names,
+  resolve to 127.0.0.1.
 - It runs at most `MAX_RUNNING` `rc-test-*` containers at once, 3 by default,
   from any checkout, and waits for a free slot.
 - Each `NAME=value` is set in the test's environment. The exit status is the
   test's.
 
-| Variable | Effect |
-|---|---|
-| `ONLY=<text>` | Runs only the tests whose names contain the text |
-| `LOG=<level>` | Sets the service's log level, `WARNING` by default |
-| `IMAGE` | The image `run.sh` uses, `rynocrawl-test:base` by default |
-| `PLATFORM` | The platform each script runs the image as and builds it for: `linux/amd64` by default, or `linux/arm64` |
-| `MEMORY` | The memory `run.sh` gives the container, `2g` by default |
-| `MAX_RUNNING` | How many `rc-test-*` containers may run at once, 3 by default |
-| `EGRESS_IMAGE` | An image for `egress_test.py` to test. Unset, it builds one from the checkout |
-| `STEPS` | The steps `image-check.sh` runs: any of `proofs`, `tests`, `egress` and `scan`, all four by default |
+| Variable | Read by | Effect |
+|---|---|---|
+| `ONLY=<text>` | The test files | Runs only the tests whose names contain the text |
+| `LOG=<level>` | The test files `run.sh` runs | Sets the service's log level, `WARNING` by default |
+| `IMAGE` | `run.sh` | The image to use, `rynocrawl-test:base` by default |
+| `PLATFORM` | `run.sh`, `egress_test.py`, `image-check.sh` | The platform to run the image as, and to build it for: `linux/amd64` by default, or `linux/arm64` |
+| `MEMORY` | `run.sh` | The container's memory, `2g` by default |
+| `MAX_RUNNING` | `run.sh`, `egress_test.py`, `image-check.sh` | How many `rc-test-*` containers may run at once, 3 by default |
+| `EGRESS_IMAGE` | `egress_test.py` | The image to test. Unset, it builds one from the checkout |
+| `STEPS` | `image-check.sh` | The steps to run: any of `proofs`, `tests`, `egress`, `compose` and `scan`. All five by default, or all but `egress` and `compose` with `VNC=on` |
+| `VNC` | `image-check.sh` | `on` builds and checks the `-vnc` image. `off` by default |
 
-`ONLY` and `LOG` are passed to `run.sh` as arguments. `IMAGE`, `MEMORY`,
-`MAX_RUNNING` and `PLATFORM` are read from `run.sh`'s own environment.
-`egress_test.py` reads `ONLY`, `MAX_RUNNING`, `EGRESS_IMAGE` and `PLATFORM`
-from its environment. `image-check.sh` reads `STEPS`, `MAX_RUNNING` and
-`PLATFORM` from its own, and passes `PLATFORM` to `egress_test.py`. Given an
-image, it takes an unset `PLATFORM` from the image, and refuses a `PLATFORM`
-that does not match it.
+Pass `ONLY` and `LOG` to `run.sh` as arguments. Set every other variable in the
+script's own environment, and `ONLY` too for `egress_test.py`.
+`image-check.sh` passes `PLATFORM` on to `egress_test.py`. Given an image, it
+takes an unset `PLATFORM` from the image, and refuses a `PLATFORM` that does
+not match it.
 
-`run.sh` sets `SERVICE_FILE`, so the test runs the checkout's code. The image
-needs a rebuild only for a change to what it holds itself: `install.sh`,
-`requirements.txt`, `browser.lock`, the `Dockerfile`, `entrypoint.sh`, and the
-rules in `egress.py`, which the image's entrypoint loads.
+`run.sh` sets `SERVICE_FILE`, so the test runs the checkout's code. Rebuild the
+image only after a change to a file that the image uses from its own copy:
+`install.sh`, `requirements.txt`, `browser.lock`, the `Dockerfile`,
+`entrypoint.sh`, or `egress.py`, from which the entrypoint loads the rules. The
+`-vnc` image also uses its own copy of `novnc.lock` and `vnc-policies.json`.
 
 `egress_test.py` runs on the Docker host, because it starts containers. It
 builds an image from the checkout's `service/`, unless `EGRESS_IMAGE` names
@@ -125,22 +132,34 @@ has no way out.
 
 A new test file is named `tests/<name>_test.py` and imports
 `tests/harness.py`: `load_service(settings)`, `Fixture`, `Outcomes`, `expect`
-and `run(tests, app, fx)`. CI runs every `tests/*_test.py` but those its
-`NOT_IN_CI` names, so a new file needs no workflow change.
+and `run(tests, app, fx)`. CI runs every `tests/*_test.py` except those that
+`NOT_IN_CI` in `quality.yml` names, so a new file needs no workflow change.
 
 ## Bench
 
-`tests/bench.py` is a latency and soak bench. It is a manual script: its name does not end in `_test.py`, so CI does not run it. It loads no real site. It serves fixture pages on 127.0.0.1 and runs in the test image through `run.sh`, like a suite.
+`tests/bench.py` is a latency and soak bench, run by hand. Its name does not
+end in `_test.py`, so CI does not run it. It loads no real site: it serves
+fixture pages on 127.0.0.1 and runs in the test image through `run.sh`, as a
+test file does.
 
 It measures:
 
-- p50, p95 and p99 latency for a scrape as markdown and as HTML, a map from a sitemap, and a session's open, click, type and close.
-- Cold start, from loading the service to the first answered scrape, and a warm scrape.
-- The resident memory of the service and of the browser's processes, and their CPU, under `C` concurrent scrapes.
-- Recovery: the time until a scrape answers after the browser's processes are killed, and again after the driver is killed too.
-- With `MINUTES` set, a soak: scrapes at `RATE` a minute, memory sampled every 30 s, and the growth from the first tenth of the run to the last.
+- p50, p95 and p99 latency for a scrape as markdown and as HTML, a map from a
+  sitemap, and a session's open, click, type and close.
+- Cold start, from loading the service to the first answered scrape, and a warm
+  scrape.
+- The resident memory of the service and of the browser's processes, and their
+  CPU, under `C` concurrent scrapes.
+- Recovery: the time until a scrape answers after the browser's processes are
+  killed, and again after the driver is killed too.
+- With `MINUTES` set, a soak: scrapes at `RATE` a minute, memory sampled every
+  30 s, and the growth from the first tenth of the run to the last.
 
-The bench raises the Pacer's limits (`SITE_GAP_MIN_MS`, `SITE_GAP_MAX_MS`, `GLOBAL_PER_MINUTE`, `GLOBAL_PER_HOUR`), as the suites do, and says so in its output. Its figures leave out the pause the Pacer puts between loads. The service runs in the bench's own process, so the service's memory includes the bench's client and its fixture server.
+The bench relaxes the Pacer's limits (`SITE_GAP_MIN_MS`, `SITE_GAP_MAX_MS`,
+`GLOBAL_PER_MINUTE`, `GLOBAL_PER_HOUR`), as the test files do, and says so in
+its output. Its figures leave out the pause the Pacer puts between loads. The
+service runs in the bench's own process, so the service's memory includes the
+bench's client and its fixture server.
 
 ```bash
 # a default run: N=20 requests per endpoint, C=3 concurrent scrapes
@@ -158,9 +177,11 @@ IMAGE=rynocrawl-test:base tests/run.sh . tests/bench.py N=10 MINUTES=10 JSON=-
 | `RATE` | Soak scrapes a minute, 12 by default |
 | `JSON` | A path to write the raw numbers to, or `-` for a `BENCH JSON` line on stdout. The container is removed when the run ends, so a path helps only outside `run.sh` |
 
-Run outside `run.sh`, the script takes the same options as `--n`, `--c`, `--minutes`, `--rate` and `--json`.
+Run outside `run.sh`, the script takes the same options as `--n`, `--c`,
+`--minutes`, `--rate` and `--json`.
 
-The test image is amd64. On an arm64 Mac it runs under emulation, and its figures show that the bench works and nothing more. Real figures come from an amd64 host.
+The default test image is amd64. On an arm64 Mac it runs under emulation, and
+its figures show only that the bench works. Take real figures on an amd64 host.
 
 ## CI
 
@@ -175,27 +196,26 @@ Each forge runs its own copy of the workflows.
   change to one copy must be made to the other in the same commit. The gate's
   copies check enforces this. `image.yml` and `release.yml` run on GitHub
   alone and have no Forgejo copy.
-- No job needs the Docker socket but the two image jobs and the release's
+- No job needs the Docker socket except the two image jobs and the release's
   `build` and `push` jobs, all on GitHub.
-- Every job but the image and release jobs pins its image by digest. The gate
-  and the audit use `ghcr.io/astral-sh/uv:<version>-python3.13-trixie`, and
-  the `service-part`, `service`, `service-arm64` and `vnc` jobs use the
-  Dockerfile's base image.
+- Every job except the image and release jobs runs in a container pinned by
+  digest. The `changes` and `gate` jobs and the audit use
+  `ghcr.io/astral-sh/uv:<version>-python3.13-trixie`, and the `service-part`,
+  `service`, `service-arm64` and `vnc` jobs use the Dockerfile's base image.
 - On GitHub, every job's token can only read the repository, except two of
   `release.yml`'s. Its `push` job's token can write packages. Its `sign`
   job's can write packages and attestations, and request an OIDC token.
 - On GitHub, the `service-part`, `service-arm64` and `vnc` jobs pass their
-  token to `install.sh`, and the image jobs and the release's `build` job pass
+  token to `install.sh`. The image jobs and the release's `build` job pass
   theirs to `docker build` as a secret, which the Dockerfile mounts for
-  `install.sh`.
-  `camoufox fetch` calls GitHub's API, and shared runners often hit its
-  anonymous rate limit.
+  `install.sh`. `camoufox fetch` calls GitHub's API, and shared runners often
+  hit its anonymous rate limit.
 
 | Workflow | Runs |
 |---|---|
 | `quality.yml`, jobs `gate`, `service-part`, `service` and `vnc`, and `service-arm64` on GitHub | On every push to `main` and every pull request into it |
 | `audit.yml` | Mondays at 11:17 UTC, or on demand |
-| `image.yml`, jobs `image` and `image-vnc`, GitHub only | On pushes to `main` and pull requests into it that touch `service/`, `tests/`, `osv-scanner.toml` or `image.yml`, Mondays at 11:47 UTC, or on demand |
+| `image.yml`, jobs `image` and `image-vnc`, GitHub only | On pushes to `main` and pull requests into it that touch `service/`, `tests/`, `compose.yaml`, `compose.agent.yaml`, `ci/tools.env`, `osv-scanner.toml` or `image.yml`, Mondays at 11:47 UTC, or on demand |
 | `release.yml`, jobs `build`, `push` and `sign`, GitHub only | On each `v*` tag pushed |
 
 The `gate` job fails on any of the following:
@@ -205,66 +225,72 @@ The `gate` job fails on any of the following:
 - a Semgrep finding
 - a mypy error
 - a hadolint warning
+- a shellcheck finding
+- a version in `service/requirements.in` that `requirements.txt` does not hold
 - a known vulnerability that the change adds to `service/requirements.txt`
   or `uv.lock` (osv-scanner)
-- a `service-part` or `vnc` job, in either copy of `quality.yml`, whose image
-  does not match the Dockerfile's base
-- two copies of a workflow that differ other than as
-  `.github/workflow-diffs/<name>.diff` records
+- a `service-part` or `vnc` job, in either copy of `quality.yml`, whose
+  container image is not the Dockerfile's base image
+- a difference between the two copies of a workflow that
+  `.github/workflow-diffs/<name>.diff` does not record
 - a failing MCP test
 
-The test files run in four `service-part` jobs at once. The `service` job
-passes when all four pass, or when the change touches nothing they test, and
-it is the check `main` requires. A part fails on any of the following:
+The test files run in four `service-part` jobs at once. `main` requires the
+`service` job, which passes when all four parts pass, or when the change
+touches nothing they test. A part fails on any of the following:
 
 - `install.sh` fails on the base image
+- a name other than the four fixture names still resolves after the installs
 - the smoke check fails, in part 1
 - a test file of the part fails, other than one that `NOT_IN_CI` names
 - `entrypoint.sh --print-rules` fails or prints nothing, or `nft` reports an
   error in the rules it prints, in part 1
 
-On GitHub, the `service-arm64` job runs the parts' container, environment and
-steps, in the same four parts, on an arm64 runner, `ubuntu-24.04-arm`. The
-workflow names them once and the job takes them by YAML alias. A change that
-breaks the arm64 image fails there, on its pull request, before a release tag
-builds it. It is not one of the checks `main` requires.
+On GitHub, the `service-arm64` job runs the same four parts on an arm64 runner,
+`ubuntu-24.04-arm`. It reuses the `service-part` job's container, environment
+and steps through YAML aliases. A change that breaks the arm64 image fails
+there, on its pull request, before a release tag builds it. `main` does not
+require this check.
 
-Each part has 3 GB of memory, where `tests/run.sh` gives its container 2 GB.
-The install runs in the part's own container, and its file cache counts
+Each part has 3 GB of memory, where `tests/run.sh` gives its container 2 GB,
+because the install runs in the part's own container and its file cache counts
 against the limit.
 
 The `vnc` job has 3 GB too, since the VNC view starts a second browser.
 On Forgejo it runs after the `service` job, because a self-hosted runner's job
 slots share its memory. On GitHub each job has a runner of its own, and it
-runs beside the parts. It fails when `install.sh --vnc on` fails on the base
-image, or `vnc_test.py` fails in that install.
+runs at the same time as the parts. It fails when `install.sh`, or
+`install.sh --vnc on` after it, fails on the base image, when another name
+still resolves after the installs, or when `vnc_test.py` fails.
 
 The audit fails on any known vulnerability in `service/requirements.txt` or
-`uv.lock` on `main`.
+`uv.lock` on `main` that `osv-scanner.toml` does not accept.
 
 The image job fails on any of the following:
 
 - the image does not build
-- under host networking, the entrypoint gets past its network step
+- under host networking, the entrypoint continues past its network step
 - the command the entrypoint starts runs as a user other than 10001, or holds
   a capability
-- the egress rules do not load, or `egress.require()` does not pass
+- the egress rules do not load, or `egress.require()`, the service's own check
+  of them, does not pass
 - a test file fails, `egress_test.py` included
 - osv-scanner finds a known vulnerability with a fix in the image's Debian or
   Python packages
 
-The `image-vnc` job builds the `-vnc` image beside it and checks it with
-`VNC=on tests/image-check.sh`: the same proofs and scan, and `vnc_test.py`
-alone in place of the test files.
+The `image-vnc` job builds the `-vnc` image and checks it with
+`VNC=on tests/image-check.sh`. It runs the same proofs and scan, and
+`vnc_test.py` as its only test file.
 
 ### The workflow copies
 
 `.github/workflow-diffs/<name>.diff` records the lines in which the two copies
 of a workflow differ: the runner label, the token's permissions and git
 username, git's `safe.directory`, the service parts' source download, the
-token `install.sh` gets on GitHub, and GitHub's `service-arm64` job. After a
-deliberate change to one copy, record it and commit the `.diff` files with
-the change:
+token `install.sh` gets on GitHub, which copy's change runs every check,
+GitHub's `service-arm64` job, and the job the `vnc` job waits for. After a
+deliberate change to one copy, record it and commit the `.diff` files with the
+change:
 
 ```bash
 python3 .github/workflow-diffs/check.py --write
@@ -285,21 +311,28 @@ and is listed in the gate's report.
 
 | Check | Runs when the change touches |
 |---|---|
-| gitleaks, the image check, the copies check | Always |
+| gitleaks, the check of the jobs' base images, the copies check, the lock check | Always |
 | ruff lint | Python files, `pyproject.toml` or `uv.lock` |
-| Semgrep | The same, or `service/Dockerfile` |
-| mypy | The same, or `service/requirements.txt` |
-| ruff format | The same, or any Markdown file |
+| Semgrep | Python files, `pyproject.toml`, `uv.lock`, `service/Dockerfile` or `.hadolint.yaml` |
+| mypy | Python files, `pyproject.toml`, `uv.lock` or `service/requirements.txt` |
+| ruff format | Python files, `pyproject.toml`, `uv.lock` or any Markdown file |
 | hadolint | `service/Dockerfile` or `.hadolint.yaml` |
-| The MCP tests | `mcp/` |
+| shellcheck | Shell scripts, `pyproject.toml` or `uv.lock` |
+| The MCP tests | `mcp/`, `service/`, `compose.yaml` or any Markdown file |
 | osv-scanner | `service/requirements.txt` or `uv.lock` |
-| The `service-part`, `service` and `service-arm64` jobs, and the `vnc` job, after `service` on Forgejo | `service/` or `tests/` |
+| The `service-part`, `service` and `service-arm64` jobs, and the `vnc` job, after `service` on Forgejo | `service/`, `tests/`, `mcp/`, `setup_server.py`, `compose.yaml` or `compose.agent.yaml` |
 
-A change to the host's own copy of `quality.yml` runs every check there, as
-does a failure in `changes`. A change to the other host's copy runs only what
-its other files call for, and the gate's copies check holds the two together.
+A change to `ci/`, or to a forge's own copy of `quality.yml`, runs every check
+but osv-scanner on that forge, as does a failure in `changes`. osv-scanner always needs
+a changed lock file. A change to the other forge's copy starts no extra checks,
+and the gate's copies check covers it.
 
 ### How the checks run
+
+Each step runs one script from `ci/`, whose comments say how the check works and
+what it guards against. `ci/lib.sh` says how a check leaves its result, and
+`ci/verdict.sh` turns the results into the job's report. The checkout steps are
+in the workflows, because the scripts come with the checkout.
 
 - ruff, ruff format, Semgrep and mypy check the whole tree. Each tool receives
   the tracked files by name after `--`, so an exclude in a config cannot drop
@@ -308,22 +341,26 @@ its other files call for, and the gate's copies check holds the two together.
   cannot drop one either.
 - gitleaks and osv-scanner check only what the change adds, compared with the
   commit before the push or with the pull request's merge base.
-- osv-scanner reads `osv-scanner.toml` from that base commit. An advisory
-  accepted there counts from the next change on. A new pin with an advisory
-  to accept therefore takes two pull requests: the acceptance first, with
-  its reason and `effectiveUntil`, then the pin.
-- The gate scans copies of the lock files in a directory of their own, so an
+- osv-scanner reads `osv-scanner.toml` from that base commit, so an advisory
+  that a change accepts there is accepted only from the next change on. A new
+  pin with an advisory to accept therefore takes two pull requests: the
+  acceptance first, with its reason and `effectiveUntil`, then the pin.
+- The gate scans copies of the lock files in a separate directory, so an
   `osv-scanner.toml` that a change adds beside a lock file is never read.
 - Inline suppressions are disabled: ruff runs with `--ignore-noqa`, Semgrep
   with `--disable-nosem` and hadolint with `--disable-ignore-pragma`. To
   accept a ruff finding, add a per-file ignore to `pyproject.toml` with the
-  reason. To turn off a Semgrep rule, name it in `quality.yml` with the
+  reason. To turn off a Semgrep rule, name it in `ci/static.sh` with the
   reason. To accept a hadolint finding, add it to `.hadolint.yaml` with the
-  reason.
-- The report names each file the change edits that a check reads its
-  settings from: the files in the table below, `uv.lock`, `uv.toml`,
-  `.python-version`, any `ruff.toml`, and the workflows. The list changes no
-  result. It shows a reviewer where a change could turn a check off.
+  reason. shellcheck has no such option: a script accepts a finding with a
+  `shellcheck disable` comment that says why.
+- The report names each file the change edits that a check reads its settings
+  from: `pyproject.toml`, `ruff.toml` and `.ruff.toml` in any directory,
+  `mypy.ini`, `.mypy.ini`, `setup.cfg`, `.hadolint.yaml`, `.hadolint.yml`,
+  `osv-scanner.toml`, `.gitleaks.toml`, `.gitleaksignore`, `uv.lock`,
+  `uv.toml`, `.python-version`, and everything under `ci/`, `.github/` and
+  `.forgejo/`. The list changes no result. It shows a reviewer where a change
+  could turn a check off.
 - mypy checks against the service's real dependencies. The gate installs
   `service/requirements.txt` into its own venv and runs
   `uv run mypy --python-executable <venv python>`. Those wheels are for Linux
@@ -333,11 +370,9 @@ its other files call for, and the gate's copies check holds the two together.
   download or an unreadable config. The report lists these failures
   separately from findings.
 
-Run `uv run ruff format` before committing.
-
 `uv.lock` pins the Python tools, which `uv sync --group dev` installs.
 gitleaks, hadolint, osv-scanner and the Semgrep rules are downloaded by version
-and verified by sha256.
+and verified by sha256. `ci/tools.env` pins all four.
 
 | File | Settings for |
 |---|---|
@@ -347,55 +382,60 @@ and verified by sha256.
 
 ### The service job
 
-Jobs have no Docker socket, so the `service` job cannot build the image. It
-reproduces the image's runtime in three steps:
+The `service-part` jobs run the tests, and the `service` job reports their
+combined result. Jobs have no Docker socket, so a part cannot build the image.
+It reproduces the image's runtime in three steps:
 
 1. Start from the Dockerfile's base image, at the same digest.
 2. Install with `service/install.sh`, as the Dockerfile does.
 3. Run the tests as the `camoufox` user, with `SERVICE_FILE` pointing at the
    checkout.
 
-The job runs the service without the image's entrypoint, and it has no
+The part runs the service without the image's entrypoint, and it has no
 `NET_ADMIN` to load the egress rules. It sets `EGRESS_RULES=off`, so the
 service starts without them.
 
-A job also cannot disable its own network. Once the installs finish, the job
+A job also cannot disable its own network. Once the installs finish, the part
 isolates itself:
 
 1. `/etc/hosts` maps the four fixture names to 127.0.0.1.
 2. `/etc/resolv.conf` points at 127.0.0.1, where no DNS server listens.
 3. The job confirms that no other name resolves.
 
-Every page load goes through the service's guard, and the tests fail if a load
-reaches an address that the real guard would allow. This keeps every test off
-real sites.
+Every page load goes through the Guard. The harness lets the Guard connect to
+the fixture server on 127.0.0.1 alone. Any public address the service asks for
+is refused, and the test run fails. Neither this nor the missing DNS covers a
+connection made outside the Guard to a literal public address. The tests make
+none.
 
-The Egress rules step runs `service/entrypoint.sh --print-rules` as
+In part 1, the Egress rules step runs `service/entrypoint.sh --print-rules` as
 `camoufox`, once with `SESSION_DENY_ADDRS` empty and once with an IPv4 and an
 IPv6 entry. It checks each output with `nft -c -f`. Without `NET_ADMIN`, `nft`
-parses the rules and then stops at cache initialization. So the step catches
-syntax errors, and passes a value only the kernel would refuse, such as a /33
-prefix. `tests/egress_test.py` loads the rules for real, and `NOT_IN_CI` names
-it, since a job has neither `NET_ADMIN` nor Docker. The job's report lists the
-files it skipped.
+parses the rules and then stops at cache initialization. The step therefore
+catches syntax errors, and misses a value that only the kernel refuses, such
+as a /33 prefix. `tests/egress_test.py` loads the rules into a kernel.
+`NOT_IN_CI` names it, since a job has neither `NET_ADMIN` nor Docker. The
+job's report lists the files it skipped.
 
-`tests/parts.py` splits the test files into the four parts by their time,
-longest first, each to the part with the least time so far, so the parts end
-close together. A file it has no time for counts as the median, and part 1
-also counts the smoke check and the rules. Each part takes about 9 minutes,
-and its limit is 45. The smoke check and each test file get 10 minutes. A
-file that runs out reads as one that did not run to the end, and the rest
-still run. A file can land in any part, so it must pass beside any other
-part's files on the same runner.
+`tests/parts.py` splits the test files into the four parts by their recorded
+time in CI. It takes the longest file first and gives each to the part with the
+least time so far, so the parts end close together. A file with no recorded
+time counts as the median, and part 1 also counts the smoke check and the
+rules. Each part takes about 9 minutes, and its limit is 45. The smoke check
+and each test file get 10 minutes. A file that runs out of time is reported as
+one that did not run to the end, and the remaining files still run. A file can
+move to any part, and parts can share a runner, so each file must pass in any
+part and beside any other part's files.
 
-The suites run without a person's pace. The harness sets `base.PACE_SCALE`
-to 0, which takes out a session's pause after an action and between its keys,
-and puts a stand-in for the scrape's visitor. `load_test.py` and
-`input_test.py` each run the real pace once and time it.
+The tests leave out the delays that imitate a person. The harness sets
+`base.PACE_SCALE` to 0, which removes a session's pauses after an action and
+between keys. It also replaces the pointer moves, scrolls and waits that a
+scrape makes on a page (`loading.act_human`) with a function that does nothing.
+`load_test.py` and `input_test.py` each run the real delays once and time them.
 
 ### The image job
 
-The `service` job runs the tests on the image's base, without the image's
+The `service-part` jobs run the tests on the image's base, without the image's
 entrypoint or its egress rules. The image job builds the image and runs it as
 it is meant to run. Its steps are `tests/image-check.sh`, which runs the same
 way on any Docker host:
@@ -412,18 +452,21 @@ way on any Docker host:
    mounts the service writes to, on a network created with `--internal`. The
    tests run the image's own code and the checkout's test files.
 4. Run `tests/egress_test.py` against the image.
-5. Scan the image with osv-scanner, the gate's version and sha256, in a
-   container of the image itself with `python3` as its entrypoint. It fails on
-   any known vulnerability in the image's Debian or Python packages whose
-   advisory names a fixed version. Advisories that `osv-scanner.toml` accepts,
-   and those Debian rates unimportant, are left out. The scanner is
-   osv-scanner's build for the image's architecture, checked against that
-   build's sha256. `image-check.sh` pins both, and the arm64 one moves with
-   the gate's version.
+5. Start the image with `compose.yaml` and wait for its health check. Then have
+   Docker Compose read `compose.agent.yaml` with it, and compare the ports it
+   would publish with the ones `setup_server.py` relies on. The agent's ports
+   are not opened, because the machine may already run rynocrawl on them.
+6. Scan the image with osv-scanner. The scanner runs in a container of the
+   image itself, with `python3` as its entrypoint. The step fails on any known
+   vulnerability in the image's Debian or Python packages whose advisory names
+   a fixed version. Advisories that `osv-scanner.toml` accepts, and those
+   Debian rates unimportant, are left out. The scanner is osv-scanner's build
+   for the image's architecture, at the version and sha256 in `ci/tools.env`.
 
-The proof of host networking runs first without `NET_ADMIN`. An image whose
-entrypoint had lost the check would then fail to load its rules, and never put
-their drop policy on the host's own network.
+The host networking proof runs first without `NET_ADMIN`. If the entrypoint
+ever lost its check, that run would fail to load the rules, so their drop
+policy would never reach the host's own network. The run with `NET_ADMIN`
+follows only when the first one stopped at the check.
 
 The job runs on the GitHub-hosted runner's own Docker, with no job container,
 since it builds an image and starts containers with capabilities. A pull
@@ -441,7 +484,8 @@ Forgejo is built where it runs, and the deployment runs the same test files
 under the entrypoint before it goes live.
 
 The weekly run finds an advisory published against an image that has not
-changed. The scan reads the change's own `osv-scanner.toml`.
+changed. Unlike the gate, the image job's scan reads `osv-scanner.toml` as the
+change leaves it.
 
 `tests/image-check.sh --scan-only <image>` runs the scan alone against an image
 that exists, with the same pin and sha256 check, so a deployment can scan the
@@ -470,8 +514,8 @@ limit is 60 minutes. A test file gets 10, as in the `service-part` jobs.
 
 `release.yml` publishes a release's image to
 `ghcr.io/packetpalantir/rynocrawl` when a `v*` tag is pushed, for amd64 and
-arm64. The version tag names a multi-arch image index, and Docker pulls the
-image for its own platform. The images are the default one. The `-vnc`
+arm64. The version tag points to a multi-arch image index, and Docker pulls the
+image for its own platform. Both images are the default variant. The `-vnc`
 variant is not published. The three jobs run in turn, each only once the jobs
 before it have passed, so a tag that fails a check on either architecture
 publishes nothing.
@@ -479,48 +523,52 @@ publishes nothing.
 1. `build` runs once for each architecture, each on a GitHub-hosted runner
    of that architecture: amd64 on `ubuntu-24.04` and arm64 on
    `ubuntu-24.04-arm`. Nothing runs under emulation, and the job fails if the
-   runner's Docker is another architecture. Each checks the tag. It must be
-   `v<major>.<minor>.<patch>`, on `main`, at a commit whose
-   `service/rynocrawl/__init__.py` sets that version. These checks run from
-   the tag's own copy of `release.yml`. A tag on a commit whose copy drops
-   them is published all the same. The boundary is who may create a `v*`
-   tag. The tag rulesets under
-   [GitHub repository settings](#github-repository-settings) set that. The
-   job builds its image from `service/` with buildx, named locally
-   `ghcr.io/packetpalantir/rynocrawl:<version>-<arch>`, and runs
-   `PLATFORM=linux/<arch> tests/image-check.sh` against it: the image job's
-   proofs, test files, egress test and scan. It writes the image's SBOM,
-   SPDX JSON by Syft, and saves the image, its config digest and the SBOM as
-   workflow artifacts for 7 days. The config digest names the image's content
-   the same way in either of Docker's image stores and in the registry, and
-   the save is checked against the image the build made.
-2. `push` loads both saved images and reads what the version tag names.
-   The push goes ahead when the tag does not exist yet, or names one image
-   as a push job that stopped part way leaves it. It goes ahead over an
-   index of two images, a finished release's, only when they have the
-   config digests of the images tested. Anything else, an error from the
-   registry included, fails the job before its first push. It then pushes
-   each image in turn under the version tag. A push to GHCR can end
-   part way with `unknown blob`, so a failed push is tried again on the same
-   runner, five times in all. The tag is read again before each try. The job
-   then reads back the image's
-   manifest for its platform, and checks that the manifest's config digest
-   is the tested image's. It then points the version tag at an image index
-   of the two manifests with `docker buildx imagetools create`, and checks
-   that the index holds those two and nothing else, each for its platform.
-   Until then the tag names one image, for the minutes the job takes. From
-   here on the workflow names the index and each image by digest.
-3. `sign` signs the index with cosign, keyless, with `--recursive`, so each
-   image in it is signed too. It then runs the README's `cosign verify` on
-   the tag, the index and each image, before any attestation exists.
-   `cosign verify` passes on any Sigstore bundle attached to a digest, an
-   attestation among them. At this point only the signatures can pass it.
-   It writes the index's reference, digest included, and each image's
-   digest to the run's summary. The job then attests SLSA build provenance
-   to the index and to each image, and each image's SBOM to that image.
-   Each is signed through the job's OIDC token on Sigstore's public instance
-   and pushed to the registry beside the images. GitHub's attestations API
-   keeps the five attestations too.
+   runner's Docker is another architecture.
+   - It checks the tag, which must be `v<major>.<minor>.<patch>`, on `main`, at
+     a commit whose `service/rynocrawl/__init__.py` sets that version. A tag
+     can bypass these checks, as
+     [GitHub repository settings](#github-repository-settings) explains.
+   - It builds the image from `service/` with buildx, named locally
+     `ghcr.io/packetpalantir/rynocrawl:<version>-<arch>`, and runs
+     `PLATFORM=linux/<arch> tests/image-check.sh` against it: the image job's
+     proofs, test files, egress test and scan.
+   - It writes the image's SBOM, SPDX JSON by Syft, and saves the image, its
+     config digest and the SBOM as workflow artifacts for 7 days. The config
+     digest names the image's content the same way in either of Docker's image
+     stores and in the registry. The job checks the saved file against the
+     image it built.
+2. `push` loads both saved images and pushes each in turn under the version
+   tag.
+   - Before each push it reads what the version tag points to. It goes ahead
+     when the tag does not exist yet, or points to one image, which a push job
+     that stopped part way leaves. When the tag points to a finished release's
+     index of two images, it goes ahead only if they have the config digests of
+     the images tested. Anything else, an error from the registry included,
+     fails the job before that push.
+   - A push to GHCR can end part way with `unknown blob`. The job tries a
+     failed push again on the same runner, up to five times in all for each
+     image.
+   - After each push it reads back the image's manifest for its platform, and
+     checks that the manifest's config digest is the tested image's.
+   - It then points the version tag at an image index of the two manifests
+     with `docker buildx imagetools create`, and checks that the index holds
+     those two and nothing else, each for its platform. Until then the tag
+     points to one image, for the minutes the job takes. From here on the
+     workflow refers to the index and each image by digest.
+3. `sign` signs the images and attests to how they were built.
+   - It signs the index with cosign, keyless, with `--recursive`, so each image
+     in it is signed too.
+   - It runs the README's `cosign verify` on the tag, the index and each image
+     before it attests anything. `cosign verify` passes on any Sigstore bundle
+     attached to a digest, attestations included, so on a first run only the
+     signatures can pass it. A re-run of the job also finds the attestations
+     an earlier attempt pushed.
+   - It writes the index's reference, digest included, and each image's digest
+     to the run's summary.
+   - It attests SLSA build provenance to the index and to each image, and each
+     image's SBOM to that image. Each of the five attestations is signed
+     through the job's OIDC token on Sigstore's public instance and pushed to
+     the registry beside the images. GitHub's attestations API keeps them too.
 
 | Job | Token permissions | Runs the repository's code |
 |---|---|---|
@@ -530,16 +578,20 @@ publishes nothing.
 
 The workflow grants nothing itself, so each job has only the permissions it
 names. The `build` job hands its token to `docker build` as the image job
-does. It scrubs every token from `tests/image-check.sh` and from Syft.
+does. It removes every token from the environment of `tests/image-check.sh`
+and of Syft.
 
-| Action | Release | Commit | Job | Does |
-|---|---|---|---|---|
-| `actions/upload-artifact` | v7.0.2 | `cf430e030ddbb5b0abf93d22962f4752f3646cd9` | `build` | Saves each image, its config digest and its SBOM to the run |
-| `actions/download-artifact` | v8.0.2 | `9000827ccba6bdab643e8b6fd33ac0654aef8333` | `push`, `sign` | Fetches them, checking each digest |
-| `sigstore/cosign-installer` | v4.1.4 | `881c63bd87e38389154debd8331404ce7ca8a3ab` | `sign` | Installs cosign 3.1.5 |
-| `actions/attest` | v4.2.2 | `1e69f48acb82d1966a394da916b4c1698aa569d6` | `sign` | Signs and stores the five attestations |
+`release.yml` pins each action it uses to a commit, with its release in a
+comment:
 
-- The `build` job runs Syft 1.57.2 in a step of its own. It downloads
+| Action | Job | Does |
+|---|---|---|
+| `actions/upload-artifact` | `build` | Saves each image, its config digest and its SBOM to the run |
+| `actions/download-artifact` | `push`, `sign` | Fetches them, checking each digest |
+| `sigstore/cosign-installer` | `sign` | Installs cosign |
+| `actions/attest` | `sign` | Signs and stores the five attestations |
+
+- The `build` job runs Syft in a step of its own. It downloads
   Syft's release archive for the runner's architecture and checks it
   against that architecture's sha256, written in `release.yml`. It unpacks
   the `syft` binary alone. Syft's version and the two sha256 move together,
@@ -555,11 +607,14 @@ does. It scrubs every token from `tests/image-check.sh` and from Syft.
 A failure after the push leaves the images in the registry without their
 signatures or attestations. A failure inside the push job can leave the
 version tag on one image alone. In either case, use "Re-run failed jobs" on
-the run's page, within 7 days, while the saved images and SBOMs last. Never
-re-run all jobs on a run that passed. That builds both images again, with that day's Debian packages. The
-push job then fails on the finished release's tag. A re-run uses the
-workflow file at the tag, and a `v*` tag cannot be moved, so a fix to the
-workflow itself ships with a new version.
+the run's page, within 7 days, while the saved images and SBOMs last.
+
+Never re-run all jobs on a run that passed. That builds both images again,
+with that day's Debian packages, and the push job then fails on the finished
+release's tag.
+
+A re-run uses the workflow file at the tag, and a `v*` tag cannot be moved, so
+a fix to the workflow itself ships with a new version.
 
 ## GitHub repository settings
 
@@ -584,11 +639,12 @@ The Actions, token and outside-contributor settings prevent a pull request
 from turning the CI against the repository.
 
 The release's checks that a tag is on `main` and sets its version run from
-the tag's own copy of `release.yml`. A tag on another commit can drop them.
-Who may create a `v*` tag is therefore the boundary. The two tag rulesets set
-it. Only a repository admin can create one. No one can move or delete
-one. Creation has a ruleset of its own, on `refs/tags/v*`, because a bypass
-applies to every rule in its ruleset. `release tags` allows no bypass.
+the tag's own copy of `release.yml`, so a tag on a commit whose copy drops them
+is published all the same. The control on what is published is therefore who
+may create a `v*` tag, which the two tag rulesets set. Only a repository admin
+can create one, and no one can move or delete one. Creation has a ruleset of
+its own, on `refs/tags/v*`, because a bypass applies to every rule in its
+ruleset, and `release tags` allows no bypass.
 
 Actions allowed is "Allow PacketPalantir, and select non-PacketPalantir,
 actions and reusable workflows", with "Allow actions created by GitHub" and
@@ -603,7 +659,8 @@ The pinning setting makes each of them name a full commit. The release's
 which the read-only default token allows.
 
 The image job is not a required check. It runs only for a change to its
-paths, and a required check that never reports holds a pull request open.
+paths, and a required check that never reports blocks a pull request from
+merging.
 
 Some of GitHub's own checks are off because the gate already covers them:
 
@@ -615,27 +672,33 @@ Some of GitHub's own checks are off because the gate already covers them:
 
 ## Dependency updates
 
-Renovate opens pull requests, which CI checks like any other. `renovate.json`
-limits Renovate to:
+Renovate opens pull requests, which CI checks like any other. They are limited
+to:
 
 - digest updates of the `python:3.13-slim-bookworm` base image, in the
-  Dockerfile and the `service` job
-- digest updates of the uv image used by the gate and the audit
+  Dockerfile and in the `quality.yml` jobs that run on it
+- digest updates of the uv image used by the `changes` and `gate` jobs and the
+  audit
 - updates of the actions `release.yml` uses, each pinned to a commit with its
   release in a comment
-- the weekly `uv.lock` refresh of the CI tools
+- the weekly `uv.lock` refresh of the CI tools, which the Renovate instance's
+  own configuration turns on. `renovate.json` does not
+- new versions of the CI tools past the ceilings in `pyproject.toml`
 - new Camoufox browser builds, in `service/browser.lock`
+- new versions of the packages in `service/requirements.in`, except camoufox, in
+  one weekly pull request. orjson has its own, at any time, because
+  `osv-scanner.toml` accepts advisories that a new release may fix
 
 Renovate rebases a pull request only when it conflicts with `main`. One that
 is merely behind `main` merges as it is, since `main` does not require a pull
 request to be up to date, and `main`'s own run checks the merge. Rebasing on
-every move of `main` ran the service job on each open Renovate pull request
-after every merge.
+every move of `main` would run the service job on each open Renovate pull
+request after every merge.
 
 A browser build pull request names the build in its title. It moves
 `version` and `build` in `browser.lock` and leaves both sha256 lines. It fails
 `install.sh`'s check by design, since the camoufox package still installs the
-build it pins. That red pull request is the signal that a new build is out.
+build it pins. The failed check is the signal that a new build is out.
 Renovate reads the releases of `daijro/camoucat`, where `camoufox fetch`
 downloads the browser. The package's `browser-pin.json` names
 `daijro/camoufox`, which GitHub redirects there. Renovate proposes every new
@@ -653,56 +716,37 @@ each release with `--no-cache`, as in `docker build --no-cache` or
 `docker compose build --no-cache`. The image job's scan finds a fix released
 after an image was built.
 
-uv itself is bumped by hand in both workflows. The image's uv must be at least
-as new as the uv that last wrote `uv.lock`, or `uv sync --locked` may refuse
-the lock file.
+Update uv itself by hand, in both copies of `quality.yml` and `audit.yml`. The
+image's uv must be at least as new as the uv that last wrote `uv.lock`, or
+`uv sync --locked` may refuse the lock file.
 
-`requirements.txt` is also re-locked by hand. Renovate's `pip_requirements`
-manager cannot read the one-line `--hash` form, and its hash rewrite would list
-wheels for every platform. Updates to new CPython minor versions are disabled
-for the same reason, because the lock holds cp313 wheels.
+The pull request for `service/requirements.in` fails the gate's lock check by
+design, because Renovate cannot write `requirements.txt`. To take it, re-lock on
+its branch as the next section describes. camoufox has no pull request of its
+own there: it moves with [the browser build](#the-browser-build). Updates to new
+CPython minor versions are disabled, because the lock holds cp313 wheels.
 
 ## Re-locking requirements.txt
 
-Each package is pinned to one version, and by sha256 to the wheels pip
-installs on Python 3.13 slim-bookworm: the amd64 wheel and the arm64 wheel. A
-pure-Python wheel installs on both and has one hash. To re-lock:
+`service/requirements.in` names the packages the service imports, and orjson,
+each at one version. `requirements.txt` holds those and everything they need, each pinned
+by sha256 to the amd64 wheel and the arm64 wheel that pip installs on the
+Dockerfile's base image. After a change to `requirements.in`, write it again:
 
-1. Resolve the service's direct requirements with `uv pip compile` for
-   Python 3.13 on manylinux x86_64: `camoufox==<version>`, `aiohttp`, `idna`,
-   `pypdf`, `cryptography`, `beautifulsoup4`, `markdownify`, `soupsieve` and
-   `jsonschema`. `urls.py` imports `idna`, which aiohttp also brings in.
-   pypdf reads an AES-encrypted PDF with `cryptography`. To add a package and
-   move nothing else, pass the current pins as constraints with `-c`. Write
-   the result as `name==version` lines, without hashes, to `versions.txt`.
-2. Download those versions inside the Dockerfile's base image, by its digest,
-   once for each architecture. Run there, `pip download --only-binary=:all:
-   --no-deps` picks the wheel pip installs:
+```bash
+python3 ci/relock.py
+```
 
-   ```bash
-   base="$(sed -n 's/^FROM //p' service/Dockerfile)"
-   for arch in amd64 arm64; do
-     mkdir -p "wheels-$arch"
-     docker run --rm --platform "linux/$arch" -v "$PWD/versions.txt:/versions.txt:ro" \
-       -v "$PWD/wheels-$arch:/wheels" "$base" \
-       pip download --only-binary=:all: --no-deps -q -d /wheels -r /versions.txt
-   done
-   ```
-
-   Docker runs the other architecture's container under emulation. OrbStack
-   and Docker Desktop provide it. A Linux host needs QEMU's binfmt handlers.
-3. Hash the wheels in each directory. `pip download` fails on a version with
-   no wheel for its architecture. Hold that package at a version with wheels
-   for both, by a constraint in step 1.
-4. Write each line as
-   `name==version --hash=sha256:<amd64 wheel> --hash=sha256:<arm64 wheel>`.
-   When both runs picked the same file, the line has its one hash.
+It keeps the version of every package that `requirements.in` does not name.
+`--upgrade` moves those too, and `--upgrade <name>` moves one. It needs uv and
+Docker, which runs the other architecture's container under emulation. OrbStack
+and Docker Desktop provide that. A Linux host needs QEMU's binfmt handlers.
 
 Run the session tests after any Camoufox or Playwright upgrade. They depend on
 the undocumented `aria-ref=` selector and on `aria_snapshot(mode="ai")`.
-Run `tests/load_test.py` too. Killing a stuck browser and watching a download
-grow read private attributes of Playwright, and its stuck-browser and file
-tests fail if one has moved.
+Playwright's private attributes, which an upgrade can move without notice, are
+used in `service/rynocrawl/playwright_private.py` alone. The image build's smoke
+check fails, and names the function, when one of them is gone.
 
 ## The browser build
 
@@ -729,11 +773,10 @@ fails the install. The failure names both builds. A missing `browser.lock`, a
 lock without one of the four keys, or a machine other than x86_64 or aarch64
 fails it too.
 
-To move to a new build, usually with a camoufox upgrade in
-`requirements.txt`:
+To move to a new build, usually with a camoufox upgrade:
 
-1. Move camoufox in `requirements.txt` to the release that pins the build,
-   as [Re-locking requirements.txt](#re-locking-requirementstxt) describes.
+1. Move camoufox in `requirements.in` to the release that pins the build, and
+   [re-lock](#re-locking-requirementstxt).
    Its `browser-pin.json` names the build.
 2. Build the image twice, with `--platform linux/amd64` and with
    `--platform linux/arm64`. Each build's `install.sh` fails and names the
@@ -749,35 +792,40 @@ The service's log names the running build when the browser launches:
 digits of the recorded sha256.
 
 `tests/session_many_test.py` also prints whether Playwright's
-`route_web_socket` takes effect under the browser. If a new build makes it
-work, the test prints a line that says so.
+`route_web_socket` works in the browser. Camoufox never calls its handler, so
+the service cannot block the WebSocket frames of a page in a `browse` session
+(see [SECURITY.md](../SECURITY.md)). If a new build makes it work, the test
+prints a line that says so.
 
 ## Releases
 
 Versions follow semantic versioning within 0.x. A release that adds a large
 feature, or breaks what a caller relies on, raises the minor version. Any other
-release raises the patch version. It can hold fixes, settings that are off by
-default, and small changes to what a caller sees, each named in the changelog.
+release raises the patch version. A patch release can hold fixes, settings that
+are off by default, and small changes to what a caller sees, each named in the
+changelog.
 
-The version is set in two files:
+The version is set in three files:
 
 | File | Name | Reported |
 |---|---|---|
 | `service/rynocrawl/__init__.py` | `__version__` | On `GET /` and in the service's start line |
 | `mcp/rynocrawl_mcp/settings.py` | `VERSION` | To the client's MCP host, in `serverInfo` |
+| `mcp/pyproject.toml` | `version` | To `uvx`, which installs the client from a tag |
 
 The client is often copied on its own onto other hosts, so it carries the
-number itself. Its tests fail when the two files differ, and when the newest
-heading in `CHANGELOG.md` names another version. The version in
+number itself. Its tests fail when the three files differ, and when the newest
+heading in `CHANGELOG.md`, `compose.yaml`, the README or
+`docs/configuration.md` names another version. The version in
 `pyproject.toml` is `0` and never changes, so a release leaves `uv.lock` alone.
 
 To cut a release:
 
-1. Open a pull request that sets the new version in both files and adds the
+1. Open a pull request that sets the new version in the three files and adds the
    release's notes to the top of `CHANGELOG.md`, under `## <version> - <date>`.
    The date is the day the pull request merges. It also moves the version in
-   the README's quick start and in the Compose example in
-   `docs/configuration.md`.
+   `compose.yaml`, in the README's commands and in the `docker run` command
+   in `docs/configuration.md`.
 2. Merge it once CI passes.
 3. Tag the merge commit, signed, and push the tag:
 
@@ -838,6 +886,7 @@ gh attestation verify oci://ghcr.io/packetpalantir/rynocrawl@sha256:<image diges
 Check an SBOM on an image's digest. Each SBOM describes one image, and the
 index's digest has none.
 
-cosign v3 reads every Sigstore bundle attached to a digest, the attestations
-among them, and `cosign verify` passes on any one of them. Each is signed by
-the release workflow at the tag.
+cosign v3 reads every Sigstore bundle attached to a digest, attestations
+included, and `cosign verify` passes if any one of them matches. A pass
+therefore shows that the release workflow at that tag signed something for the
+digest: the signature or an attestation. The release workflow signs both.

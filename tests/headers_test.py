@@ -7,13 +7,15 @@ Run inside the image against a server on 127.0.0.1, never a real site:
 tests/harness.py says how, and tests/run.sh runs this file.
 """
 
+import contextlib
 import json
 import os
 import sys
+from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import harness
-from harness import Fixture, expect, site
+from harness import Fixture, expect, post, site
 
 harness.load_service(
     {
@@ -30,7 +32,7 @@ harness.load_service(
 
 from aiohttp import web
 
-from rynocrawl import api
+from rynocrawl import api, browser, loading
 
 GIF = (
     b"GIF89a\x01\x00\x01\x00\x80\x00\x00\x00\x00\x00\xff\xff\xff!\xf9\x04\x01\x00\x00\x00\x00"
@@ -63,17 +65,12 @@ async def handler(fx, request):
     if path == "/pic.gif":
         return web.Response(body=GIF, content_type="image/gif")
     if path == "/hop":
-        return web.HTTPFound(site("/away", "other.test"))
+        return web.HTTPFound(site("/away", "other.test"), headers={"Set-Cookie": "here=1; Path=/"})
     if path == "/away":
-        return html("<!doctype html><title>Echo</title><main><p>echo at %s</p></main>" % path)
+        away = html("<!doctype html><title>Echo</title><main><p>echo at %s</p></main>" % path)
+        away.headers["Set-Cookie"] = "there=1; Path=/"
+        return away
     return html("<!doctype html><title>Page</title><main><p>page %s</p></main>" % path)
-
-
-async def post(http, path, body):
-    async with http.post(
-        harness.API + path, data=json.dumps(body), headers={"Content-Type": "application/json"}
-    ) as r:
-        return r.status, await r.json(content_type=None)
 
 
 async def scrape(http, url, **body):
@@ -169,6 +166,36 @@ async def t_redirect(http, fx):
             expect(got == ["eo"], "the redirect away: Accept-Language %s" % got)
 
 
+async def t_redirect_jar(http, fx):
+    """A load that ends on another site leaves that site's cookies out of the first one's jar."""
+    jar = browser.jar_path("site.test")
+    with contextlib.suppress(FileNotFoundError):
+        os.remove(jar)
+    d = await scrape(http, site("/hop"))
+    expect(d["metadata"]["url"] == site("/away", "other.test"), "the landing: %s" % d["metadata"])
+    with open(jar, encoding="utf-8") as f:
+        kept = [(c["name"], c["domain"]) for c in json.load(f)["cookies"]]
+    expect(kept == [("here", "site.test")], "the first site's jar holds %s" % kept)
+
+
+async def t_seeded(http, fx):
+    """The caller's Cookie reaches an address given as an IP, is sent over TLS alone when its
+    URL is https, and is never quoted in the log."""
+    forget(fx)
+    await scrape(http, "http://127.0.0.1:%d/page" % fx.port, headers={"Cookie": "sid=one"})
+    expect(sent(fx, "127.0.0.1", "/page", "Cookie") == ["sid=one"], "an address was not sent the Cookie")
+    context = mock.AsyncMock()
+    for url, secure in (("https://site.test/", True), ("http://site.test/", False)):
+        await loading.seed_cookies(context, url, "sid=one")
+        (cookies,) = context.add_cookies.call_args.args
+        expect(cookies[0]["secure"] is secure, "%s seeded %s" % (url, cookies))
+    context.add_cookies.side_effect = RuntimeError("bad cookie sid=hunter2")
+    with mock.patch.object(loading.log, "warning") as warned:
+        await loading.seed_cookies(context, "https://site.test/", "sid=hunter2")
+    told = str(warned.call_args_list)
+    expect(warned.called and "hunter2" not in told, "the log quotes a cookie: %s" % told)
+
+
 async def main():
     fx = Fixture(handler)
     await fx.start()
@@ -178,6 +205,8 @@ async def main():
         ("any other header is refused, a login header included", t_refused),
         ("a Cookie stays on its registrable domain", t_cookie),
         ("a redirect away gets the new Host and no Cookie", t_redirect),
+        ("a redirect away leaves the first site's jar its own", t_redirect_jar),
+        ("a Cookie for an address, and one for https", t_seeded),
     ]
     return await harness.run(tests, api.api_app(), fx)
 

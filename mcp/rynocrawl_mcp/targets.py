@@ -19,8 +19,9 @@ from .state import PROFILE
 def check_target(raw):
     """Return the URL to send, or raise ToolError if it could reach an internal address.
 
-    The host is resolved here and every address must be globally routable. The
-    service resolves names itself, so this stops mistakes and simple injection,
+    The host is resolved here, unless the client is behind a relay, and every address
+    must be globally routable. The service resolves names itself, so this stops mistakes
+    and simple injection,
     not DNS rebinding. Anything the two URL parsers could read differently is
     refused outright: backslashes, whitespace, userinfo, non-ASCII hosts.
     """
@@ -58,7 +59,7 @@ def parse_target(raw):
     if "\\" in url or any(ord(c) <= 0x20 or ord(c) == 0x7F for c in url):
         raise ToolError("Refused: the URL contains a backslash, whitespace or a control character.")
     if not re.match(r"^[a-zA-Z][a-zA-Z0-9+.-]*://", url):
-        url = "http://" + url  # what the service does with a bare host
+        url = "http://" + url  # the service refuses a URL with no scheme
     try:
         parts = urlsplit(url)
         port = parts.port

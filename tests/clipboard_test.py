@@ -19,7 +19,6 @@ them, and tests/run.sh runs this file:
 
 import asyncio
 import contextlib
-import hashlib
 import json
 import os
 import re
@@ -28,11 +27,7 @@ from typing import Any
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import harness
-from harness import Fail, Fixture, expect, site
-
-
-def sha(text):
-    return hashlib.sha256(text.encode()).hexdigest()
+from harness import Fail, Fixture, act, call, expect, ref, sha, site
 
 
 harness.load_service(
@@ -53,12 +48,7 @@ harness.load_service(
 
 from aiohttp import web
 
-from rynocrawl import actions, browser, session_port
-
-try:
-    from rynocrawl import clipboard
-except ImportError:  # the code before this change, which "another session" is run against
-    clipboard = None  # type: ignore[assignment]
+from rynocrawl import actions, browser, clipboard, session_port
 
 browser.LAUNCH["firefox_user_prefs"]["dom.securecontext.allowlist"] = "site.test,other.test"
 
@@ -142,31 +132,12 @@ async def handler(fx, request):
     return web.Response(text="<!doctype html><html><body>%s</body></html>" % body, content_type="text/html")
 
 
-def ref(snapshot, role, name):
-    m = re.search(r'%s "%s"[^\n]*?\[ref=([A-Za-z0-9_-]+)\]' % (role, re.escape(name)), snapshot or "")
-    if m is None:
-        raise Fail("no %s %r in the snapshot:\n%s" % (role, name, snapshot))
-    return m.group(1)
-
-
 def text_ref(snapshot, text):
     """The ref of the snapshot line that carries text."""
     m = re.search(r"\[ref=([A-Za-z0-9_-]+)\][^\n]*" + re.escape(text), snapshot or "")
     if m is None:
         raise Fail("no %r in the snapshot:\n%s" % (text, snapshot))
     return m.group(1)
-
-
-async def call(http, path, body=None, token="agent-token"):
-    headers = {"Authorization": "Bearer " + token}
-    async with http.post(harness.API + path, json=body, headers=headers) as r:
-        return r.status, await r.json()
-
-
-async def act(http, name, sid, token="agent-token", want=200, **body):
-    st, b = await call(http, "/session/" + name, {"id": sid, **body}, token)
-    expect(st == want, "%s answered %s, wanted %s: %s" % (name, st, want, json.dumps(b)[:600]))
-    return b
 
 
 class Agent:
@@ -179,6 +150,12 @@ class Agent:
         self.snapshot = reply["snapshot"]
         self.s = browser.sessions[self.id]
         self.page: Any = self.s.current  # the tab, a Playwright page
+
+    async def load(self, url):
+        """Load url in the tab directly. The lock marks an action as running, so the limit on
+        a page's own navigations (session.UNASKED_MAX) does not count it."""
+        async with self.s.lock:
+            await self.page.goto(url)
 
     async def act(self, name, want=200, **body):
         b = await act(self.http, name, self.id, self.token, want, **body)
@@ -206,6 +183,17 @@ class Agent:
 
     async def out(self):
         return json.loads(await self.page.evaluate("document.getElementById('out').textContent"))
+
+
+async def written(a):
+    """Wait until a's page has written the clipboard, by either way a page has."""
+    wrote: dict = {}
+
+    async def done():
+        wrote.update(await a.out())
+        return wrote.get("write") == "ok" or wrote.get("execCopy") is True
+
+    await harness.until(done, 10, lambda: "a's page wrote nothing: %s" % wrote)
 
 
 @contextlib.asynccontextmanager
@@ -351,14 +339,9 @@ async def t_browser_clipboard(http, fx):
 
         # A page's own copy button, both ways a page has.
         for button, word in (("#w", "written-by-a-page"), ("#c", "exec-copied-by-a-page")):
-            await a.page.goto(site("/clip#" + word))
+            await a.load(site("/clip#" + word))
             await a.page.locator(button).click()
-            await asyncio.sleep(0.5)
-            wrote = await a.out()
-            expect(
-                wrote.get("write") == "ok" or wrote.get("execCopy") is True,
-                "a's page wrote nothing: %s" % wrote,
-            )
+            await written(a)
             expect(await raw_paste(b) == word, "the page's write did not reach the browser's clipboard")
             await b.page.evaluate("document.getElementById('t').value = ''")
             await b.focus("Area")
@@ -695,17 +678,21 @@ async def t_page_reads(http, fx):
     a headless browser shows to no one and no key or click answers, and
     document.execCommand('paste') does not return. Neither is given the text.
     A page does read what its own origin wrote in its own session."""
-    measured = {}
+    measured: dict = {}
     async with agent(http, "/clip#from-session-a") as a, agent(http, token="other-token") as b:
         await a.page.locator("#w").click()
-        await asyncio.sleep(0.5)
-        expect((await a.out()).get("write") == "ok", "a's page wrote nothing: %s" % await a.out())
+        await written(a)
         expect(await raw_paste(b) == "from-session-a", "the browser's clipboard was not set")
 
         for origin, host in (("same origin", "site.test"), ("another origin", "other.test")):
-            await b.page.goto(site("/clip?read", host))
-            await asyncio.sleep(1)
-            out = await b.out()
+            await b.load(site("/clip?read", host))
+            out: dict = {}
+
+            async def tried(out=out):
+                out.update(await b.out())
+                return "load:readText" in out and "load:exec" in out
+
+            await harness.until(tried, 10, lambda out=out: "the page's own reads never ended: %s" % out)
             expect(
                 out.get("load:secure") is True and out.get("load:has") == "function",
                 "no clipboard API: %s" % out,
@@ -717,7 +704,7 @@ async def t_page_reads(http, fx):
             expect(str(out.get("load:readText")).startswith("refused:"), "readText with no click: %s" % out)
             expect(out.get("load:exec") == "ret:false value:", "execCommand paste with no click: %s" % out)
 
-            await b.page.goto(site("/clip", host))
+            await b.load(site("/clip", host))
             await clicked(b.page, "#r", 1)
             # Whatever the prompt is, the keys a caller may press do not answer it.
             await pressed(b.page, "Enter", "ArrowDown", "Enter", "Escape")
@@ -729,7 +716,7 @@ async def t_page_reads(http, fx):
                 out.get("click:readText") in ("no answer", "refused:NotAllowedError"), "readText: %s" % out
             )
 
-            await b.page.goto(site("/clip", host))
+            await b.load(site("/clip", host))
             await clicked(b.page, "#e", 1)
             await pressed(b.page, "Enter", "ArrowDown", "Enter")
             await asyncio.sleep(3)

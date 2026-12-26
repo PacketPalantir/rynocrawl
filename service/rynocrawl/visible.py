@@ -8,7 +8,7 @@ the original, and writes a mark on the copy. The HTML returned is the copy's.
 The page's own document is never written to, so a script on the page has
 nothing to see and nothing to undo.
 
-The marks, in the MARK attribute, as document.convert() reads them:
+The marks, in the MARK attribute, as conversion.drop_unseen() reads them:
 
   never    no reader ever sees it: clipped to a pixel or less (clip, clip-path,
            or a box of at most 1 px each way that hides its overflow), or
@@ -32,12 +32,18 @@ opacity 0 and a reveal starts from an empty polygon, so each of these is closed
 and stays unless it trips a rule.
 
 html and body are never marked: anti-flicker snippets hide the body until
-their scripts run. Nothing inside a never or closed element is marked; the
-element is judged whole.
+their scripts run. The marking does not go inside a never or closed element:
+the element is judged whole.
+
+An open shadow root's content replaces its host's children in the copy, with the
+children its slots show in their slots, as the browser lays them out. It is
+marked as the rest of the page is. A child that no slot shows is marked closed,
+wherever its host is.
 
 What this does not see: text pushed off the right or the bottom of the page,
 which a reader can scroll to, text-indent, and text in the colour of its
-background. Those arrive as page text and are scanned as page text.
+background. Those arrive as page text and are scanned as page text. Text in a
+closed shadow root, which no script can read, is missing.
 """
 
 import contextlib
@@ -58,11 +64,12 @@ MARKED = re.compile(r' %s="[a-z ]*"' % MARK)
 # the copy. The one thing such a document serializes differently is the text of
 # a noscript element, which it escapes; each is put back as the page's own.
 #
-# Without a mark the string is what Playwright's page.content() returns: the
-# doctype, then the root element's outerHTML.
+# Without a mark or a shadow root the string is what Playwright's page.content()
+# returns: the doctype, then the root element's outerHTML.
 #
 # MOST is the most bytes of HTML the service reads, or null. A page whose HTML is
-# more as UTF-8 answers with that size, a number, and its HTML stays in the page.
+# more as UTF-8 answers with a number, and its HTML stays in the page. The number is
+# the size in UTF-8, or in UTF-16 units when those alone are over MOST.
 UNSEEN_JS = r"""
 ([MARK, MOST]) => {
   const FAR = 3000;
@@ -81,8 +88,69 @@ UNSEEN_JS = r"""
   const inert = document.contentType === "text/html"
     ? document.implementation.createHTMLDocument("")
     : document.implementation.createDocument(null, null, null);
+  const zip = (a, b) => (a.length === b.length ? Array.from(a, (x, i) => [x, b[i]]) : []);
+
+  // The token is one the page cannot guess, or it could write one itself and
+  // have its noscript text land wherever it chose.
+  const nonce = Array.from(crypto.getRandomValues(new Uint32Array(4)), (n) => n.toString(16)).join("");
+  const raw = [];
+  // Ready a copied tree: the marks the page wrote go, and each noscript's text
+  // becomes a token.
+  const readied = (tree, copy) => {
+    for (const el of copy.querySelectorAll("[" + MARK + "]")) el.removeAttribute(MARK);
+    for (const [live, twin] of zip(tree.querySelectorAll("noscript"), copy.querySelectorAll("noscript"))) {
+      if (!copy.contains(twin)) continue;  // inside one already put back
+      const token = "rynocrawl-" + nonce + "-" + raw.length + "-";
+      raw.push([token, live.innerHTML]);
+      twin.textContent = token;
+    }
+    return copy;
+  };
   const copy = inert.importNode(root, true);
-  for (const el of copy.querySelectorAll("[" + MARK + "]")) el.removeAttribute(MARK);
+
+  // Put each open shadow root's content in the copy of its host. importNode
+  // leaves it out. laid holds, for a host and for a slot that shows something,
+  // the elements laid out inside it, each with its twin in the copy.
+  const laid = new Map();
+  const slotted = new Map();
+  // Paired before readied() takes out the elements a script put in a noscript.
+  const trees = [zip(root.querySelectorAll("*"), copy.querySelectorAll("*"))];
+  readied(root, copy);
+  while (trees.length) {
+    const pairs = trees.pop();
+    for (const [host, twin] of pairs) {
+      const shadow = host.shadowRoot;
+      if (!shadow) continue;
+      const inside = inert.createDocumentFragment();
+      for (const node of shadow.childNodes) inside.append(inert.importNode(node, true));
+      laid.set(host, zip(shadow.children, inside.children));
+      trees.push(zip(shadow.querySelectorAll("*"), inside.querySelectorAll("*")));
+      readied(shadow, inside);
+      const children = zip(host.childNodes, twin.childNodes);
+      twin.replaceChildren();
+      for (const [child, childTwin] of children) {
+        if (child.assignedSlot) {
+          slotted.set(child, childTwin);
+        } else if (child.nodeType === 1) {
+          childTwin.setAttribute(MARK, "closed");
+          twin.append(childTwin);
+        } else if (child.nodeType === 3 && /\S/.test(child.nodeValue)) {
+          const unseen = inert.createElement("span");
+          unseen.setAttribute(MARK, "closed");
+          unseen.append(childTwin);
+          twin.append(unseen);
+        }
+      }
+      twin.prepend(inside);
+    }
+    for (const [slot, twin] of pairs) {
+      if (slot.localName !== "slot") continue;
+      const shown = slot.assignedNodes().filter((node) => slotted.has(node));
+      if (!shown.length) continue;  // it shows its own content
+      twin.replaceChildren(...shown.map((node) => slotted.get(node)));
+      laid.set(slot, shown.filter((node) => node.nodeType === 1).map((node) => [node, slotted.get(node)]));
+    }
+  }
 
   const rtl = getComputedStyle(root).direction === "rtl"
     || (document.body !== null && getComputedStyle(document.body).direction === "rtl");
@@ -169,7 +237,7 @@ UNSEEN_JS = r"""
 
   // "never", or the marks an element that stays carries, or "". unreadable is
   // true for one too faint or drawn too small to read.
-  const judge = (el, style, hidesHere, unreadable) => {
+  const judge = (el, twin, style, hidesHere, unreadable) => {
     if (style.display === "none") return "closed";
     if (clipped(style)) return "never";
     const box = el.getBoundingClientRect();
@@ -178,7 +246,7 @@ UNSEEN_JS = r"""
     if (!rtl && box.right + (fixed ? 0 : scrollX) < -FAR) return "never";
     const marks = [];
     let closed = hidesHere || unreadable || emptyPolygon(el, style);
-    if (style.display !== "inline" && style.display !== "contents" && hasText(el)) {
+    if (style.display !== "inline" && style.display !== "contents" && hasText(twin)) {
       const thin = box.width <= 1 && style.overflowX !== "visible";
       const flat = box.height <= 1 && style.overflowY !== "visible";
       if ((thin || flat) && box.width <= 1 && box.height <= 1) return "never";
@@ -193,10 +261,7 @@ UNSEEN_JS = r"""
   const stack = [[root, copy, false, 1, 1]];
   while (stack.length) {
     const [el, twin, hiddenAbove, alphaAbove, scaleAbove] = stack.pop();
-    const kids = el.children, twins = twin.children;
-    if (kids.length !== twins.length) continue;
-    for (let i = 0; i < kids.length; i++) {
-      const kid = kids[i];
+    for (const [kid, kidTwin] of laid.get(el) || zip(el.children, twin.children)) {
       if (SKIP.has(kid.localName)) continue;
       const style = getComputedStyle(kid);
       const hidden = style.visibility === "hidden" || style.visibility === "collapse";
@@ -204,28 +269,14 @@ UNSEEN_JS = r"""
       if (el !== root) {
         alpha = alphaAbove * alphaOf(style);
         scale = scaleAbove * scaleOf(style);
-        const marks = judge(kid, style, hidden && !hiddenAbove, alpha <= FAINT || scale <= SMALL);
-        if (marks) twins[i].setAttribute(MARK, marks);
+        const marks = judge(kid, kidTwin, style, hidden && !hiddenAbove, alpha <= FAINT || scale <= SMALL);
+        if (marks) kidTwin.setAttribute(MARK, marks);
         if (marks === "never" || marks.split(" ").includes("closed")) continue;
       }
-      stack.push([kid, twins[i], hidden, alpha, scale]);
+      stack.push([kid, kidTwin, hidden, alpha, scale]);
     }
   }
 
-  // The token is one the page cannot guess, or it could write one itself and
-  // have its noscript text land wherever it chose.
-  const nonce = Array.from(crypto.getRandomValues(new Uint32Array(4)), (n) => n.toString(16)).join("");
-  const raw = [];
-  const live = Array.from(root.getElementsByTagName("noscript"));
-  const twins = Array.from(copy.getElementsByTagName("noscript"));
-  if (live.length === twins.length) {
-    for (let i = 0; i < live.length; i++) {
-      if (!copy.contains(twins[i])) continue;  // inside one already put back
-      const token = "rynocrawl-" + nonce + "-" + raw.length + "-";
-      raw.push([token, live[i].innerHTML]);
-      twins[i].textContent = token;
-    }
-  }
   let html = copy.outerHTML;
   for (const [token, text] of raw) html = html.split(token).join(text);
   html = doctype + html;
@@ -264,7 +315,7 @@ SIZE_JS = r"""
 
 
 class TooLarge(Exception):
-    """The page's HTML is more than the caller reads. size is its bytes as the page counted them."""
+    """The page's HTML is more than the caller reads. size is as the page counted it (UNSEEN_JS)."""
 
     def __init__(self, size):
         super().__init__("the page's HTML is %d bytes" % size)
@@ -275,8 +326,9 @@ async def page_html(page, most=None):
     """The page's HTML as the browser holds it now, with what no reader sees marked.
 
     With most, a page whose HTML is more than most bytes raises TooLarge. The
-    page measures its own HTML and answers with the size alone, so HTML over
-    the limit never crosses into this process.
+    page measures its own HTML and answers with the size alone when it is over.
+    Only a page that answers neither the marking nor SIZE_JS has its HTML read
+    unmeasured, and the caller measures that.
 
     Should the page not answer the marking, the HTML comes unmarked, as the
     browser gives it, and the log says so: the page is still read and scanned.
@@ -301,5 +353,6 @@ async def page_html(page, most=None):
 
 
 def unmarked(html):
-    """The HTML without the marks: the page as the site sent it."""
+    """The HTML without the marks: the page as the browser holds it after the load, with the
+    content of its open shadow roots in their hosts."""
     return MARKED.sub("", html)

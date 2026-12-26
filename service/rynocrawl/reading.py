@@ -38,7 +38,8 @@ async def within(reading, what):
 
 
 class FileProblem(Exception):
-    """A file the API cannot read: too large, encrypted, broken, or not a PDF. Answered 422."""
+    """A file or a page the service cannot make a document of: too large, encrypted, broken,
+    too slow to convert, or a download that is neither a PDF nor text. Answered 422."""
 
 
 def header_size(headers):
@@ -100,7 +101,8 @@ async def unpacked_within(page, doc, what, over):
 EVICTED = "was evicted"
 
 
-# The bytes of a PDF one question to its viewer brings back. A whole PDF in one
+# The bytes one question to the page brings back, of a PDF in its viewer or of a text
+# response's document (kept_text). A whole PDF in one
 # answer would be one message of FILE_MAX_BYTES and a third.
 VIEWER_PART = 4 * 1024 * 1024
 
@@ -171,7 +173,7 @@ async def viewer_bytes(page):
     if why == "absent":
         return None
     if why == "password":
-        # As document.pdf_text words the same refusal.
+        # As document.pdf_result words the same refusal.
         raise FileProblem("the PDF is encrypted with a password")
     if why == "broken":
         raise FileProblem("the PDF could not be read (the browser could not open it)")
@@ -234,7 +236,7 @@ async def take_file(doc, page=None):
     }
 
 
-# Reads the text of a plain-text or JSON response from the document Firefox made
+# Reads the text of a plain-text, Markdown or JSON response from the document Firefox made
 # of it: one <pre> holding the body, decoded. The answer is a handle on the
 # body's bytes, or why there is none: {why: 'absent'} for any other document,
 # and {size} for one over the limit given, which stays in the browser.
@@ -249,8 +251,8 @@ async def take_file(doc, page=None):
 # body with no charset comes back whole. Text Firefox decoded from any other
 # encoding cannot be turned back exactly, and is absent.
 KEPT_TEXT = r"""([limit]) => {
-  const type = document.contentType;
-  if (type !== 'text/plain' && type !== 'application/json') return {why: 'absent'};
+  const shown = ['text/plain', 'text/markdown', 'application/json', 'text/json'];
+  if (!shown.includes(document.contentType)) return {why: 'absent'};
   const body = document.body;
   if (!body || body.childNodes.length !== 1 || body.firstChild.nodeName !== 'PRE') return {why: 'absent'};
   const pre = body.firstChild;
@@ -285,7 +287,7 @@ KEPT_TEXT = r"""([limit]) => {
 
 
 async def kept_text(page):
-    """The bytes of the plain-text or JSON response page shows, from the document
+    """The bytes of the plain-text, Markdown or JSON response page shows, from the document
     Firefox made of it, or None when the document holds no exact copy.
 
     This is how a text response is read once Juggler has dropped its body, with
@@ -314,8 +316,8 @@ async def raw_text(doc, headers, page=None):
     """A JSON or text response's own text, within FILE_MAX_BYTES.
 
     A compressed body, and one too large for Juggler to have kept (EVICTED), is
-    read from the document page shows, when that holds an exact copy: plain text
-    and JSON. Its length unpacked is measured there before any of it is handed
+    read from the document page shows, when that holds an exact copy: plain text,
+    Markdown and JSON. Its length unpacked is measured there before any of it is handed
     over. XML has no such copy, since the browser holds it parsed. Compressed, it
     is measured by the browser's count (unpacked_within) before it is read. Too
     large for Juggler, it is a FileProblem that says so. No second request is
@@ -346,9 +348,11 @@ async def raw_text(doc, headers, page=None):
 
 
 # The encodings a response's charset may name, by Python's name for each: those of the
-# WHATWG Encoding Standard that Python decodes. Any other name is read as UTF-8. Some
-# of Python's codecs are no text encoding at all, and punycode's decoder takes time
-# that grows with the square of its input.
+# WHATWG Encoding Standard that Python decodes. text_of() reads a name in LATIN as
+# windows-1252 and any other as UTF-8. Python has a codec of its own, cp932, for
+# "windows-31j" and "ms932", which the standard reads as Shift_JIS. Some of Python's
+# codecs are no text encoding at all, and punycode's decoder takes time that grows with
+# the square of its input.
 CHARSETS = frozenset(
     {
         "utf-8",
@@ -393,6 +397,7 @@ CHARSETS = frozenset(
         "euc_jp",
         "iso2022_jp",
         "shift_jis",
+        "cp932",
         "euc_kr",
         "cp949",
     }
@@ -403,10 +408,18 @@ CHARSETS = frozenset(
 LATIN = frozenset({"iso8859-1", "ascii", "cp1252"})
 
 
+# A byte order mark, and the encoding it gives, which overrides the charset the
+# Content-Type names (WHATWG Encoding Standard, "decode").
+MARKS = ((b"\xef\xbb\xbf", "utf-8"), (b"\xff\xfe", "utf-16-le"), (b"\xfe\xff", "utf-16-be"))
+
+
 def text_of(body, headers):
-    """A text response's bytes as text, decoded by the charset its Content-Type names,
-    or as UTF-8 when it names none or one outside CHARSETS. A latin-1 or ASCII name is
-    read as windows-1252, as the browser reads it."""
+    """A text response's bytes as text, decoded by its byte order mark, which is dropped,
+    or by the charset its Content-Type names, or as UTF-8 when it names none or one outside
+    CHARSETS. A latin-1 or ASCII name is read as windows-1252, as the browser reads it."""
+    for mark, codec in MARKS:
+        if body.startswith(mark):
+            return body[len(mark) :].decode(codec, "replace")
     charset = ""
     for part in (headers.get("content-type") or "").split(";")[1:]:
         name, _, value = part.partition("=")
@@ -422,14 +435,13 @@ def text_of(body, headers):
 
 
 async def rendered(page):
-    """The page's HTML, within PAGE_MAX_BYTES. The page says how large its HTML is
-    before any of it is read, and one over the limit is refused unread."""
+    """The page's HTML, within PAGE_MAX_BYTES. The page says how large its HTML is, and one
+    over the limit is refused unread. HTML from a page that would not say is measured here."""
     over = "the page is %s of HTML; this service reads pages up to " + megabytes(PAGE_MAX_BYTES)
     try:
         content = await within(page_html(page, PAGE_MAX_BYTES), "the page")
     except TooLarge as exc:
         raise FileProblem(over % megabytes(exc.size)) from None
-    # What did cross is measured here as well.
     # A character is at most four bytes, so most pages are never encoded to be measured.
     size = len(content)
     if size <= PAGE_MAX_BYTES < size * 4:
@@ -440,9 +452,18 @@ async def rendered(page):
 
 
 def is_raw(ctype):
-    """A response passed through as text: JSON, plain text, XML and feeds, not XHTML."""
+    """A response passed through as text: JSON, plain text, Markdown, XML and feeds, not XHTML."""
     lowered = (ctype or "").lower()
     return "xhtml" not in lowered and any(
         t in lowered
-        for t in ("application/json", "text/plain", "application/xml", "text/xml", "+xml", "+json")
+        for t in (
+            "application/json",
+            "text/json",
+            "text/plain",
+            "text/markdown",
+            "application/xml",
+            "text/xml",
+            "+xml",
+            "+json",
+        )
     )

@@ -15,8 +15,8 @@ NAME = "probe.invalid"
 
 PAGE = b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok"
 
-# Seconds to close the probe's page and context. One that will not close is left
-# to the relaunch that follows.
+# Seconds to close the probe's page and context. One that will not close stays open
+# until the browser is next relaunched.
 SHUT_S = 5
 
 

@@ -19,15 +19,16 @@ from .handoff_settings import HANDOFF_PORT
 from .pacing import MAX_QUEUE_MS, Refused, named, pacer, site_gap
 from .loading import REASONS, UNREACHABLE, Load, LoadFailed, NoBrowser, render, reply_margin
 from .outcomes import failed_as, log_outcome, token
-from .reading import FILE_MAX_BYTES, FileProblem, is_raw
+from .reading import FILE_MAX_BYTES, FileProblem, is_raw, text_of
 from .engines import refusal as results_refusal
-from .guard import Guard, literal_refusal, vet
+from .guard import Guard, deny_file_read, literal_refusal, vet
 from .injection import log_injection, safe_host
 from .document import PAGE_UNREAD, failed_document, make_document
 
 
 class TargetRefused(Exception):
-    """The Guard refused the page itself (not one of its images): a private, denied or unresolvable host."""
+    """The Guard refused the page's own host, as private, denied or unresolvable, or cut its
+    connection at LOAD_MAX_BYTES. A refused image or script does not raise this."""
 
 
 class Refusals:
@@ -66,9 +67,9 @@ def said(why):
     host, _, rest = why.partition(" ")
     if host == "a":  # the Guard's refusals that name no host
         return why
-    if safe_host(host.rstrip(",")):
+    if safe_host(host):
         return why
-    return "a site%s %s" % ("," if host.endswith(",") else "", rest)
+    return "a site %s" % rest
 
 
 def unresolved(why):
@@ -125,7 +126,7 @@ async def vet_alone(host, port):
     try:
         return await vet(host, port, resolver)
     finally:
-        # A lookup under way ends by itself, as a Guard's do when it closes.
+        # A lookup under way ends by itself.
         resolver.shutdown(wait=False, cancel_futures=True)
         resolver.let_go()
 
@@ -146,6 +147,7 @@ async def check_target(url):
     page = results_refusal(url)
     if page:
         raise ApiError(403, "refused: %s." % page, code="RESULTS_PAGE_REFUSED")
+    await deny_file_read()
     why = literal_refusal(url)
     if not why:
         # The host the browser connects to, in the form it resolves: a name written
@@ -170,7 +172,8 @@ async def guarded(url, how, deadline=None, caller="-", judge=True):
 
     Raises Refused when the Pacer will not load it, TargetRefused when the Guard
     refused the page or a redirect it took, and the load's own error otherwise.
-    Logs the load's outcome line, and a refusal's, whose result is the refusal's kind.
+    Logs the load's outcome line, and one for a Refused, whose result is the refusal's
+    kind. A TargetRefused and a NoBrowser get none.
     A load stopped from outside, waiting for its turn or under way, is cancelled
     when its caller hung up. One stopped with its own deadline passed is a
     timeout: a crawl's or a map's limit, which is the deadline of each of its loads.
@@ -224,16 +227,17 @@ async def paced(url, how, site, deadline, caller):
             )
             jar = None if own_login else jar_path(site)
             started = time.monotonic()
-            made = True
+            made = False
+
+            def begun():
+                nonlocal made
+                made = True
+
+            mine = replace(how, jar=jar, proxy=guard.port, files=True)
             try:
-                result = await render(url, replace(how, jar=jar, proxy=guard.port, files=True), deadline)
+                result = await render(url, mine, deadline, begun)
             except (Refused, NoBrowser):
-                # No page slot came free in time, or no browser did: nothing loaded.
-                # guarded() logs a refusal, and writes no outcome line for a load with
-                # no browser. The site saw no request, so the turn's place in the
-                # minute and the hour and its gap go back.
-                made = False
-                pacer.refund(turn)
+                # guarded() logs a Refused. A NoBrowser gets no outcome line.
                 raise
             except FileProblem:
                 # The site answered with a file this service will not read.
@@ -246,9 +250,13 @@ async def paced(url, how, site, deadline, caller):
                 log_outcome(site, "api", caller, since(started), failed_as(first_line(exc)))
                 raise
             finally:
-                # The gap runs from the end of a load.
                 if made:
+                    # The gap runs from the end of a load.
                     pacer.site_next[site] = time.monotonic() + site_gap()
+                else:
+                    # Refused, or cancelled while waiting for a page slot or the browser.
+                    # No request reached the site.
+                    pacer.refund(turn)
     except asyncio.CancelledError:
         # Stopped from outside. Leaving the blocks above gave back the site's
         # turn, and render() stopped the load, which closes its page and gives
@@ -294,10 +302,10 @@ def since(started):
 
 
 async def scrape_doc(url, how, shape, caller="-", need_links=False):
-    """One page as Firecrawl's document.
+    """One page as a scrape's `data`.
 
-    As Firecrawl reported them: a load the Pacer refused is a 429 in the
-    document's metadata, a site that did not answer a 502 or 504. shape.cut is
+    A load that the Pacer refused is a 429 in metadata.statusCode, and a site that
+    did not answer is a 502 or 504. The HTTP status is 200 for each. shape.cut is
     for a caller no human watches: see document().
 
     how.timeout is the whole request's, counted from how.started, or from here
@@ -456,8 +464,8 @@ def late_document(url, formats, how):
 
 
 def file_text(body):
-    """A file's bytes as text, gunzipped first when gzipped, or None when it unpacks past
-    FILE_MAX_BYTES or will not unpack."""
+    """A file's bytes as text, gunzipped first when gzipped and decoded by text_of(), or None
+    when it unpacks past FILE_MAX_BYTES or will not unpack."""
     if body[:2] == b"\x1f\x8b":
         unpack = zlib.decompressobj(16 + zlib.MAX_WBITS)
         try:
@@ -466,7 +474,7 @@ def file_text(body):
             return None
         if unpack.unconsumed_tail or not unpack.eof:
             return None
-    return body.decode("utf-8", "replace")
+    return text_of(body, {})
 
 
 async def documented(result, url, shape, deadline=None):
